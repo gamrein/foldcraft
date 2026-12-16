@@ -1064,6 +1064,8 @@ impl AppController {
         if self.needs_fit_2d && vp_2d.width > 10.0 && vp_2d.height > 10.0 {
             self.fit_2d_camera(vp_2d);
         }
+        self.view_3d.model_scale = self.engine.document().config.scale;
+        self.view_3d.dark_theme = self.theme == UiTheme::Dark;
         let doc = self.engine.document();
         let scene_3d = build_scene_3d_interactive(
             doc.mesh.as_ref(),

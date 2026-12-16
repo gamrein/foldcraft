@@ -362,6 +362,11 @@ impl FoldCraftApp {
                     self.ctrl.view_2d.show_textures = show_tex;
                     self.ctrl.pdf_options.show_textures = show_tex;
                 }
+                ui.checkbox(&mut self.ctrl.view_3d.show_dimensions, "3D Bemaßung (mm)");
+                ui.checkbox(
+                    &mut self.ctrl.view_3d.show_fold_colors,
+                    "3D Trennlinien (verbundene Kacheln)",
+                );
                 ui.checkbox(&mut self.ctrl.view_3d.show_wireframe, "3D Drahtgitter");
                 ui.checkbox(&mut self.ctrl.view_3d.highlight_cut_seams, "3D Schnittkanten");
                 ui.checkbox(&mut self.ctrl.view_2d.show_page_grid, "2D Seitenraster");
@@ -497,6 +502,23 @@ impl FoldCraftApp {
             {
                 self.ctrl.view_3d.opacity = (1.0 - transparency_pct / 100.0).clamp(0.0, 1.0);
             }
+            ui.label("Spalt:");
+            let mut gap_pct = self.ctrl.view_3d.seam_gap.clamp(0.0, 1.0) * 100.0;
+            if ui
+                .add(
+                    egui::Slider::new(&mut gap_pct, 0.0..=100.0)
+                        .suffix("%")
+                        .max_decimals(0),
+                )
+                .on_hover_text(
+                    "Abstand zwischen nicht zusammenhängenden Kacheln im 3D-Modell (0% = geschlossen)",
+                )
+                .changed()
+            {
+                self.ctrl.view_3d.seam_gap = (gap_pct / 100.0).clamp(0.0, 1.0);
+            }
+            ui.checkbox(&mut self.ctrl.view_3d.show_dimensions, "Maße")
+                .on_hover_text("3D-Bemaßungsbox mit physischen Millimeter-Maßen ein-/ausblenden");
             ui.separator();
             let theme_btn = match self.ctrl.theme {
                 UiTheme::Dark => "☀ Hell",
@@ -1054,6 +1076,29 @@ impl FoldCraftApp {
                     {
                         self.ctrl.view_3d.opacity = (1.0 - transp / 100.0).clamp(0.0, 1.0);
                     }
+                    let mut gap_pct = self.ctrl.view_3d.seam_gap.clamp(0.0, 1.0) * 100.0;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut gap_pct, 0.0..=100.0)
+                                .text("Kachel-Spalt")
+                                .suffix("%")
+                                .max_decimals(0),
+                        )
+                        .on_hover_text(
+                            "Abstand zwischen nicht zusammenhängenden Kacheln an Schnittnähten",
+                        )
+                        .changed()
+                    {
+                        self.ctrl.view_3d.seam_gap = (gap_pct / 100.0).clamp(0.0, 1.0);
+                    }
+                    ui.checkbox(&mut self.ctrl.view_3d.show_dimensions, "3D Bemaßung (mm)");
+                    ui.checkbox(
+                        &mut self.ctrl.view_3d.show_fold_colors,
+                        "Trennlinien (verbundene Kacheln)",
+                    )
+                    .on_hover_text(
+                        "Wenn deaktiviert, werden Trennstriche zusammenhängender Kacheln nur beim Hovern gezeigt",
+                    );
                     ui.checkbox(&mut self.ctrl.view_3d.show_shaded, "Schattierte Flächen");
                     ui.checkbox(&mut self.ctrl.view_3d.show_textures, "3D Texturen");
                     ui.checkbox(&mut self.ctrl.view_3d.show_wireframe, "Drahtgitter");
@@ -1061,7 +1106,6 @@ impl FoldCraftApp {
                         &mut self.ctrl.view_3d.highlight_cut_seams,
                         "Schnittkanten hervorheben",
                     );
-                    ui.checkbox(&mut self.ctrl.view_3d.show_fold_colors, "Berg-/Talfarben");
                     ui.checkbox(&mut self.ctrl.view_3d.show_ground_grid, "Bodenraster");
                     ui.checkbox(&mut self.ctrl.view_3d.backface_culling, "Backface Culling");
 
@@ -1121,6 +1165,10 @@ impl FoldCraftApp {
         if response.double_clicked() && self.ctrl.interaction.tool == ToolMode::Navigate {
             self.ctrl.fit_3d_camera();
         }
+
+        // Sync physical millimeter scale and theme contrast for 3D dimension box rendering
+        self.ctrl.view_3d.model_scale = self.ctrl.document().config.scale;
+        self.ctrl.view_3d.dark_theme = self.ctrl.theme == UiTheme::Dark;
 
         // First project scene for hit-testing, then update live 3D↔2D hover & handle clicks
         let mut scene_3d = {

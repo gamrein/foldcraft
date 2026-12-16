@@ -19,11 +19,21 @@ pub struct View3DOptions {
     pub show_textures: bool,
     pub show_wireframe: bool,
     pub highlight_cut_seams: bool,
+    /// Shows visible divider / fold lines between connected (joined) tiles.
+    /// When `false` (default), joined tiles have no divider line except when hovered.
     pub show_fold_colors: bool,
     pub show_ground_grid: bool,
     pub backface_culling: bool,
     /// Surface opacity of the 3D model (`1.0` = fully opaque, `0.0` = fully transparent wireframe).
     pub opacity: f32,
+    /// Visual separation gap along cut seams (disconnected tiles) in `[0.0, 1.0]`.
+    pub seam_gap: f32,
+    /// Shows the 3D bounding-box wireframe and physical millimeter dimensions (`XXXmm`).
+    pub show_dimensions: bool,
+    /// Model scale factor (mm per mesh unit) used to display physical dimensions.
+    pub model_scale: f64,
+    /// Theme hint (`true` = dark background, `false` = light background) for dimension legibility.
+    pub dark_theme: bool,
 }
 
 impl Default for View3DOptions {
@@ -33,10 +43,14 @@ impl Default for View3DOptions {
             show_textures: true,
             show_wireframe: false,
             highlight_cut_seams: true,
-            show_fold_colors: true,
+            show_fold_colors: false,
             show_ground_grid: true,
             backface_culling: true,
             opacity: 1.0,
+            seam_gap: 0.25,
+            show_dimensions: true,
+            model_scale: 1.0,
+            dark_theme: true,
         }
     }
 }
@@ -91,6 +105,9 @@ pub fn build_scene_3d_interactive(
     }
 
     if let Some(mesh) = mesh {
+        if options.show_dimensions {
+            build_dimension_box_frame(&mut scene.grid_lines, mesh, camera, viewport, *options);
+        }
         project_mesh(
             &mut scene,
             mesh,
@@ -100,6 +117,16 @@ pub fn build_scene_3d_interactive(
             *options,
             *interaction,
         );
+        if options.show_dimensions {
+            build_dimension_annotations(
+                &mut scene.gizmo_lines,
+                &mut scene.gizmo_labels,
+                mesh,
+                camera,
+                viewport,
+                *options,
+            );
+        }
     }
 
     build_axis_gizmo(
@@ -109,6 +136,193 @@ pub fn build_scene_3d_interactive(
         viewport,
     );
     scene
+}
+
+enum ProjectedMeshVerts {
+    Shared(Vec<Option<crate::ProjectedPoint>>),
+    Split {
+        unsplit: Vec<Option<crate::ProjectedPoint>>,
+        per_face: Vec<[Option<crate::ProjectedPoint>; 3]>,
+    },
+}
+
+impl ProjectedMeshVerts {
+    fn is_split(&self) -> bool {
+        matches!(self, Self::Split { .. })
+    }
+
+    fn face_corners(&self, face_id: usize, tri: [usize; 3]) -> [Option<crate::ProjectedPoint>; 3] {
+        match self {
+            Self::Shared(verts) => [verts[tri[0]], verts[tri[1]], verts[tri[2]]],
+            Self::Split { per_face, .. } => per_face[face_id],
+        }
+    }
+
+    fn unsplit_edge(
+        &self,
+        v0: usize,
+        v1: usize,
+    ) -> Option<(crate::ProjectedPoint, crate::ProjectedPoint)> {
+        let verts = match self {
+            Self::Shared(v) | Self::Split { unsplit: v, .. } => v,
+        };
+        Some((verts[v0]?, verts[v1]?))
+    }
+
+    fn edge_on_face(
+        &self,
+        face_id: usize,
+        tri: [usize; 3],
+        v0: usize,
+        v1: usize,
+    ) -> Option<(crate::ProjectedPoint, crate::ProjectedPoint)> {
+        match self {
+            Self::Shared(verts) => Some((verts[v0]?, verts[v1]?)),
+            Self::Split { per_face, .. } => {
+                let c0 = tri.iter().position(|&v| v == v0)?;
+                let c1 = tri.iter().position(|&v| v == v1)?;
+                Some((per_face[face_id][c0]?, per_face[face_id][c1]?))
+            }
+        }
+    }
+}
+
+fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra != rb {
+        parent[rb] = ra;
+    }
+}
+
+/// Computes per-face 3D corner positions that pull disconnected (cut) tiles slightly apart
+/// along cut seams while keeping connected (joined) faces 100% watertight with zero cracks.
+pub(crate) fn compute_split_face_vertices(
+    mesh: &Mesh,
+    pattern: &UnfoldedPattern,
+    seam_gap: f32,
+) -> Vec<[Vec3; 3]> {
+    let verts = mesh.vertices();
+    let faces = mesh.faces();
+    let mut split_verts: Vec<[Vec3; 3]> = faces
+        .iter()
+        .map(|&[a, b, c]| [verts[a], verts[b], verts[c]])
+        .collect();
+
+    let gap = f64::from(seam_gap.clamp(0.0, 1.0));
+    if gap <= 1e-4 || faces.is_empty() {
+        return split_verts;
+    }
+
+    // Uniform physical shift scaled from mean mesh edge length, clamped locally per corner
+    // so skinny/tiny triangles never invert.
+    let mut edge_len_sum = 0.0;
+    let mut edge_len_count = 0usize;
+    for edge in mesh.edges() {
+        let len = verts[edge.v0].distance(verts[edge.v1]);
+        if len > 1e-9 {
+            edge_len_sum += len;
+            edge_len_count += 1;
+        }
+    }
+    let avg_edge_len = if edge_len_count > 0 {
+        edge_len_sum / (edge_len_count as f64)
+    } else {
+        1.0
+    };
+    let target_shift = gap * avg_edge_len * 0.08;
+
+    // Collect incident (face_id, corner_idx) fans around each mesh vertex.
+    let mut incident: Vec<Vec<(usize, usize)>> = vec![Vec::new(); verts.len()];
+    for (fid, tri) in faces.iter().enumerate() {
+        for (corner, &vid) in tri.iter().enumerate() {
+            incident[vid].push((fid, corner));
+        }
+    }
+
+    // Union incident faces around each vertex strictly across JOINED edges.
+    // Faces separated by cut seams stay in distinct fan components.
+    let mut parents: Vec<Vec<usize>> = incident
+        .iter()
+        .map(|list| (0..list.len()).collect())
+        .collect();
+
+    for edge in mesh.edges() {
+        if !pattern.joined_edges.contains(&edge.id) {
+            continue;
+        }
+        let Some(fb) = edge.face_b else {
+            continue;
+        };
+        for vid in [edge.v0, edge.v1] {
+            let inc = &incident[vid];
+            if let (Some(slot_a), Some(slot_b)) = (
+                inc.iter().position(|&(fid, _)| fid == edge.face_a),
+                inc.iter().position(|&(fid, _)| fid == fb),
+            ) {
+                uf_union(&mut parents[vid], slot_a, slot_b);
+            }
+        }
+    }
+
+    // Shift each disconnected fan component slightly inward toward its faces' interior.
+    for (vid, inc) in incident.iter().enumerate() {
+        let degree = inc.len();
+        if degree < 2 {
+            continue;
+        }
+        let mut roots: Vec<usize> = Vec::with_capacity(degree);
+        let mut unique_roots: Vec<usize> = Vec::new();
+        for slot in 0..degree {
+            let r = uf_find(&mut parents[vid], slot);
+            roots.push(r);
+            if !unique_roots.contains(&r) {
+                unique_roots.push(r);
+            }
+        }
+        // Only one connected fan around this vertex -> fully interior to a patch, keep exact position.
+        if unique_roots.len() < 2 {
+            continue;
+        }
+
+        let v_pos = verts[vid];
+        for &root in &unique_roots {
+            let mut inward_sum = Vec3::ZERO;
+            let mut min_edge_len = f64::INFINITY;
+            for (slot, &(fid, corner)) in inc.iter().enumerate() {
+                if roots[slot] != root {
+                    continue;
+                }
+                let tri = faces[fid];
+                let va = verts[tri[(corner + 1) % 3]];
+                let vb = verts[tri[(corner + 2) % 3]];
+                min_edge_len = min_edge_len.min(v_pos.distance(va)).min(v_pos.distance(vb));
+                let opp_mid = (va + vb) * 0.5;
+                if let Some(dir) = (opp_mid - v_pos).normalized() {
+                    inward_sum += dir;
+                }
+            }
+            if let Some(avg_dir) = inward_sum.normalized() {
+                let safe_shift = target_shift.min(min_edge_len * 0.22);
+                let shifted = v_pos + avg_dir * safe_shift;
+                for (slot, &(fid, corner)) in inc.iter().enumerate() {
+                    if roots[slot] == root {
+                        split_verts[fid][corner] = shifted;
+                    }
+                }
+            }
+        }
+    }
+
+    split_verts
 }
 
 #[allow(clippy::too_many_lines)]
@@ -122,10 +336,29 @@ fn project_mesh(
     interaction: InteractionState,
 ) {
     let verts = mesh.vertices();
-    let projected: Vec<Option<crate::ProjectedPoint>> = verts
+    let unsplit: Vec<Option<crate::ProjectedPoint>> = verts
         .iter()
         .map(|&v| camera.project(v, viewport))
         .collect();
+
+    let projected = if options.seam_gap > 1e-3
+        && let Some(pat) = pattern
+    {
+        let split_verts = compute_split_face_vertices(mesh, pat, options.seam_gap);
+        let per_face = split_verts
+            .iter()
+            .map(|&[v0, v1, v2]| {
+                [
+                    camera.project(v0, viewport),
+                    camera.project(v1, viewport),
+                    camera.project(v2, viewport),
+                ]
+            })
+            .collect();
+        ProjectedMeshVerts::Split { unsplit, per_face }
+    } else {
+        ProjectedMeshVerts::Shared(unsplit)
+    };
 
     // Collect 3D face IDs belonging to the currently selected 2D island for synchronized highlighting.
     let selected_faces: BTreeSet<usize> = pattern
@@ -155,10 +388,9 @@ fn project_mesh(
     let mut face_visible = vec![false; face_count];
     let mut occluders: Vec<OccludingTri> = Vec::with_capacity(face_count);
 
-    for (face_id, tri) in mesh.faces().iter().enumerate() {
-        let (Some(p0), Some(p1), Some(p2)) =
-            (projected[tri[0]], projected[tri[1]], projected[tri[2]])
-        else {
+    for (face_id, &tri) in mesh.faces().iter().enumerate() {
+        let [c0, c1, c2] = projected.face_corners(face_id, tri);
+        let (Some(p0), Some(p1), Some(p2)) = (c0, c1, c2) else {
             continue;
         };
 
@@ -282,18 +514,19 @@ fn project_mesh(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn project_mesh_edges(
     scene: &mut Scene3D,
     mesh: &Mesh,
     pattern: Option<&UnfoldedPattern>,
-    projected: &[Option<crate::ProjectedPoint>],
+    projected: &ProjectedMeshVerts,
     face_visible: &[bool],
     options: View3DOptions,
     interaction: InteractionState,
     occluder_grid: Option<&ScreenTriGrid>,
 ) {
     let effective_cull = options.backface_culling && options.opacity >= 0.995;
+    let faces = mesh.faces();
     for edge in mesh.edges() {
         let vis_a = face_visible[edge.face_a];
         let vis_b = edge.face_b.is_some_and(|fb| face_visible[fb]);
@@ -301,35 +534,43 @@ fn project_mesh_edges(
         if !is_hovered && effective_cull && !vis_a && !vis_b {
             continue;
         }
-        let (Some(p0), Some(p1)) = (projected[edge.v0], projected[edge.v1]) else {
-            continue;
-        };
 
         let is_cut = pattern.is_some_and(|pat| pat.cut_edges.contains(&edge.id));
+        let is_open_cut = is_cut || edge.is_boundary();
 
         if is_hovered {
-            let color = match interaction.tool {
-                ToolMode::CutJoin if !edge.is_boundary() => {
-                    if is_cut {
-                        palette::ACTION_JOIN_PREVIEW
-                    } else {
-                        palette::ACTION_CUT_PREVIEW
-                    }
-                }
-                _ => palette::HOVER_EDGE,
+            let hover_pts = if is_open_cut {
+                projected.unsplit_edge(edge.v0, edge.v1)
+            } else {
+                projected
+                    .edge_on_face(edge.face_a, faces[edge.face_a], edge.v0, edge.v1)
+                    .or_else(|| projected.unsplit_edge(edge.v0, edge.v1))
             };
-            scene.highlight_lines.push(DrawLine {
-                p0: p0.screen,
-                p1: p1.screen,
-                color,
-                width_px: 3.8,
-                style: LineStyle::Solid,
-            });
+            if let Some((p0, p1)) = hover_pts {
+                let color = match interaction.tool {
+                    ToolMode::CutJoin if !edge.is_boundary() => {
+                        if is_cut {
+                            palette::ACTION_JOIN_PREVIEW
+                        } else {
+                            palette::ACTION_CUT_PREVIEW
+                        }
+                    }
+                    _ => palette::HOVER_EDGE,
+                };
+                scene.highlight_lines.push(DrawLine {
+                    p0: p0.screen,
+                    p1: p1.screen,
+                    color,
+                    width_px: 3.8,
+                    style: LineStyle::Solid,
+                });
+            }
             continue;
         }
 
-        let styled = if is_cut && options.highlight_cut_seams {
-            Some((palette::CUT_LINE_3D, LineStyle::Solid, 2.3))
+        let styled = if is_open_cut && options.highlight_cut_seams {
+            let width = if is_cut { 2.0 } else { 1.8 };
+            Some((palette::CUT_LINE_3D, LineStyle::Solid, width))
         } else if options.show_fold_colors && edge.fold_kind != FoldKind::Flat {
             let (color, style, width) = match edge.fold_kind {
                 FoldKind::Mountain => (palette::MOUNTAIN_FOLD, LineStyle::Solid, 1.35),
@@ -344,7 +585,48 @@ fn project_mesh_edges(
             None
         };
 
-        if let Some((color, style, width_px)) = styled {
+        let Some((color, style, width_px)) = styled else {
+            continue;
+        };
+
+        if projected.is_split() && is_open_cut {
+            // Outline both separated cut edges independently so the gap is crisply framed.
+            if (!effective_cull || vis_a)
+                && let Some((pa0, pa1)) =
+                    projected.edge_on_face(edge.face_a, faces[edge.face_a], edge.v0, edge.v1)
+            {
+                emit_occluded_edge(
+                    &mut scene.edge_lines,
+                    pa0,
+                    pa1,
+                    edge.face_a,
+                    None,
+                    color,
+                    width_px,
+                    style,
+                    occluder_grid,
+                );
+            }
+            if let Some(fb) = edge.face_b
+                && (!effective_cull || vis_b)
+                && let Some((pb0, pb1)) = projected.edge_on_face(fb, faces[fb], edge.v0, edge.v1)
+            {
+                emit_occluded_edge(
+                    &mut scene.edge_lines,
+                    pb0,
+                    pb1,
+                    fb,
+                    None,
+                    color,
+                    width_px,
+                    style,
+                    occluder_grid,
+                );
+            }
+        } else if let Some((p0, p1)) = projected
+            .edge_on_face(edge.face_a, faces[edge.face_a], edge.v0, edge.v1)
+            .or_else(|| projected.unsplit_edge(edge.v0, edge.v1))
+        {
             emit_occluded_edge(
                 &mut scene.edge_lines,
                 p0,
@@ -828,6 +1110,319 @@ fn build_ground_grid(
     }
 }
 
+fn build_dimension_box_frame(
+    lines: &mut Vec<DrawLine>,
+    mesh: &Mesh,
+    camera: &OrbitCamera3D,
+    viewport: Rect2,
+    options: View3DOptions,
+) {
+    let bbox = mesh.bbox();
+    if !bbox.is_valid() {
+        return;
+    }
+    let min = bbox.min;
+    let max = bbox.max;
+    let size = bbox.size();
+    if size.x.max(size.y).max(size.z) <= 1e-6 {
+        return;
+    }
+
+    let eye = camera.eye();
+    let center = bbox.center();
+    let (bx, fx) = if eye.x >= center.x {
+        (min.x, max.x)
+    } else {
+        (max.x, min.x)
+    };
+    let (by, fy) = if eye.y >= center.y {
+        (min.y, max.y)
+    } else {
+        (max.y, min.y)
+    };
+    let (bz, fz) = if eye.z >= center.z {
+        (min.z, max.z)
+    } else {
+        (max.z, min.z)
+    };
+
+    let frame_color = if options.dark_theme {
+        Color::rgba(148, 163, 184, 115)
+    } else {
+        Color::rgba(100, 116, 139, 130)
+    };
+
+    // Draw the 3 rear faces of the bounding box (9 edges) behind the 3D model.
+    let rear_edges = [
+        // Rear Z plane (floor / ceiling)
+        (Vec3::new(bx, by, bz), Vec3::new(fx, by, bz)),
+        (Vec3::new(fx, by, bz), Vec3::new(fx, fy, bz)),
+        (Vec3::new(fx, fy, bz), Vec3::new(bx, fy, bz)),
+        (Vec3::new(bx, fy, bz), Vec3::new(bx, by, bz)),
+        // Rear X wall
+        (Vec3::new(bx, by, bz), Vec3::new(bx, by, fz)),
+        (Vec3::new(bx, fy, bz), Vec3::new(bx, fy, fz)),
+        (Vec3::new(bx, by, fz), Vec3::new(bx, fy, fz)),
+        // Rear Y wall
+        (Vec3::new(fx, by, bz), Vec3::new(fx, by, fz)),
+        (Vec3::new(bx, by, fz), Vec3::new(fx, by, fz)),
+    ];
+
+    for (a, b) in rear_edges {
+        if let (Some(pa), Some(pb)) = (camera.project(a, viewport), camera.project(b, viewport)) {
+            lines.push(DrawLine {
+                p0: pa.screen,
+                p1: pb.screen,
+                color: frame_color,
+                width_px: 1.0,
+                style: LineStyle::Solid,
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_dimension_annotations(
+    lines: &mut Vec<DrawLine>,
+    labels: &mut Vec<DrawLabel>,
+    mesh: &Mesh,
+    camera: &OrbitCamera3D,
+    viewport: Rect2,
+    options: View3DOptions,
+) {
+    let bbox = mesh.bbox();
+    if !bbox.is_valid() {
+        return;
+    }
+    let min = bbox.min;
+    let max = bbox.max;
+    let size = bbox.size();
+    let max_dim = size.x.max(size.y).max(size.z);
+    if max_dim <= 1e-6 {
+        return;
+    }
+
+    let scale = options.model_scale.max(1e-6);
+    let eye = camera.eye();
+    let center = bbox.center();
+    let (_, right, _) = camera.basis();
+
+    let (bx, fx, sx) = if eye.x >= center.x {
+        (min.x, max.x, 1.0)
+    } else {
+        (max.x, min.x, -1.0)
+    };
+    let (by, fy, sy) = if eye.y >= center.y {
+        (min.y, max.y, 1.0)
+    } else {
+        (max.y, min.y, -1.0)
+    };
+    let bz = if eye.z >= center.z { min.z } else { max.z };
+
+    let offset = max_dim * 0.14;
+    let (ext_color, line_color, label_color) = if options.dark_theme {
+        (
+            Color::rgba(148, 163, 184, 150),
+            Color::rgba(203, 213, 225, 225),
+            Color::rgb(241, 245, 249),
+        )
+    } else {
+        (
+            Color::rgba(100, 116, 139, 165),
+            Color::rgba(51, 65, 85, 235),
+            Color::rgb(15, 23, 42),
+        )
+    };
+
+    // X width along front Y edge on the rear Z plane
+    emit_dimension_bar(
+        lines,
+        labels,
+        camera,
+        viewport,
+        Vec3::new(min.x, fy, bz),
+        Vec3::new(max.x, fy, bz),
+        Vec3::new(0.0, sy, 0.0),
+        offset,
+        &format_dim_mm(size.x * scale),
+        ext_color,
+        line_color,
+        label_color,
+    );
+
+    // Y depth along front X edge on the rear Z plane
+    emit_dimension_bar(
+        lines,
+        labels,
+        camera,
+        viewport,
+        Vec3::new(fx, min.y, bz),
+        Vec3::new(fx, max.y, bz),
+        Vec3::new(sx, 0.0, 0.0),
+        offset,
+        &format_dim_mm(size.y * scale),
+        ext_color,
+        line_color,
+        label_color,
+    );
+
+    // Z height along the outer right-hand vertical edge of the bounding box
+    let score_a = (Vec3::new(fx, by, center.z) - center).dot(right);
+    let score_b = (Vec3::new(bx, fy, center.z) - center).dot(right);
+    let (hx, hy, out_z) = if score_a >= score_b {
+        let dir_x = Vec3::new(sx, 0.0, 0.0);
+        let dir_y = Vec3::new(0.0, -sy, 0.0);
+        let out = if dir_x.dot(right) >= dir_y.dot(right) {
+            dir_x
+        } else {
+            dir_y
+        };
+        (fx, by, out)
+    } else {
+        let dir_x = Vec3::new(-sx, 0.0, 0.0);
+        let dir_y = Vec3::new(0.0, sy, 0.0);
+        let out = if dir_x.dot(right) >= dir_y.dot(right) {
+            dir_x
+        } else {
+            dir_y
+        };
+        (bx, fy, out)
+    };
+    emit_dimension_bar(
+        lines,
+        labels,
+        camera,
+        viewport,
+        Vec3::new(hx, hy, min.z),
+        Vec3::new(hx, hy, max.z),
+        out_z,
+        offset,
+        &format_dim_mm(size.z * scale),
+        ext_color,
+        line_color,
+        label_color,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_dimension_bar(
+    lines: &mut Vec<DrawLine>,
+    labels: &mut Vec<DrawLabel>,
+    camera: &OrbitCamera3D,
+    viewport: Rect2,
+    a0: Vec3,
+    a1: Vec3,
+    out_dir: Vec3,
+    offset: f64,
+    text: &str,
+    ext_color: Color,
+    line_color: Color,
+    label_color: Color,
+) {
+    if a0.distance(a1) <= 1e-5 {
+        return;
+    }
+    let ext_extra = offset * 0.22;
+    let d0 = a0 + out_dir * offset;
+    let d1 = a1 + out_dir * offset;
+    let e0 = a0 + out_dir * (offset + ext_extra);
+    let e1 = a1 + out_dir * (offset + ext_extra);
+
+    let (Some(sd0), Some(sd1)) = (camera.project(d0, viewport), camera.project(d1, viewport))
+    else {
+        return;
+    };
+
+    if let (Some(sa0), Some(se0)) = (camera.project(a0, viewport), camera.project(e0, viewport)) {
+        lines.push(DrawLine {
+            p0: sa0.screen,
+            p1: se0.screen,
+            color: ext_color,
+            width_px: 1.0,
+            style: LineStyle::Solid,
+        });
+    }
+    if let (Some(sa1), Some(se1)) = (camera.project(a1, viewport), camera.project(e1, viewport)) {
+        lines.push(DrawLine {
+            p0: sa1.screen,
+            p1: se1.screen,
+            color: ext_color,
+            width_px: 1.0,
+            style: LineStyle::Solid,
+        });
+    }
+
+    let s0 = sd0.screen;
+    let s1 = sd1.screen;
+    let seg = s1 - s0;
+    let seg_len = seg.length();
+    let mid = (s0 + s1) * 0.5;
+    let mut label_pos = mid;
+
+    if seg_len >= 18.0 {
+        let u = seg * (1.0 / seg_len);
+        let perp = Vec2::new(-u.y, u.x);
+        let gap_half = (text.len() as f64 * 3.8 + 8.0).min(seg_len * 0.42);
+        if seg_len > gap_half * 2.0 + 12.0 {
+            lines.push(DrawLine {
+                p0: s0,
+                p1: mid - u * gap_half,
+                color: line_color,
+                width_px: 1.15,
+                style: LineStyle::Solid,
+            });
+            lines.push(DrawLine {
+                p0: mid + u * gap_half,
+                p1: s1,
+                color: line_color,
+                width_px: 1.15,
+                style: LineStyle::Solid,
+            });
+        } else {
+            lines.push(DrawLine {
+                p0: s0,
+                p1: s1,
+                color: line_color,
+                width_px: 1.15,
+                style: LineStyle::Solid,
+            });
+            label_pos = mid + perp * 11.0;
+        }
+
+        let arrow_len = (seg_len * 0.16).clamp(5.0, 9.0);
+        let arrow_w = arrow_len * 0.38;
+        let tip0_a = s0 + u * arrow_len + perp * arrow_w;
+        let tip0_b = s0 + u * arrow_len - perp * arrow_w;
+        let tip1_a = s1 - u * arrow_len + perp * arrow_w;
+        let tip1_b = s1 - u * arrow_len - perp * arrow_w;
+        for (p0, p1) in [(s0, tip0_a), (s0, tip0_b), (s1, tip1_a), (s1, tip1_b)] {
+            lines.push(DrawLine {
+                p0,
+                p1,
+                color: line_color,
+                width_px: 1.15,
+                style: LineStyle::Solid,
+            });
+        }
+    }
+
+    labels.push(DrawLabel {
+        pos: label_pos,
+        text: text.to_string(),
+        color: label_color,
+        size_px: 12.0,
+        centered: true,
+    });
+}
+
+fn format_dim_mm(mm: f64) -> String {
+    if mm >= 10.0 {
+        format!("{mm:.0}mm")
+    } else {
+        format!("{mm:.1}mm")
+    }
+}
+
 fn build_axis_gizmo(
     lines: &mut Vec<DrawLine>,
     labels: &mut Vec<DrawLabel>,
@@ -872,6 +1467,7 @@ fn build_axis_gizmo(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use foldcraft_core::{UnfoldConfig, unfold_mesh};
 
     #[test]
     fn opaque_3d_renderer_clips_occluded_back_edges_while_transparent_shows_them() {
@@ -954,5 +1550,124 @@ mod tests {
             .expect("auto-oriented cube");
         assert_eq!(fixed.stats().valley_edge_count, 0);
         assert_eq!(fixed.stats().mountain_edge_count, 12);
+    }
+
+    #[test]
+    fn seam_gap_separates_cut_seams_while_keeping_joined_edges_watertight() {
+        let cube = foldcraft_core::primitives::cube(40.0).expect("cube");
+        let pat = unfold_mesh(&cube, &UnfoldConfig::default(), &BTreeSet::new());
+        let split = compute_split_face_vertices(&cube, &pat, 0.5);
+
+        let faces = cube.faces();
+        let mut checked_joined = 0usize;
+        let mut separated_cut = 0usize;
+
+        for edge in cube.edges() {
+            let Some(fb) = edge.face_b else { continue };
+            let fa = edge.face_a;
+            let ca0 = faces[fa].iter().position(|&v| v == edge.v0).expect("v0 a");
+            let ca1 = faces[fa].iter().position(|&v| v == edge.v1).expect("v1 a");
+            let cb0 = faces[fb].iter().position(|&v| v == edge.v0).expect("v0 b");
+            let cb1 = faces[fb].iter().position(|&v| v == edge.v1).expect("v1 b");
+
+            let d0 = split[fa][ca0].distance(split[fb][cb0]);
+            let d1 = split[fa][ca1].distance(split[fb][cb1]);
+
+            if pat.joined_edges.contains(&edge.id) {
+                assert!(
+                    d0 < 1e-9 && d1 < 1e-9,
+                    "joined edge {} must remain watertight (d0={d0}, d1={d1})",
+                    edge.id
+                );
+                checked_joined += 1;
+            } else if pat.cut_edges.contains(&edge.id) && (d0 > 0.05 || d1 > 0.05) {
+                separated_cut += 1;
+            }
+        }
+        assert!(checked_joined > 0);
+        assert!(separated_cut > 0, "cut edges must visually separate when seam_gap > 0");
+    }
+
+    #[test]
+    fn joined_edges_are_hidden_by_default_and_highlighted_only_on_hover() {
+        let cube = foldcraft_core::primitives::cube(40.0).expect("cube");
+        let pat = unfold_mesh(&cube, &UnfoldConfig::default(), &BTreeSet::new());
+        let mut cam = OrbitCamera3D::default();
+        cam.fit_bbox(cube.bbox());
+        let vp = Rect2::new(0.0, 0.0, 600.0, 600.0);
+
+        // Hide cut seams too so any emitted edge_lines can ONLY come from joined edges.
+        let hidden_opts = View3DOptions {
+            highlight_cut_seams: false,
+            show_fold_colors: false,
+            show_wireframe: false,
+            ..View3DOptions::default()
+        };
+        let scene_hidden = build_scene_3d(Some(&cube), Some(&pat), &cam, vp, &hidden_opts);
+        assert!(
+            scene_hidden.edge_lines.is_empty(),
+            "joined edges must have no divider line when show_fold_colors is false"
+        );
+
+        // Hovering a joined edge must still emit its highlight line!
+        let joined_eid = *pat.joined_edges.iter().next().expect("joined edge");
+        let interaction = InteractionState {
+            hovered_edge: Some(joined_eid),
+            ..InteractionState::default()
+        };
+        let scene_hover = build_scene_3d_interactive(
+            Some(&cube),
+            Some(&pat),
+            &cam,
+            vp,
+            &hidden_opts,
+            &interaction,
+        );
+        assert_eq!(scene_hover.highlight_lines.len(), 1);
+
+        // Enabling show_fold_colors reveals the joined fold lines again.
+        let shown_opts = View3DOptions {
+            show_fold_colors: true,
+            ..hidden_opts
+        };
+        let scene_shown = build_scene_3d(Some(&cube), Some(&pat), &cam, vp, &shown_opts);
+        assert!(
+            !scene_shown.edge_lines.is_empty(),
+            "enabling show_fold_colors should display joined fold lines"
+        );
+    }
+
+    #[test]
+    fn dimension_box_emits_scaled_millimeter_labels() {
+        let cube = foldcraft_core::primitives::cube(40.0).expect("cube");
+        let mut cam = OrbitCamera3D::default();
+        cam.fit_bbox(cube.bbox());
+        let vp = Rect2::new(0.0, 0.0, 600.0, 600.0);
+
+        let opts = View3DOptions {
+            show_dimensions: true,
+            model_scale: 2.5, // 40 * 2.5 = 100mm on all 3 axes
+            ..View3DOptions::default()
+        };
+        let scene = build_scene_3d(Some(&cube), None, &cam, vp, &opts);
+        let mm_labels: Vec<&str> = scene
+            .gizmo_labels
+            .iter()
+            .map(|l| l.text.as_str())
+            .filter(|t| t.ends_with("mm"))
+            .collect();
+        assert_eq!(mm_labels, vec!["100mm", "100mm", "100mm"]);
+
+        let off_opts = View3DOptions {
+            show_dimensions: false,
+            ..opts
+        };
+        let scene_off = build_scene_3d(Some(&cube), None, &cam, vp, &off_opts);
+        assert!(
+            !scene_off
+                .gizmo_labels
+                .iter()
+                .any(|l| l.text.ends_with("mm"))
+        );
     }
 }
