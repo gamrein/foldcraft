@@ -16,8 +16,9 @@ use foldcraft_math::{Transform2D, Vec2};
 
 use crate::{
     InteractionState, OrbitCamera3D, PaperPreset, Rect2, Scene2D, Scene3D, SheetCamera2D, ToolMode,
-    UiTheme, View2DOptions, View3DOptions, build_scene_2d_full, build_scene_3d_interactive,
-    pick_2d_edge, pick_2d_face_and_island, pick_3d_edge, pick_3d_face, sheet_pages_bbox,
+    UiTheme, View2DOptions, View3DOptions, build_scene_2d_full, build_scene_3d_cached,
+    compute_split_face_vertices, pick_2d_edge, pick_2d_face_and_island, pick_3d_edge,
+    pick_3d_face, sheet_pages_bbox,
 };
 
 /// Built-in 3D models available from the desktop File/Samples menu.
@@ -64,6 +65,15 @@ struct IslandDragSession {
     start_cursor_mm: Vec2,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SplitCacheKey {
+    mesh_generation: u64,
+    seam_gap_bits: u32,
+    face_count: usize,
+    joined_count: usize,
+    joined_hash: u64,
+}
+
 /// Complete stateful controller behind the FoldCraft desktop application.
 #[derive(Debug, Clone)]
 pub struct AppController {
@@ -83,6 +93,7 @@ pub struct AppController {
     pub status_message: String,
     needs_fit_2d: bool,
     active_drag: Option<IslandDragSession>,
+    split_verts_cache: Option<(SplitCacheKey, Vec<[foldcraft_math::Vec3; 3]>)>,
 }
 
 impl Default for AppController {
@@ -103,6 +114,7 @@ impl Default for AppController {
             status_message: "Bereit".to_string(),
             needs_fit_2d: true,
             active_drag: None,
+            split_verts_cache: None,
         };
         ctrl.load_sample(SampleModel::Icosahedron);
         ctrl
@@ -1059,22 +1071,65 @@ impl AppController {
         self.needs_fit_2d = false;
     }
 
+    /// Builds the 3D scene using cached seam-gap split vertices so orbiting and hovering stay fast.
+    pub fn build_scene_3d_for_viewport(&mut self, vp_3d: Rect2) -> Scene3D {
+        self.view_3d.model_scale = self.engine.document().config.scale;
+        self.view_3d.dark_theme = self.theme == UiTheme::Dark;
+
+        let seam_gap = self.view_3d.seam_gap;
+        if seam_gap > 1e-3 {
+            let doc = self.engine.document();
+            if let (Some(mesh), Some(pat)) = (doc.mesh.as_ref(), doc.pattern.as_ref()) {
+                let mut h = 0xcbf2_9ce4_8422_2325_u64;
+                for &eid in &pat.joined_edges {
+                    h ^= eid as u64;
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+                let key = SplitCacheKey {
+                    mesh_generation: self.mesh_generation,
+                    seam_gap_bits: seam_gap.to_bits(),
+                    face_count: mesh.faces().len(),
+                    joined_count: pat.joined_edges.len(),
+                    joined_hash: h,
+                };
+                let needs_rebuild = self
+                    .split_verts_cache
+                    .as_ref()
+                    .is_none_or(|(cached_key, _)| *cached_key != key);
+                if needs_rebuild {
+                    let verts = compute_split_face_vertices(mesh, pat, seam_gap);
+                    self.split_verts_cache = Some((key, verts));
+                }
+            } else {
+                self.split_verts_cache = None;
+            }
+        } else {
+            self.split_verts_cache = None;
+        }
+
+        let cached_slice = self
+            .split_verts_cache
+            .as_ref()
+            .map(|(_, verts)| verts.as_slice());
+        let doc = self.engine.document();
+        build_scene_3d_cached(
+            doc.mesh.as_ref(),
+            doc.pattern.as_ref(),
+            cached_slice,
+            &self.camera_3d,
+            vp_3d,
+            &self.view_3d,
+            &self.interaction,
+        )
+    }
+
     /// Builds both viewport scenes with synchronized hover/selection highlights and warnings.
     pub fn build_scenes(&mut self, vp_3d: Rect2, vp_2d: Rect2) -> (Scene3D, Scene2D) {
         if self.needs_fit_2d && vp_2d.width > 10.0 && vp_2d.height > 10.0 {
             self.fit_2d_camera(vp_2d);
         }
-        self.view_3d.model_scale = self.engine.document().config.scale;
-        self.view_3d.dark_theme = self.theme == UiTheme::Dark;
+        let scene_3d = self.build_scene_3d_for_viewport(vp_3d);
         let doc = self.engine.document();
-        let scene_3d = build_scene_3d_interactive(
-            doc.mesh.as_ref(),
-            doc.pattern.as_ref(),
-            &self.camera_3d,
-            vp_3d,
-            &self.view_3d,
-            &self.interaction,
-        );
         let materials = doc
             .mesh
             .as_ref()

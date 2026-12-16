@@ -26,6 +26,6 @@ pub use material::{Material, TextureImage, generate_craft_dice_atlas};
 pub use mesh::{FoldKind, Mesh, MeshEdge, MeshStats};
 pub use unfolder::{
     IslandEdge, PatternEdgeKind, UnfoldConfig, UnfoldStrategy, UnfoldedFace, UnfoldedIsland,
-    UnfoldedPattern, find_edge_loop, pack_islands_shelf, unfold_mesh, unfold_mesh_full,
-    unfold_mesh_with_preferences,
+    UnfoldedPattern, apply_local_cut_edge, apply_local_join_edge, find_edge_loop,
+    pack_islands_shelf, unfold_mesh, unfold_mesh_full, unfold_mesh_with_preferences,
 };

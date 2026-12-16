@@ -478,7 +478,29 @@ fn apply_toggle_cut_edge(doc: &mut Document, edge_id: usize) -> Result<(), CoreE
         doc.forced_cuts.remove(&edge_id);
         doc.preferred_joins.insert(edge_id);
     }
-    doc.recompute_unfold()?;
+
+    if doc.pattern.is_none() {
+        doc.recompute_unfold()?;
+        return Ok(());
+    }
+
+    let flat_rad = doc.config.flat_angle_threshold_deg.to_radians();
+    let config = doc.config;
+    if let (Some(mesh), Some(pattern)) = (doc.mesh.as_ref(), doc.pattern.as_mut()) {
+        if currently_joined {
+            crate::apply_local_cut_edge(pattern, mesh, edge_id, flat_rad);
+        } else {
+            crate::apply_local_join_edge(
+                pattern,
+                mesh,
+                edge_id,
+                &config,
+                &doc.forced_cuts,
+                &doc.preferred_joins,
+            );
+        }
+    }
+    doc.regenerate_flaps_in_place()?;
     Ok(())
 }
 
@@ -503,7 +525,7 @@ fn apply_toggle_edge_loop(doc: &mut Document, edge_id: usize) -> Result<(), Core
         .as_ref()
         .is_some_and(|pat| pat.joined_edges.contains(&edge_id));
 
-    for eid in loop_edges {
+    for &eid in &loop_edges {
         if currently_joined {
             doc.preferred_joins.remove(&eid);
             doc.forced_cuts.insert(eid);
@@ -512,7 +534,30 @@ fn apply_toggle_edge_loop(doc: &mut Document, edge_id: usize) -> Result<(), Core
             doc.preferred_joins.insert(eid);
         }
     }
-    doc.recompute_unfold()?;
+
+    if doc.pattern.is_none() {
+        doc.recompute_unfold()?;
+        return Ok(());
+    }
+
+    let config = doc.config;
+    if let (Some(mesh), Some(pattern)) = (doc.mesh.as_ref(), doc.pattern.as_mut()) {
+        for eid in loop_edges {
+            if currently_joined {
+                crate::apply_local_cut_edge(pattern, mesh, eid, flat_rad);
+            } else {
+                crate::apply_local_join_edge(
+                    pattern,
+                    mesh,
+                    eid,
+                    &config,
+                    &doc.forced_cuts,
+                    &doc.preferred_joins,
+                );
+            }
+        }
+    }
+    doc.regenerate_flaps_in_place()?;
     Ok(())
 }
 
@@ -865,6 +910,9 @@ mod tests {
                 engine.execute(Command::ToggleCutEdge(eid)).expect("cut");
             }
         }
+        engine
+            .execute(Command::AutoPackIslands)
+            .expect("pack 6 large faces across multiple pages");
 
         let pat = engine.document().pattern.as_ref().expect("pat");
         assert_eq!(pat.islands.len(), 6, "6 separate 120mm cube faces");
@@ -1388,5 +1436,91 @@ mod tests {
             avg_adj < avg_non_adj * 0.72,
             "gluing partner strips must be placed much closer in 2D than non-partners (avg_adj={avg_adj:.1}mm vs avg_non_adj={avg_non_adj:.1}mm)"
         );
+    }
+
+    #[test]
+    fn local_cut_and_join_updates_only_touched_islands_without_moving_others() {
+        let vase = build_sculpted_vase_mesh(6, 8, 30.0, 120.0);
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "Vase".to_string(),
+                mesh: vase.clone(),
+            })
+            .expect("load");
+        let mut cfg = engine.document().config;
+        cfg.strategy = crate::UnfoldStrategy::RingsZ;
+        cfg.auto_align_islands = true;
+        cfg.flaps.side_rule = crate::FlapSideRule::OneSideTop;
+        engine.execute(Command::UpdateConfig(cfg)).expect("unfold");
+
+        let pat_before = engine.document().pattern.as_ref().expect("pat").clone();
+        assert!(pat_before.islands.len() >= 4, "need >= 4 strips to verify untouched islands");
+
+        // Record exact 2D sheet coordinates of every face on untouched islands (indices >= 2).
+        let target_island_id = 0usize;
+        let cut_target_edge = pat_before.islands[target_island_id]
+            .edges
+            .iter()
+            .find(|e| e.kind != crate::PatternEdgeKind::Cut)
+            .expect("island 0 must have a joined fold edge")
+            .mesh_edge_id;
+
+        let untouched_before: Vec<(usize, [foldcraft_math::Vec2; 3])> = pat_before.islands[2..]
+            .iter()
+            .flat_map(|isl| {
+                isl.faces
+                    .iter()
+                    .map(|f| (f.face_id, isl.face_sheet_vertices(f)))
+            })
+            .collect();
+
+        // 1. Local CUT on island 0 -> must leave every face on untouched islands at the EXACT same 2D coords!
+        engine
+            .execute(Command::ToggleCutEdge(cut_target_edge))
+            .expect("local cut");
+        assert_isometric_and_overlap_free(&vase, engine.document());
+        let pat_after_cut = engine.document().pattern.as_ref().expect("pat");
+        assert!(pat_after_cut.cut_edges.contains(&cut_target_edge));
+
+        for &(fid, expected_tri) in &untouched_before {
+            let isl = pat_after_cut
+                .islands
+                .iter()
+                .find(|i| i.faces.iter().any(|f| f.face_id == fid))
+                .expect("untouched face exists");
+            let face = isl.faces.iter().find(|f| f.face_id == fid).expect("face");
+            let actual = isl.face_sheet_vertices(face);
+            for k in 0..3 {
+                assert!(
+                    actual[k].distance(expected_tri[k]) < 1e-6,
+                    "local Cut must not move untouched island face {fid}!"
+                );
+            }
+        }
+
+        // 2. Local JOIN right back on `cut_target_edge` -> merges only the touched parts, others stay unmoved!
+        engine
+            .execute(Command::ToggleCutEdge(cut_target_edge))
+            .expect("local join");
+        assert_isometric_and_overlap_free(&vase, engine.document());
+        let pat_after_join = engine.document().pattern.as_ref().expect("pat");
+        assert!(pat_after_join.joined_edges.contains(&cut_target_edge));
+
+        for &(fid, expected_tri) in &untouched_before {
+            let isl = pat_after_join
+                .islands
+                .iter()
+                .find(|i| i.faces.iter().any(|f| f.face_id == fid))
+                .expect("untouched face exists");
+            let face = isl.faces.iter().find(|f| f.face_id == fid).expect("face");
+            let actual = isl.face_sheet_vertices(face);
+            for k in 0..3 {
+                assert!(
+                    actual[k].distance(expected_tri[k]) < 1e-6,
+                    "local Join must not move untouched island face {fid}!"
+                );
+            }
+        }
     }
 }

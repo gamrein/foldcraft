@@ -93,6 +93,20 @@ pub fn build_scene_3d_interactive(
     options: &View3DOptions,
     interaction: &InteractionState,
 ) -> Scene3D {
+    build_scene_3d_cached(mesh, pattern, None, camera, viewport, options, interaction)
+}
+
+/// High-performance `Scene3D` builder accepting optional precomputed seam-gap split vertices
+/// so orbiting/hovering avoids recomputing per-vertex Union-Find topology every frame.
+pub fn build_scene_3d_cached(
+    mesh: Option<&Mesh>,
+    pattern: Option<&UnfoldedPattern>,
+    cached_split_verts: Option<&[[Vec3; 3]]>,
+    camera: &OrbitCamera3D,
+    viewport: Rect2,
+    options: &View3DOptions,
+    interaction: &InteractionState,
+) -> Scene3D {
     let mut scene = Scene3D::default();
 
     if options.show_ground_grid {
@@ -112,6 +126,7 @@ pub fn build_scene_3d_interactive(
             &mut scene,
             mesh,
             pattern,
+            cached_split_verts,
             camera,
             viewport,
             *options,
@@ -205,7 +220,8 @@ fn uf_union(parent: &mut [usize], a: usize, b: usize) {
 
 /// Computes per-face 3D corner positions that pull disconnected (cut) tiles slightly apart
 /// along cut seams while keeping connected (joined) faces 100% watertight with zero cracks.
-pub(crate) fn compute_split_face_vertices(
+#[allow(clippy::too_many_lines)]
+pub fn compute_split_face_vertices(
     mesh: &Mesh,
     pattern: &UnfoldedPattern,
     seam_gap: f32,
@@ -222,14 +238,11 @@ pub(crate) fn compute_split_face_vertices(
         return split_verts;
     }
 
-    // Uniform physical shift scaled from mean mesh edge length, clamped locally per corner
-    // so skinny/tiny triangles never invert.
     let mut edge_len_sum = 0.0;
     let mut edge_len_count = 0usize;
     for edge in mesh.edges() {
-        let len = verts[edge.v0].distance(verts[edge.v1]);
-        if len > 1e-9 {
-            edge_len_sum += len;
+        if edge.length > 1e-9 {
+            edge_len_sum += edge.length;
             edge_len_count += 1;
         }
     }
@@ -240,7 +253,6 @@ pub(crate) fn compute_split_face_vertices(
     };
     let target_shift = gap * avg_edge_len * 0.08;
 
-    // Collect incident (face_id, corner_idx) fans around each mesh vertex.
     let mut incident: Vec<Vec<(usize, usize)>> = vec![Vec::new(); verts.len()];
     for (fid, tri) in faces.iter().enumerate() {
         for (corner, &vid) in tri.iter().enumerate() {
@@ -248,15 +260,20 @@ pub(crate) fn compute_split_face_vertices(
         }
     }
 
-    // Union incident faces around each vertex strictly across JOINED edges.
-    // Faces separated by cut seams stay in distinct fan components.
     let mut parents: Vec<Vec<usize>> = incident
         .iter()
         .map(|list| (0..list.len()).collect())
         .collect();
 
+    let mut is_joined = vec![false; mesh.edges().len()];
+    for &eid in &pattern.joined_edges {
+        if eid < is_joined.len() {
+            is_joined[eid] = true;
+        }
+    }
+
     for edge in mesh.edges() {
-        if !pattern.joined_edges.contains(&edge.id) {
+        if !is_joined[edge.id] {
             continue;
         }
         let Some(fb) = edge.face_b else {
@@ -273,7 +290,6 @@ pub(crate) fn compute_split_face_vertices(
         }
     }
 
-    // Shift each disconnected fan component slightly inward toward its faces' interior.
     for (vid, inc) in incident.iter().enumerate() {
         let degree = inc.len();
         if degree < 2 {
@@ -288,7 +304,6 @@ pub(crate) fn compute_split_face_vertices(
                 unique_roots.push(r);
             }
         }
-        // Only one connected fan around this vertex -> fully interior to a patch, keep exact position.
         if unique_roots.len() < 2 {
             continue;
         }
@@ -325,11 +340,12 @@ pub(crate) fn compute_split_face_vertices(
     split_verts
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn project_mesh(
     scene: &mut Scene3D,
     mesh: &Mesh,
     pattern: Option<&UnfoldedPattern>,
+    cached_split_verts: Option<&[[Vec3; 3]]>,
     camera: &OrbitCamera3D,
     viewport: Rect2,
     options: View3DOptions,
@@ -344,8 +360,15 @@ fn project_mesh(
     let projected = if options.seam_gap > 1e-3
         && let Some(pat) = pattern
     {
-        let split_verts = compute_split_face_vertices(mesh, pat, options.seam_gap);
-        let per_face = split_verts
+        let owned_split;
+        let split_slice: &[[Vec3; 3]] = match cached_split_verts {
+            Some(s) if s.len() == mesh.faces().len() => s,
+            _ => {
+                owned_split = compute_split_face_vertices(mesh, pat, options.seam_gap);
+                &owned_split
+            }
+        };
+        let per_face = split_slice
             .iter()
             .map(|&[v0, v1, v2]| {
                 [
@@ -486,7 +509,7 @@ fn project_mesh(
 
     if let Some(grid) = tri_grid.as_ref()
         && grid.tris.len() == scene.triangles.len()
-        && scene.triangles.len() <= 4000
+        && scene.triangles.len() <= 2500
     {
         let order = refine_triangle_order(grid);
         let original = std::mem::take(&mut scene.triangles);
@@ -527,6 +550,15 @@ fn project_mesh_edges(
 ) {
     let effective_cull = options.backface_culling && options.opacity >= 0.995;
     let faces = mesh.faces();
+    let mut is_cut_vec = vec![false; mesh.edges().len()];
+    if let Some(pat) = pattern {
+        for &eid in &pat.cut_edges {
+            if eid < is_cut_vec.len() {
+                is_cut_vec[eid] = true;
+            }
+        }
+    }
+
     for edge in mesh.edges() {
         let vis_a = face_visible[edge.face_a];
         let vis_b = edge.face_b.is_some_and(|fb| face_visible[fb]);
@@ -535,7 +567,7 @@ fn project_mesh_edges(
             continue;
         }
 
-        let is_cut = pattern.is_some_and(|pat| pat.cut_edges.contains(&edge.id));
+        let is_cut = is_cut_vec[edge.id];
         let is_open_cut = is_cut || edge.is_boundary();
 
         if is_hovered {
@@ -672,7 +704,7 @@ fn emit_occluded_edge(
         return;
     }
 
-    let steps = ((len_px / 5.0).ceil() as usize).clamp(2, 32);
+    let steps = ((len_px / 12.0).ceil() as usize).clamp(2, 12);
     let inv_d0 = 1.0 / p0.depth;
     let inv_d1 = 1.0 / p1.depth;
     let inv_steps = 1.0 / (steps as f64);
@@ -737,6 +769,7 @@ struct OccludingTri {
     min_y: f64,
     max_y: f64,
     min_depth: f64,
+    max_depth: f64,
     avg_depth: f64,
 }
 
@@ -763,6 +796,7 @@ impl OccludingTri {
             min_y: p0.screen.y.min(p1.screen.y).min(p2.screen.y),
             max_y: p0.screen.y.max(p1.screen.y).max(p2.screen.y),
             min_depth: p0.depth.min(p1.depth).min(p2.depth),
+            max_depth: p0.depth.max(p1.depth).max(p2.depth),
             avg_depth,
         }
     }
@@ -877,11 +911,11 @@ impl ScreenTriGrid {
 }
 
 /// Computes a perspective-accurate back-to-front drawing order using exact depth comparisons
-/// at 2D overlap points (fixing Painter's Algorithm glitches between large/small triangles).
+/// only where 2D triangles overlap in BOTH screen-space AND Z-depth range.
 #[allow(clippy::too_many_lines)]
 fn refine_triangle_order(grid: &ScreenTriGrid) -> Vec<usize> {
     use std::cmp::Ordering;
-    use std::collections::BinaryHeap;
+    use std::collections::{BinaryHeap, HashSet};
 
     #[derive(Clone, Copy)]
     struct DepthNode {
@@ -910,27 +944,30 @@ fn refine_triangle_order(grid: &ScreenTriGrid) -> Vec<usize> {
     let n = grid.tris.len();
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut in_degree: Vec<usize> = vec![0; n];
-    let mut seen_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut seen_pairs: HashSet<(usize, usize)> = HashSet::with_capacity(n * 2);
 
     for cell in &grid.cells {
-        if cell.len() < 2 || cell.len() > 64 {
+        if cell.len() < 2 || cell.len() > 48 {
             continue;
         }
         for a_pos in 0..cell.len() {
             let i = cell[a_pos];
             let ta = &grid.tris[i];
             for &j in &cell[(a_pos + 1)..] {
+                let tb = &grid.tris[j];
+                // Fast-reject: if Z-intervals are completely disjoint, `avg_depth` already orders them right!
+                if ta.min_depth >= tb.max_depth + 1e-4 || tb.min_depth >= ta.max_depth + 1e-4 {
+                    continue;
+                }
+                if !ta.aabb_overlaps(tb) {
+                    continue;
+                }
                 let pair = if i < j { (i, j) } else { (j, i) };
                 if !seen_pairs.insert(pair) {
                     continue;
                 }
-                let tb = &grid.tris[j];
-                if !ta.aabb_overlaps(tb) {
-                    continue;
-                }
                 if let Some((za, zb)) = compare_overlapping_tri_depths(ta, tb) {
                     if za > zb + 1e-4 {
-                        // `i` is strictly farther than `j` at their overlap -> draw `i` before `j`.
                         adj[i].push(j);
                         in_degree[j] += 1;
                     } else if zb > za + 1e-4 {

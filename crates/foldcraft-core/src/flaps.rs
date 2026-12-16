@@ -489,6 +489,7 @@ fn assign_sequential_pair_ids(
 }
 
 /// Computes a consistent `prefer_side_a` decision per paired edge grouped by contiguous seam chains.
+#[allow(clippy::too_many_lines)]
 fn compute_chain_side_preferences(
     islands: &[UnfoldedIsland],
     cut_occurrences: &BTreeMap<usize, Vec<(usize, usize)>>,
@@ -500,14 +501,57 @@ fn compute_chain_side_preferences(
         return prefs;
     }
 
+    // Group paired cut edges by their unordered island pair ONCE in O(E) instead of rescanning.
+    let mut pair_groups: std::collections::HashMap<(usize, usize), Vec<usize>> =
+        std::collections::HashMap::new();
+    for &eid in paired_order {
+        if let Some(occs) = cut_occurrences.get(&eid)
+            && occs.len() == 2
+        {
+            pair_groups
+                .entry(unordered_pair(occs[0].0, occs[1].0))
+                .or_default()
+                .push(eid);
+        }
+    }
+
     let mut processed: BTreeSet<usize> = BTreeSet::new();
     for &start_eid in paired_order {
         if processed.contains(&start_eid) {
             continue;
         }
-        let chain = find_seam_chain(islands, start_eid);
-        for &eid in &chain {
-            processed.insert(eid);
+        let Some(start_occs) = cut_occurrences.get(&start_eid) else {
+            continue;
+        };
+        if start_occs.len() != 2 {
+            continue;
+        }
+        let target_pair = unordered_pair(start_occs[0].0, start_occs[1].0);
+        let group = pair_groups
+            .get(&target_pair)
+            .map_or(&[][..], Vec::as_slice);
+
+        let mut chain: Vec<usize> = vec![start_eid];
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        processed.insert(start_eid);
+        queue.push_back(start_eid);
+
+        while let Some(curr_eid) = queue.pop_front() {
+            let Some(curr_occs) = cut_occurrences.get(&curr_eid) else {
+                continue;
+            };
+            for &cand_eid in group {
+                if processed.contains(&cand_eid) {
+                    continue;
+                }
+                if let Some(cand_occs) = cut_occurrences.get(&cand_eid)
+                    && occurrences_share_endpoint(islands, curr_occs, cand_occs)
+                {
+                    processed.insert(cand_eid);
+                    chain.push(cand_eid);
+                    queue.push_back(cand_eid);
+                }
+            }
         }
 
         // Group each edge's two occurrences into a consistent logical Side 0 vs Side 1 across the chain:
@@ -574,7 +618,6 @@ fn compute_chain_side_preferences(
                     !side_a_is_lo
                 }
             } else {
-                // Self-seam on a single island: evaluate per edge if single edge or keep chain decision.
                 choose_logical_0
             };
             prefs.insert(eid, prefer_side_a);
@@ -715,15 +758,41 @@ fn sample_flap_color_hint(
     mesh.face_base_color(candidate_face)
 }
 
+#[inline]
+fn poly_aabb(pts: &[Vec2]) -> (f64, f64, f64, f64) {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &p in pts {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    (min_x, max_x, min_y, max_y)
+}
+
 fn flap_collides_with_island(island: &UnfoldedIsland, flap: &GlueFlap, eps_mm: f64) -> bool {
+    let (fx0, fx1, fy0, fy1) = poly_aabb(&flap.polygon);
     let flap_tris = flap.triangles();
-    for f_tri in flap_tris {
-        for face in &island.faces {
+    for face in &island.faces {
+        let (ax0, ax1, ay0, ay1) = poly_aabb(&face.vertices_2d);
+        if fx1 < ax0 - eps_mm || fx0 > ax1 + eps_mm || fy1 < ay0 - eps_mm || fy0 > ay1 + eps_mm {
+            continue;
+        }
+        for f_tri in flap_tris {
             if triangles_strictly_overlap(f_tri, face.vertices_2d, eps_mm) {
                 return true;
             }
         }
-        for existing in &island.flaps {
+    }
+    for existing in &island.flaps {
+        let (ex0, ex1, ey0, ey1) = poly_aabb(&existing.polygon);
+        if fx1 < ex0 - eps_mm || fx0 > ex1 + eps_mm || fy1 < ey0 - eps_mm || fy0 > ey1 + eps_mm {
+            continue;
+        }
+        for f_tri in flap_tris {
             for e_tri in existing.triangles() {
                 if triangles_strictly_overlap(f_tri, e_tri, eps_mm) {
                     return true;

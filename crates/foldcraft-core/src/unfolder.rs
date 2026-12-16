@@ -281,20 +281,33 @@ impl UnfoldedIsland {
         if self.faces.is_empty() {
             return;
         }
-        let mut candidate_angles: Vec<f64> = vec![0.0];
+        let mut seen_bucket = [false; 91];
+        let mut candidate_angles: Vec<f64> = Vec::with_capacity(32);
+        let mut push_angle = |raw: f64| {
+            let norm = raw.rem_euclid(std::f64::consts::FRAC_PI_2);
+            let bucket = ((norm / std::f64::consts::FRAC_PI_2) * 90.0).round() as usize;
+            let b = bucket.min(90);
+            if !seen_bucket[b] {
+                seen_bucket[b] = true;
+                candidate_angles.push(raw);
+            }
+        };
+        push_angle(0.0);
+        let mut added_cut = false;
         for e in &self.edges {
             if e.kind == PatternEdgeKind::Cut {
                 let d = e.p1 - e.p0;
                 if d.length_sq() > 1e-10 {
-                    candidate_angles.push(-d.y.atan2(d.x));
+                    push_angle(-d.y.atan2(d.x));
+                    added_cut = true;
                 }
             }
         }
-        if candidate_angles.len() == 1 {
+        if !added_cut {
             for e in &self.edges {
                 let d = e.p1 - e.p0;
                 if d.length_sq() > 1e-10 {
-                    candidate_angles.push(-d.y.atan2(d.x));
+                    push_angle(-d.y.atan2(d.x));
                 }
             }
         }
@@ -1121,6 +1134,7 @@ fn grow_raw_island(
         material_id: mesh.face_material_index(seed_face),
         uvs: mesh.face_uvs(seed_face),
     }];
+    let mut island_face_bboxes: Vec<BBox2> = vec![tri_bbox_2d([q0, q1, q2])];
     let mut face_to_idx: HashMap<usize, usize> = HashMap::new();
     face_to_idx.insert(seed_face, 0);
     let mut island_joined_edges: BTreeSet<usize> = BTreeSet::new();
@@ -1279,9 +1293,14 @@ fn grow_raw_island(
             }
         }
 
+        let child_bb = tri_bbox_2d(child_2d);
         let overlaps = island_faces
             .iter()
-            .any(|existing| triangles_strictly_overlap(existing.vertices_2d, child_2d, eps));
+            .zip(island_face_bboxes.iter())
+            .any(|(existing, bb)| {
+                bb.intersects(child_bb, eps)
+                    && triangles_strictly_overlap(existing.vertices_2d, child_2d, eps)
+            });
         if overlaps {
             continue;
         }
@@ -1294,6 +1313,7 @@ fn grow_raw_island(
             material_id: mesh.face_material_index(cand.to_face),
             uvs: mesh.face_uvs(cand.to_face),
         });
+        island_face_bboxes.push(child_bb);
         face_to_idx.insert(cand.to_face, new_idx);
         joined_edges.insert(cand.edge_id);
         island_joined_edges.insert(cand.edge_id);
@@ -1367,12 +1387,23 @@ fn raw_faces_aligned_extents(faces: &[UnfoldedFace]) -> (f64, f64) {
     if faces.is_empty() {
         return (0.0, 0.0);
     }
-    let mut angles: Vec<f64> = vec![0.0];
+    // Deduplicate candidate angles into 2-degree buckets in [0, PI/2) for O(F) performance.
+    let mut seen_bucket = [false; 46];
+    let mut angles: Vec<f64> = Vec::with_capacity(24);
+    let mut push_angle = |raw: f64| {
+        let norm = raw.rem_euclid(std::f64::consts::FRAC_PI_2);
+        let b = (((norm / std::f64::consts::FRAC_PI_2) * 45.0).round() as usize).min(45);
+        if !seen_bucket[b] {
+            seen_bucket[b] = true;
+            angles.push(raw);
+        }
+    };
+    push_angle(0.0);
     for f in faces {
         for slot in 0..3 {
             let d = f.vertices_2d[(slot + 1) % 3] - f.vertices_2d[slot];
             if d.length_sq() > 1e-10 {
-                angles.push(-d.y.atan2(d.x));
+                push_angle(-d.y.atan2(d.x));
             }
         }
     }
@@ -1457,6 +1488,10 @@ fn try_graft_faces(
     let eps = config.overlap_epsilon_mm;
     let verts = mesh.vertices();
     let mut combined = host.faces.clone();
+    let mut combined_bboxes: Vec<BBox2> = combined
+        .iter()
+        .map(|f| tri_bbox_2d(f.vertices_2d))
+        .collect();
     let mut newly_joined = BTreeSet::new();
     let mut placed_donors: HashMap<usize, usize> = HashMap::new();
 
@@ -1492,10 +1527,11 @@ fn try_graft_faces(
                 w2
             };
         }
-        if combined
-            .iter()
-            .any(|existing| triangles_strictly_overlap(existing.vertices_2d, child_2d, eps))
-        {
+        let child_bb = tri_bbox_2d(child_2d);
+        if combined.iter().zip(combined_bboxes.iter()).any(|(ex, bb)| {
+            bb.intersects(child_bb, eps)
+                && triangles_strictly_overlap(ex.vertices_2d, child_2d, eps)
+        }) {
             return None;
         }
 
@@ -1506,6 +1542,7 @@ fn try_graft_faces(
             material_id: mesh.face_material_index(d_fid),
             uvs: mesh.face_uvs(d_fid),
         });
+        combined_bboxes.push(child_bb);
         placed_donors.insert(d_fid, new_idx);
         newly_joined.insert(eid);
 
@@ -2534,4 +2571,704 @@ pub fn pack_islands_shelf(islands: &mut [UnfoldedIsland], config: &UnfoldConfig)
         let current_min = islands[idx].sheet_bbox().min;
         islands[idx].transform.translation = target_min - current_min;
     }
+}
+
+/// Converts all faces of `island` into 2D sheet coordinates (mm).
+fn island_faces_in_sheet(island: &UnfoldedIsland) -> Vec<UnfoldedFace> {
+    island
+        .faces
+        .iter()
+        .map(|f| UnfoldedFace {
+            face_id: f.face_id,
+            vertices_2d: island.face_sheet_vertices(f),
+            material_id: f.material_id,
+            uvs: f.uvs,
+        })
+        .collect()
+}
+
+/// Computes the mean centroid of a slice of unfolded faces.
+fn faces_mean_centroid(faces: &[UnfoldedFace]) -> Vec2 {
+    if faces.is_empty() {
+        return Vec2::ZERO;
+    }
+    let mut sum = Vec2::ZERO;
+    for f in faces {
+        sum += tri_centroid_2d(f.vertices_2d);
+    }
+    sum * (1.0 / (faces.len() as f64))
+}
+
+/// Rebuilds an `UnfoldedIsland` from faces already positioned in sheet coordinates (mm),
+/// keeping every vertex at its exact sheet position (with `transform.rotation_rad == 0.0`).
+fn rebuild_island_from_sheet_faces(
+    island_id: usize,
+    mesh: &Mesh,
+    sheet_faces: Vec<UnfoldedFace>,
+    global_joined_edges: &BTreeSet<usize>,
+    flat_threshold_rad: f64,
+) -> UnfoldedIsland {
+    let mut raw_bbox = BBox2::empty();
+    for f in &sheet_faces {
+        for &p in &f.vertices_2d {
+            raw_bbox.expand_point(p);
+        }
+    }
+    let sheet_min = if raw_bbox.is_valid() {
+        raw_bbox.min
+    } else {
+        Vec2::ZERO
+    };
+    let face_set: BTreeSet<usize> = sheet_faces.iter().map(|f| f.face_id).collect();
+    let mut local_joined = BTreeSet::new();
+    for f in &sheet_faces {
+        if let Some(f_edges) = mesh.face_edges(f.face_id) {
+            for eid in f_edges {
+                if global_joined_edges.contains(&eid)
+                    && mesh.edges()[eid]
+                        .other_face(f.face_id)
+                        .is_some_and(|other| face_set.contains(&other))
+                {
+                    local_joined.insert(eid);
+                }
+            }
+        }
+    }
+    let mut island = build_island(
+        island_id,
+        mesh,
+        sheet_faces,
+        &local_joined,
+        flat_threshold_rad,
+    );
+    island.transform = Transform2D::new(sheet_min, 0.0);
+    island
+}
+
+/// Splits a single island locally along a currently-joined `edge_id` without touching any other
+/// island on the 2D sheet. Returns `true` if the pattern was modified.
+#[allow(clippy::too_many_lines)]
+pub fn apply_local_cut_edge(
+    pattern: &mut UnfoldedPattern,
+    mesh: &Mesh,
+    edge_id: usize,
+    flat_threshold_rad: f64,
+) -> bool {
+    let Some(edge) = mesh.edges().get(edge_id) else {
+        return false;
+    };
+    if edge.is_boundary() || !pattern.joined_edges.contains(&edge_id) {
+        return false;
+    }
+    let Some(isl_idx) = pattern
+        .islands
+        .iter()
+        .position(|isl| isl.faces.iter().any(|f| f.face_id == edge.face_a))
+    else {
+        return false;
+    };
+
+    pattern.joined_edges.remove(&edge_id);
+    pattern.cut_edges.insert(edge_id);
+
+    let sheet_faces = island_faces_in_sheet(&pattern.islands[isl_idx]);
+    let face_to_slot: HashMap<usize, usize> = sheet_faces
+        .iter()
+        .enumerate()
+        .map(|(slot, f)| (f.face_id, slot))
+        .collect();
+
+    // Partition this island's faces into connected components over remaining `joined_edges`.
+    let mut visited = vec![false; sheet_faces.len()];
+    let mut components: Vec<Vec<UnfoldedFace>> = Vec::new();
+    for start in 0..sheet_faces.len() {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut stack = vec![start];
+        let mut comp = Vec::new();
+        while let Some(slot) = stack.pop() {
+            let f = sheet_faces[slot];
+            comp.push(f);
+            if let Some(f_edges) = mesh.face_edges(f.face_id) {
+                for eid in f_edges {
+                    if !pattern.joined_edges.contains(&eid) {
+                        continue;
+                    }
+                    if let Some(other_fid) = mesh.edges()[eid].other_face(f.face_id)
+                        && let Some(&other_slot) = face_to_slot.get(&other_fid)
+                        && !visited[other_slot]
+                    {
+                        visited[other_slot] = true;
+                        stack.push(other_slot);
+                    }
+                }
+            }
+        }
+        components.push(comp);
+    }
+
+    if components.is_empty() {
+        return false;
+    }
+
+    // Keep the largest component pinned in place; nudge any split-off part slightly outward (~6 mm).
+    components.sort_by_key(|a| std::cmp::Reverse(a.len()));
+    let mut comp_iter = components.into_iter();
+    let Some(main_comp) = comp_iter.next() else {
+        return false;
+    };
+    let main_center = faces_mean_centroid(&main_comp);
+    pattern.islands[isl_idx] = rebuild_island_from_sheet_faces(
+        isl_idx,
+        mesh,
+        main_comp,
+        &pattern.joined_edges,
+        flat_threshold_rad,
+    );
+
+    for split_comp in comp_iter {
+        let split_center = faces_mean_centroid(&split_comp);
+        let nudge_dir = (split_center - main_center)
+            .normalized()
+            .unwrap_or(Vec2::new(1.0, 0.0));
+
+        // Pick the largest small visual separation (up to 6 mm) that does not collide with any
+        // existing island on the 2D sheet; falls back cleanly to 0 mm (guaranteed overlap-free).
+        let mut chosen_faces = split_comp.clone();
+        for dist in [6.0_f64, 3.0, 1.5, 0.0] {
+            let nudge = nudge_dir * dist;
+            let mut candidate = split_comp.clone();
+            if dist > 0.0 {
+                for f in &mut candidate {
+                    for pt in &mut f.vertices_2d {
+                        *pt += nudge;
+                    }
+                }
+            }
+            let cand_isl = rebuild_island_from_sheet_faces(
+                pattern.islands.len(),
+                mesh,
+                candidate.clone(),
+                &pattern.joined_edges,
+                flat_threshold_rad,
+            );
+            let cand_bb = cand_isl.faces_sheet_bbox();
+            let collides = dist > 0.0
+                && pattern.islands.iter().any(|other| {
+                    other.faces_sheet_bbox().intersects(cand_bb, 1e-3)
+                        && islands_strictly_overlap(&cand_isl, other, 1e-3)
+                });
+            if !collides {
+                chosen_faces = candidate;
+                break;
+            }
+        }
+
+        let new_id = pattern.islands.len();
+        pattern.islands.push(rebuild_island_from_sheet_faces(
+            new_id,
+            mesh,
+            chosen_faces,
+            &pattern.joined_edges,
+            flat_threshold_rad,
+        ));
+    }
+
+    for (idx, isl) in pattern.islands.iter_mut().enumerate() {
+        isl.id = idx;
+    }
+    true
+}
+
+/// Grafts `guest_faces` onto `host_sheet_faces` across `attach_edge_id`, preserving `guest`'s
+/// existing internal `joined_edges` topology. Returns `Some(combined_sheet_faces)` when overlap-free.
+fn try_graft_preserving_tree(
+    host_sheet_faces: &[UnfoldedFace],
+    guest_faces: &BTreeSet<usize>,
+    existing_joined: &BTreeSet<usize>,
+    attach_edge_id: usize,
+    mesh: &Mesh,
+    config: &UnfoldConfig,
+) -> Option<Vec<UnfoldedFace>> {
+    let edge = mesh.edges().get(attach_edge_id)?;
+    let fb = edge.face_b?;
+    let host_has_a = host_sheet_faces.iter().any(|f| f.face_id == edge.face_a);
+    let (host_fid, first_guest) = if host_has_a && guest_faces.contains(&fb) {
+        (edge.face_a, fb)
+    } else if guest_faces.contains(&edge.face_a)
+        && host_sheet_faces.iter().any(|f| f.face_id == fb)
+    {
+        (fb, edge.face_a)
+    } else {
+        return None;
+    };
+
+    let scale = config.scale;
+    let eps = config.overlap_epsilon_mm;
+    let verts = mesh.vertices();
+    let mut combined: Vec<UnfoldedFace> = host_sheet_faces.to_vec();
+    let mut combined_bboxes: Vec<BBox2> = combined
+        .iter()
+        .map(|f| tri_bbox_2d(f.vertices_2d))
+        .collect();
+    let mut placed_guests: HashMap<usize, usize> = HashMap::new();
+
+    let parent_idx = combined.iter().position(|f| f.face_id == host_fid)?;
+    let mut queue: Vec<(usize, usize, usize)> = vec![(parent_idx, first_guest, attach_edge_id)];
+
+    while let Some((p_idx, g_fid, eid)) = queue.pop() {
+        if placed_guests.contains_key(&g_fid) {
+            continue;
+        }
+        let parent_fid = combined[p_idx].face_id;
+        let parent_tri = mesh.faces()[parent_fid];
+        let parent_2d = combined[p_idx].vertices_2d;
+        let (u_idx, v_idx, u2, v2) =
+            find_directed_edge_in_face(mesh, parent_fid, parent_tri, parent_2d, eid)?;
+        let w_idx = mesh.opposite_vertex(g_fid, u_idx, v_idx)?;
+        let w2 = unfold_adjacent_triangle(
+            verts[u_idx] * scale,
+            verts[v_idx] * scale,
+            verts[w_idx] * scale,
+            u2,
+            v2,
+        )?;
+        let child_tri = mesh.faces()[g_fid];
+        let mut child_2d = [Vec2::ZERO; 3];
+        for (slot, &vid) in child_tri.iter().enumerate() {
+            child_2d[slot] = if vid == u_idx {
+                u2
+            } else if vid == v_idx {
+                v2
+            } else {
+                w2
+            };
+        }
+        let child_bb = tri_bbox_2d(child_2d);
+        let overlaps = combined.iter().zip(combined_bboxes.iter()).any(|(ex, bb)| {
+            bb.intersects(child_bb, eps)
+                && triangles_strictly_overlap(ex.vertices_2d, child_2d, eps)
+        });
+        if overlaps {
+            return None;
+        }
+
+        let new_idx = combined.len();
+        combined.push(UnfoldedFace {
+            face_id: g_fid,
+            vertices_2d: child_2d,
+            material_id: mesh.face_material_index(g_fid),
+            uvs: mesh.face_uvs(g_fid),
+        });
+        combined_bboxes.push(child_bb);
+        placed_guests.insert(g_fid, new_idx);
+
+        if let Some(g_edges) = mesh.face_edges(g_fid) {
+            for next_eid in g_edges {
+                if !existing_joined.contains(&next_eid) {
+                    continue;
+                }
+                if let Some(other) = mesh.edges()[next_eid].other_face(g_fid)
+                    && guest_faces.contains(&other)
+                    && !placed_guests.contains_key(&other)
+                {
+                    queue.push((new_idx, other, next_eid));
+                }
+            }
+        }
+    }
+
+    if placed_guests.len() == guest_faces.len() {
+        Some(combined)
+    } else {
+        None
+    }
+}
+
+fn tri_bbox_2d(tri: [Vec2; 3]) -> BBox2 {
+    BBox2 {
+        min: Vec2::new(
+            tri[0].x.min(tri[1].x).min(tri[2].x),
+            tri[0].y.min(tri[1].y).min(tri[2].y),
+        ),
+        max: Vec2::new(
+            tri[0].x.max(tri[1].x).max(tri[2].x),
+            tri[0].y.max(tri[1].y).max(tri[2].y),
+        ),
+    }
+}
+
+/// Locally re-unfolds ONLY `face_subset` (anchored at `anchor_face` / `anchor_2d`), giving
+/// `priority_edge_id` top priority so it joins cleanly without touching any other island.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn unfold_face_subset_local(
+    mesh: &Mesh,
+    face_subset: &BTreeSet<usize>,
+    anchor_face: usize,
+    anchor_2d: [Vec2; 3],
+    priority_edge_id: usize,
+    forced_cuts: &BTreeSet<usize>,
+    preferred_joins: &BTreeSet<usize>,
+    config: &UnfoldConfig,
+) -> (Vec<Vec<UnfoldedFace>>, BTreeSet<usize>) {
+    let scale = config.scale;
+    let eps = config.overlap_epsilon_mm;
+    let flat_rad = config.flat_angle_threshold_deg.to_radians();
+    let verts = mesh.vertices();
+
+    let mut visited: BTreeSet<usize> = BTreeSet::new();
+    let mut new_joins: BTreeSet<usize> = BTreeSet::new();
+    let mut result_components: Vec<Vec<UnfoldedFace>> = Vec::new();
+
+    // Grow primary component first starting from `anchor_face`, then any remaining unvisited faces.
+    let mut seeds: Vec<usize> = vec![anchor_face];
+    for &fid in face_subset {
+        if fid != anchor_face {
+            seeds.push(fid);
+        }
+    }
+
+    for seed in seeds {
+        if visited.contains(&seed) {
+            continue;
+        }
+        let seed_2d = if seed == anchor_face {
+            anchor_2d
+        } else if let Some([p0, p1, p2]) = mesh.face_positions(seed)
+            && let Some(q) = place_root_triangle(p0 * scale, p1 * scale, p2 * scale)
+        {
+            q
+        } else {
+            visited.insert(seed);
+            continue;
+        };
+
+        visited.insert(seed);
+        let mut comp_faces = vec![UnfoldedFace {
+            face_id: seed,
+            vertices_2d: seed_2d,
+            material_id: mesh.face_material_index(seed),
+            uvs: mesh.face_uvs(seed),
+        }];
+        let mut comp_bboxes = vec![tri_bbox_2d(seed_2d)];
+        let mut face_to_idx: HashMap<usize, usize> = HashMap::new();
+        face_to_idx.insert(seed, 0);
+        let mut heap: BinaryHeap<CandidateEdge> = BinaryHeap::new();
+
+        let push_local = |fid: usize, visited_set: &BTreeSet<usize>, h: &mut BinaryHeap<CandidateEdge>| {
+            if let Some(edges) = mesh.face_edges(fid) {
+                for eid in edges {
+                    if forced_cuts.contains(&eid) {
+                        continue;
+                    }
+                    let e = &mesh.edges()[eid];
+                    if let Some(other) = e.other_face(fid)
+                        && face_subset.contains(&other)
+                        && !visited_set.contains(&other)
+                    {
+                        let p = if eid == priority_edge_id {
+                            10_000_000.0
+                        } else if preferred_joins.contains(&eid) {
+                            1_000_000.0
+                        } else if e.dihedral_angle_rad.abs() <= flat_rad {
+                            50_000.0
+                        } else {
+                            (std::f64::consts::PI - e.dihedral_angle_rad.abs()) * 10.0 + e.length
+                        };
+                        h.push(CandidateEdge {
+                            priority: p,
+                            edge_id: eid,
+                            from_face: fid,
+                            to_face: other,
+                        });
+                    }
+                }
+            }
+        };
+
+        push_local(seed, &visited, &mut heap);
+
+        while let Some(cand) = heap.pop() {
+            if visited.contains(&cand.to_face) || forced_cuts.contains(&cand.edge_id) {
+                continue;
+            }
+            let Some(&p_idx) = face_to_idx.get(&cand.from_face) else {
+                continue;
+            };
+            let parent_tri = mesh.faces()[cand.from_face];
+            let parent_2d = comp_faces[p_idx].vertices_2d;
+            let Some((u_idx, v_idx, u2, v2)) =
+                find_directed_edge_in_face(mesh, cand.from_face, parent_tri, parent_2d, cand.edge_id)
+            else {
+                continue;
+            };
+            let Some(w_idx) = mesh.opposite_vertex(cand.to_face, u_idx, v_idx) else {
+                continue;
+            };
+            let Some(w2) = unfold_adjacent_triangle(
+                verts[u_idx] * scale,
+                verts[v_idx] * scale,
+                verts[w_idx] * scale,
+                u2,
+                v2,
+            ) else {
+                continue;
+            };
+            let child_tri = mesh.faces()[cand.to_face];
+            let mut child_2d = [Vec2::ZERO; 3];
+            for (slot, &vid) in child_tri.iter().enumerate() {
+                child_2d[slot] = if vid == u_idx {
+                    u2
+                } else if vid == v_idx {
+                    v2
+                } else {
+                    w2
+                };
+            }
+            let child_bb = tri_bbox_2d(child_2d);
+            let overlaps = comp_faces.iter().zip(comp_bboxes.iter()).any(|(ex, bb)| {
+                bb.intersects(child_bb, eps)
+                    && triangles_strictly_overlap(ex.vertices_2d, child_2d, eps)
+            });
+            if overlaps {
+                continue;
+            }
+
+            visited.insert(cand.to_face);
+            let new_idx = comp_faces.len();
+            comp_faces.push(UnfoldedFace {
+                face_id: cand.to_face,
+                vertices_2d: child_2d,
+                material_id: mesh.face_material_index(cand.to_face),
+                uvs: mesh.face_uvs(cand.to_face),
+            });
+            comp_bboxes.push(child_bb);
+            face_to_idx.insert(cand.to_face, new_idx);
+            new_joins.insert(cand.edge_id);
+            push_local(cand.to_face, &visited, &mut heap);
+        }
+
+        result_components.push(comp_faces);
+    }
+
+    (result_components, new_joins)
+}
+
+/// Joins a currently-cut `edge_id` locally, snapping the smaller island onto the larger host
+/// island in place (or locally re-unfolding only the touched island(s) on a cycle/overlap)
+/// without re-unfolding or moving any other island on the 2D sheet.
+#[allow(clippy::too_many_lines)]
+pub fn apply_local_join_edge(
+    pattern: &mut UnfoldedPattern,
+    mesh: &Mesh,
+    edge_id: usize,
+    config: &UnfoldConfig,
+    forced_cuts: &BTreeSet<usize>,
+    preferred_joins: &BTreeSet<usize>,
+) -> bool {
+    let Some(edge) = mesh.edges().get(edge_id) else {
+        return false;
+    };
+    let Some(fb) = edge.face_b else {
+        return false;
+    };
+    if pattern.joined_edges.contains(&edge_id) {
+        return false;
+    }
+
+    let Some(idx_a) = pattern
+        .islands
+        .iter()
+        .position(|isl| isl.faces.iter().any(|f| f.face_id == edge.face_a))
+    else {
+        return false;
+    };
+    let Some(idx_b) = pattern
+        .islands
+        .iter()
+        .position(|isl| isl.faces.iter().any(|f| f.face_id == fb))
+    else {
+        return false;
+    };
+
+    let flat_rad = config.flat_angle_threshold_deg.to_radians();
+
+    if idx_a != idx_b {
+        // Joining two distinct islands: keep the larger host pinned, snap the smaller guest onto it.
+        let (host_idx, guest_idx, anchor_fid) =
+            if pattern.islands[idx_a].faces.len() >= pattern.islands[idx_b].faces.len() {
+                (idx_a, idx_b, edge.face_a)
+            } else {
+                (idx_b, idx_a, fb)
+            };
+
+        let host_sheet_faces = island_faces_in_sheet(&pattern.islands[host_idx]);
+        let guest_face_set: BTreeSet<usize> = pattern.islands[guest_idx]
+            .faces
+            .iter()
+            .map(|f| f.face_id)
+            .collect();
+
+        if let Some(combined_sheet) = try_graft_preserving_tree(
+            &host_sheet_faces,
+            &guest_face_set,
+            &pattern.joined_edges,
+            edge_id,
+            mesh,
+            config,
+        ) {
+            pattern.joined_edges.insert(edge_id);
+            pattern.cut_edges.remove(&edge_id);
+            pattern.islands[host_idx] = rebuild_island_from_sheet_faces(
+                host_idx,
+                mesh,
+                combined_sheet,
+                &pattern.joined_edges,
+                flat_rad,
+            );
+            pattern.islands.remove(guest_idx);
+            for (i, isl) in pattern.islands.iter_mut().enumerate() {
+                isl.id = i;
+            }
+            return true;
+        }
+
+        // Overlap fallback: locally re-unfold ONLY `host ∪ guest` anchored at `anchor_fid`.
+        let mut subset: BTreeSet<usize> = host_sheet_faces.iter().map(|f| f.face_id).collect();
+        subset.extend(&guest_face_set);
+        let anchor_2d = host_sheet_faces
+            .iter()
+            .find(|f| f.face_id == anchor_fid)
+            .map_or([Vec2::ZERO; 3], |f| f.vertices_2d);
+        let host_center = faces_mean_centroid(&host_sheet_faces);
+
+        // Clear old internal joins inside `subset`.
+        for e in mesh.edges() {
+            if subset.contains(&e.face_a)
+                && e.face_b.is_some_and(|other| subset.contains(&other))
+            {
+                pattern.joined_edges.remove(&e.id);
+                pattern.cut_edges.insert(e.id);
+            }
+        }
+
+        let (comps, new_joins) = unfold_face_subset_local(
+            mesh,
+            &subset,
+            anchor_fid,
+            anchor_2d,
+            edge_id,
+            forced_cuts,
+            preferred_joins,
+            config,
+        );
+        for eid in new_joins {
+            pattern.joined_edges.insert(eid);
+            pattern.cut_edges.remove(&eid);
+        }
+
+        let mut comp_iter = comps.into_iter();
+        if let Some(main_comp) = comp_iter.next() {
+            pattern.islands[host_idx] = rebuild_island_from_sheet_faces(
+                host_idx,
+                mesh,
+                main_comp,
+                &pattern.joined_edges,
+                flat_rad,
+            );
+            pattern.islands.remove(guest_idx);
+            let mut offset_step = 1.0_f64;
+            for mut extra in comp_iter {
+                let extra_center = faces_mean_centroid(&extra);
+                let shift = (host_center + Vec2::new(offset_step * 25.0, 12.0)) - extra_center;
+                for f in &mut extra {
+                    for pt in &mut f.vertices_2d {
+                        *pt += shift;
+                    }
+                }
+                let nid = pattern.islands.len();
+                pattern.islands.push(rebuild_island_from_sheet_faces(
+                    nid,
+                    mesh,
+                    extra,
+                    &pattern.joined_edges,
+                    flat_rad,
+                ));
+                offset_step += 1.0;
+            }
+            for (i, isl) in pattern.islands.iter_mut().enumerate() {
+                isl.id = i;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    // Same-island cycle join: locally re-unfold ONLY `pattern.islands[idx_a]` anchored at `face_a`.
+    let sheet_faces = island_faces_in_sheet(&pattern.islands[idx_a]);
+    let subset: BTreeSet<usize> = sheet_faces.iter().map(|f| f.face_id).collect();
+    let anchor_2d = sheet_faces
+        .iter()
+        .find(|f| f.face_id == edge.face_a)
+        .map_or([Vec2::ZERO; 3], |f| f.vertices_2d);
+    let old_center = faces_mean_centroid(&sheet_faces);
+
+    for e in mesh.edges() {
+        if subset.contains(&e.face_a) && e.face_b.is_some_and(|other| subset.contains(&other)) {
+            pattern.joined_edges.remove(&e.id);
+            pattern.cut_edges.insert(e.id);
+        }
+    }
+
+    let (comps, new_joins) = unfold_face_subset_local(
+        mesh,
+        &subset,
+        edge.face_a,
+        anchor_2d,
+        edge_id,
+        forced_cuts,
+        preferred_joins,
+        config,
+    );
+    for eid in new_joins {
+        pattern.joined_edges.insert(eid);
+        pattern.cut_edges.remove(&eid);
+    }
+
+    let mut comp_iter = comps.into_iter();
+    if let Some(main_comp) = comp_iter.next() {
+        pattern.islands[idx_a] = rebuild_island_from_sheet_faces(
+            idx_a,
+            mesh,
+            main_comp,
+            &pattern.joined_edges,
+            flat_rad,
+        );
+        let mut offset_step = 1.0_f64;
+        for mut extra in comp_iter {
+            let extra_center = faces_mean_centroid(&extra);
+            let shift = (old_center + Vec2::new(offset_step * 25.0, 12.0)) - extra_center;
+            for f in &mut extra {
+                for pt in &mut f.vertices_2d {
+                    *pt += shift;
+                }
+            }
+            let nid = pattern.islands.len();
+            pattern.islands.push(rebuild_island_from_sheet_faces(
+                nid,
+                mesh,
+                extra,
+                &pattern.joined_edges,
+                flat_rad,
+            ));
+            offset_step += 1.0;
+        }
+        for (i, isl) in pattern.islands.iter_mut().enumerate() {
+            isl.id = i;
+        }
+        return true;
+    }
+    false
 }

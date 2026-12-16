@@ -27,7 +27,10 @@ pub use render2d::{
     Scene2D, View2DOptions, build_scene_2d, build_scene_2d_full, build_scene_2d_interactive,
     sheet_pages_bbox,
 };
-pub use render3d::{Scene3D, View3DOptions, build_scene_3d, build_scene_3d_interactive};
+pub use render3d::{
+    Scene3D, View3DOptions, build_scene_3d, build_scene_3d_cached, build_scene_3d_interactive,
+    compute_split_face_vertices,
+};
 pub use style::{
     Color, DrawLabel, DrawLine, DrawRect, DrawTriangle, InteractionState, LineStyle, PaperPreset,
     Rect2, ToolMode, UiTheme, palette,

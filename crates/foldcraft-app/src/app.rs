@@ -11,8 +11,7 @@ use foldcraft_core::{
 };
 use foldcraft_math::Vec2;
 use foldcraft_viewport::{
-    AppController, PaperPreset, Rect2, SampleModel, ToolMode, UiTheme, build_scene_3d_interactive,
-    palette,
+    AppController, PaperPreset, Rect2, SampleModel, ToolMode, UiTheme, palette,
 };
 
 use crate::painter::{paint_scene_2d, paint_scene_3d, rect_to_viewport, to_color32};
@@ -1166,24 +1165,14 @@ impl FoldCraftApp {
             self.ctrl.fit_3d_camera();
         }
 
-        // Sync physical millimeter scale and theme contrast for 3D dimension box rendering
-        self.ctrl.view_3d.model_scale = self.ctrl.document().config.scale;
-        self.ctrl.view_3d.dark_theme = self.ctrl.theme == UiTheme::Dark;
+        // Project scene using cached seam-gap split vertices for fast orbiting and hovering
+        let mut scene_3d = self.ctrl.build_scene_3d_for_viewport(vp);
 
-        // First project scene for hit-testing, then update live 3D↔2D hover & handle clicks
-        let mut scene_3d = {
-            let doc = self.ctrl.document();
-            build_scene_3d_interactive(
-                doc.mesh.as_ref(),
-                doc.pattern.as_ref(),
-                &self.ctrl.camera_3d,
-                vp,
-                &self.ctrl.view_3d,
-                &self.ctrl.interaction,
-            )
-        };
+        let is_camera_dragging = response.dragged_by(PointerButton::Primary)
+            || response.dragged_by(PointerButton::Secondary)
+            || response.dragged_by(PointerButton::Middle);
 
-        if response.hovered() && !self.ctrl.is_dragging_island() {
+        if response.hovered() && !is_camera_dragging && !self.ctrl.is_dragging_island() {
             if let Some(pos) = response.hover_pos() {
                 let cursor = Vec2::new(f64::from(pos.x), f64::from(pos.y));
                 let prev = (
@@ -1196,15 +1185,7 @@ impl FoldCraftApp {
                     self.ctrl.interaction.hovered_face,
                 ) != prev
                 {
-                    let doc = self.ctrl.document();
-                    scene_3d = build_scene_3d_interactive(
-                        doc.mesh.as_ref(),
-                        doc.pattern.as_ref(),
-                        &self.ctrl.camera_3d,
-                        vp,
-                        &self.ctrl.view_3d,
-                        &self.ctrl.interaction,
-                    );
+                    scene_3d = self.ctrl.build_scene_3d_for_viewport(vp);
                 }
             }
         }
@@ -1215,15 +1196,7 @@ impl FoldCraftApp {
             let shift_held = ui.ctx().input(|i| i.modifiers.shift);
             let cursor = Vec2::new(f64::from(pos.x), f64::from(pos.y));
             self.ctrl.click_3d_ex(cursor, vp, &scene_3d, shift_held);
-            let doc = self.ctrl.document();
-            scene_3d = build_scene_3d_interactive(
-                doc.mesh.as_ref(),
-                doc.pattern.as_ref(),
-                &self.ctrl.camera_3d,
-                vp,
-                &self.ctrl.view_3d,
-                &self.ctrl.interaction,
-            );
+            scene_3d = self.ctrl.build_scene_3d_for_viewport(vp);
         }
 
         let clipped = painter.with_clip_rect(rect);
