@@ -1,0 +1,1229 @@
+use foldcraft_math::{Transform2D, Vec2};
+
+use crate::flaps::collect_cut_occurrences;
+use crate::{
+    CoreError, Document, FlapConfig, FlapPlacement, IslandFlapAction, Mesh, ScaleAxis,
+    UnfoldConfig, edge_sheet_outward_normal, find_edge_loop, find_seam_chain, pack_islands_shelf,
+};
+
+/// Metadata describing an engine command in the ArtCraft-style command registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub shortcut: Option<&'static str>,
+    pub description: &'static str,
+}
+
+/// Static registry of all core engine commands (shared by GUI, CLI, and automation).
+pub const COMMAND_REGISTRY: &[CommandSpec] = &[
+    CommandSpec {
+        id: "mesh.load",
+        label: "Modell laden",
+        shortcut: Some("Ctrl+O"),
+        description: "Lädt ein 3D-Mesh in das Dokument",
+    },
+    CommandSpec {
+        id: "unfold.all",
+        label: "Neu abwickeln",
+        shortcut: Some("Ctrl+U"),
+        description: "Berechnet das 2D-Schnittmuster aus dem 3D-Modell neu",
+    },
+    CommandSpec {
+        id: "unfold.config",
+        label: "Einstellungen ändern",
+        shortcut: None,
+        description: "Ändert Abwicklungs-Strategie, Papierformat, Abstände oder Faltwinkel",
+    },
+    CommandSpec {
+        id: "unfold.scale",
+        label: "Maßstab setzen",
+        shortcut: None,
+        description: "Setzt den einheitlichen Maßstab (mm pro Modelleinheit)",
+    },
+    CommandSpec {
+        id: "unfold.target_dimension",
+        label: "Zielgröße setzen",
+        shortcut: None,
+        description: "Skaliert das Modell auf eine exakte Ziel-Höhe, -Breite oder -Tiefe in mm",
+    },
+    CommandSpec {
+        id: "seam.toggle",
+        label: "Schnitt / Verbindung umschalten",
+        shortcut: None,
+        description: "Trennt eine Faltkante (Cut) oder verbindet eine Schnittkante (Join)",
+    },
+    CommandSpec {
+        id: "seam.toggle_loop",
+        label: "Kanten-Schleife Cut/Join",
+        shortcut: Some("Shift+Klick"),
+        description: "Trennt oder verbindet eine komplette Kanten-Schleife (Ring/Streifen) in einem Schritt",
+    },
+    CommandSpec {
+        id: "seam.reset",
+        label: "Schnittnähte zurücksetzen",
+        shortcut: None,
+        description: "Entfernt alle manuellen Schnitte/Verbindungen und stellt Auto-Unfold wieder her",
+    },
+    CommandSpec {
+        id: "flap.cycle",
+        label: "Klebelasche umschalten",
+        shortcut: None,
+        description: "Schaltet die Klebelasche einer Schnittkante zwischen Seite A, Seite B und Aus um",
+    },
+    CommandSpec {
+        id: "flap.cycle_chain",
+        label: "Naht-Kette Laschen umschalten",
+        shortcut: Some("Shift+Klick"),
+        description: "Schaltet alle zusammenhängenden Klebelaschen entlang einer Naht gemeinsam um",
+    },
+    CommandSpec {
+        id: "flap.island_action",
+        label: "Insel-Laschen anpassen",
+        shortcut: None,
+        description: "Setzt alle Klebelaschen einer Insel (alle an/aus/umkehren/eine Seite)",
+    },
+    CommandSpec {
+        id: "flap.config",
+        label: "Klebelaschen-Stil ändern",
+        shortcut: None,
+        description: "Ändert Breite, Winkel, Stil oder Einseiten-Regel aller Klebelaschen",
+    },
+    CommandSpec {
+        id: "flap.reset",
+        label: "Klebelaschen zurücksetzen",
+        shortcut: None,
+        description: "Setzt alle manuellen Klebelaschen-Überschreibungen auf Automatik zurück",
+    },
+    CommandSpec {
+        id: "island.move",
+        label: "Insel verschieben",
+        shortcut: None,
+        description: "Verschiebt ein 2D-Bauteil auf dem Schnittbogen",
+    },
+    CommandSpec {
+        id: "island.rotate",
+        label: "Insel drehen",
+        shortcut: None,
+        description: "Dreht ein 2D-Bauteil um seinen Mittelpunkt",
+    },
+    CommandSpec {
+        id: "island.set_transform",
+        label: "Insel transformieren",
+        shortcut: None,
+        description: "Setzt Position und Drehung eines 2D-Bauteils",
+    },
+    CommandSpec {
+        id: "island.align",
+        label: "Streifen ausrichten",
+        shortcut: None,
+        description: "Richtet alle Inseln waagerecht an ihrer Längsachse aus und ordnet sie neu an",
+    },
+    CommandSpec {
+        id: "island.auto_pack",
+        label: "Inseln anordnen (Auto-Pack)",
+        shortcut: None,
+        description: "Ordnet alle 2D-Inseln inkl. Klebelaschen überlappungsfrei über Seiten an",
+    },
+];
+
+/// Every state-mutating user or CLI action is represented as a typed `Command`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    /// Load a 3D mesh into the document and clear previous cuts/flaps/pattern.
+    LoadMesh { name: String, mesh: Mesh },
+    /// Run automatic unfolding with the current configuration, seams, and flaps.
+    UnfoldAll,
+    /// Update the unfolding configuration and re-unfold if a mesh is loaded.
+    UpdateConfig(UnfoldConfig),
+    /// Set uniform scale (mm per model unit) and re-unfold if a mesh is loaded.
+    SetScale(f64),
+    /// Set scale so the model's height matches `target_height_mm`, then re-unfold.
+    SetTargetHeightMm(f64),
+    /// Set scale so the model's chosen axis (`Height`/`Width`/`Depth`) matches `target_mm`.
+    SetTargetDimension { axis: ScaleAxis, target_mm: f64 },
+    /// Toggle a seam on a 3D mesh edge: joined edge -> Cut, cut interior edge -> Join.
+    ToggleCutEdge(usize),
+    /// Trace a 3D edge loop from `edge_id` and cut or join the entire loop atomically.
+    ToggleEdgeLoop(usize),
+    /// Clear all manual `forced_cuts` and `preferred_joins` and re-unfold.
+    ResetSeams,
+    /// Cycle glue flap placement (`Auto -> SideB -> None -> SideA`) for a cut edge in place.
+    CycleEdgeFlap(usize),
+    /// Cycle glue flap placement for the entire contiguous seam chain containing `edge_id`.
+    CycleSeamChainFlaps(usize),
+    /// Batch-update all paired cut flaps belonging to `island_id` (all on/off/flip/one side).
+    SetIslandFlaps {
+        island_id: usize,
+        action: IslandFlapAction,
+    },
+    /// Update global glue flap settings and regenerate flaps in place.
+    UpdateFlapConfig(FlapConfig),
+    /// Clear all per-edge manual flap overrides and regenerate flaps in place.
+    ResetFlaps,
+    /// Translate an unfolded 2D island by `delta_mm` on the sheet.
+    MoveIsland { island_id: usize, delta_mm: Vec2 },
+    /// Rotate an unfolded 2D island around its sheet-space center by `delta_rad` radians.
+    RotateIsland { island_id: usize, delta_rad: f64 },
+    /// Set an island's full 2D transform atomically (used when finishing a live drag).
+    SetIslandTransform {
+        island_id: usize,
+        transform: Transform2D,
+    },
+    /// Align every unfolded island horizontally along its longest axis, regenerate flaps, and re-pack.
+    AlignIslands,
+    /// Re-pack all unfolded islands (including glue flaps) across pages cleanly.
+    AutoPackIslands,
+}
+
+impl Command {
+    /// Stable command identifier matching `COMMAND_REGISTRY`.
+    pub fn id(&self) -> &'static str {
+        match self {
+            Self::LoadMesh { .. } => "mesh.load",
+            Self::UnfoldAll => "unfold.all",
+            Self::UpdateConfig(_) => "unfold.config",
+            Self::SetScale(_) => "unfold.scale",
+            Self::SetTargetHeightMm(_) | Self::SetTargetDimension { .. } => {
+                "unfold.target_dimension"
+            }
+            Self::ToggleCutEdge(_) => "seam.toggle",
+            Self::ToggleEdgeLoop(_) => "seam.toggle_loop",
+            Self::ResetSeams => "seam.reset",
+            Self::CycleEdgeFlap(_) => "flap.cycle",
+            Self::CycleSeamChainFlaps(_) => "flap.cycle_chain",
+            Self::SetIslandFlaps { .. } => "flap.island_action",
+            Self::UpdateFlapConfig(_) => "flap.config",
+            Self::ResetFlaps => "flap.reset",
+            Self::MoveIsland { .. } => "island.move",
+            Self::RotateIsland { .. } => "island.rotate",
+            Self::SetIslandTransform { .. } => "island.set_transform",
+            Self::AlignIslands => "island.align",
+            Self::AutoPackIslands => "island.auto_pack",
+        }
+    }
+
+    /// Human-readable label shown in undo/redo history and CLI logs.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::LoadMesh { .. } => "Modell laden",
+            Self::UnfoldAll => "Neu abwickeln",
+            Self::UpdateConfig(_) => "Einstellungen ändern",
+            Self::SetScale(_) => "Maßstab setzen",
+            Self::SetTargetHeightMm(_) | Self::SetTargetDimension { .. } => "Zielgröße setzen",
+            Self::ToggleCutEdge(_) => "Cut / Join Naht",
+            Self::ToggleEdgeLoop(_) => "Kanten-Schleife Cut/Join",
+            Self::ResetSeams => "Nähte zurücksetzen",
+            Self::CycleEdgeFlap(_) => "Klebelasche umschalten",
+            Self::CycleSeamChainFlaps(_) => "Naht-Kette Laschen",
+            Self::SetIslandFlaps { .. } => "Insel-Laschen anpassen",
+            Self::UpdateFlapConfig(_) => "Klebelaschen-Stil",
+            Self::ResetFlaps => "Laschen zurücksetzen",
+            Self::MoveIsland { .. } => "Insel verschieben",
+            Self::RotateIsland { .. } => "Insel drehen",
+            Self::SetIslandTransform { .. } => "Insel platzieren",
+            Self::AlignIslands => "Streifen ausrichten",
+            Self::AutoPackIslands => "Inseln anordnen",
+        }
+    }
+}
+
+/// Entry stored in the command engine's undo/redo history.
+#[derive(Debug, Clone)]
+pub struct CommandRecord {
+    pub id: &'static str,
+    pub label: &'static str,
+    previous_state: Document,
+}
+
+/// Engine-first state controller providing deterministic execution and unlimited Undo/Redo.
+#[derive(Debug, Clone, Default)]
+pub struct CommandEngine {
+    document: Document,
+    undo_stack: Vec<CommandRecord>,
+    redo_stack: Vec<CommandRecord>,
+}
+
+impl CommandEngine {
+    pub fn new(document: Document) -> Self {
+        Self {
+            document,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    pub fn document(&self) -> &Document {
+        &self.document
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo_labels(&self) -> Vec<&'static str> {
+        self.undo_stack.iter().map(|r| r.label).collect()
+    }
+
+    pub fn redo_labels(&self) -> Vec<&'static str> {
+        self.redo_stack.iter().rev().map(|r| r.label).collect()
+    }
+
+    /// Executes a command atomically; if it fails, the document remains untouched.
+    pub fn execute(&mut self, cmd: Command) -> Result<(), CoreError> {
+        let id = cmd.id();
+        let label = cmd.label();
+        let mut next = self.document.clone();
+        apply_command(&mut next, cmd)?;
+
+        let previous = std::mem::replace(&mut self.document, next);
+        self.undo_stack.push(CommandRecord {
+            id,
+            label,
+            previous_state: previous,
+        });
+        self.redo_stack.clear();
+        Ok(())
+    }
+
+    pub fn undo(&mut self) -> Result<&'static str, CoreError> {
+        let record = self.undo_stack.pop().ok_or(CoreError::NothingToUndo)?;
+        let current = std::mem::replace(&mut self.document, record.previous_state);
+        self.redo_stack.push(CommandRecord {
+            id: record.id,
+            label: record.label,
+            previous_state: current,
+        });
+        Ok(record.label)
+    }
+
+    pub fn redo(&mut self) -> Result<&'static str, CoreError> {
+        let record = self.redo_stack.pop().ok_or(CoreError::NothingToRedo)?;
+        let current = std::mem::replace(&mut self.document, record.previous_state);
+        self.undo_stack.push(CommandRecord {
+            id: record.id,
+            label: record.label,
+            previous_state: current,
+        });
+        Ok(record.label)
+    }
+
+    pub fn undo_to(&mut self, target_undo_len: usize) {
+        while self.undo_stack.len() > target_undo_len {
+            if self.undo().is_err() {
+                break;
+            }
+        }
+    }
+
+    pub fn redo_steps(&mut self, steps: usize) {
+        for _ in 0..steps {
+            if self.redo().is_err() {
+                break;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_command(doc: &mut Document, cmd: Command) -> Result<(), CoreError> {
+    match cmd {
+        Command::LoadMesh { name, mesh } => {
+            doc.name = name;
+            doc.mesh = Some(mesh);
+            doc.forced_cuts.clear();
+            doc.preferred_joins.clear();
+            doc.flap_overrides.clear();
+            doc.pattern = None;
+            Ok(())
+        }
+        Command::UnfoldAll => {
+            doc.recompute_unfold()?;
+            Ok(())
+        }
+        Command::UpdateConfig(cfg) => {
+            if !cfg.scale.is_finite() || cfg.scale <= 0.0 {
+                return Err(CoreError::InvalidScale(cfg.scale));
+            }
+            doc.config = cfg;
+            if doc.mesh.is_some() {
+                doc.recompute_unfold()?;
+            }
+            Ok(())
+        }
+        Command::SetScale(scale) => {
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err(CoreError::InvalidScale(scale));
+            }
+            doc.config.scale = scale;
+            if doc.mesh.is_some() {
+                doc.recompute_unfold()?;
+            }
+            Ok(())
+        }
+        Command::SetTargetHeightMm(target_height_mm) => {
+            let scale = doc.scale_for_target_height(target_height_mm)?;
+            doc.config.scale = scale;
+            doc.recompute_unfold()?;
+            Ok(())
+        }
+        Command::SetTargetDimension { axis, target_mm } => {
+            let scale = doc.scale_for_target_dimension(axis, target_mm)?;
+            doc.config.scale = scale;
+            doc.recompute_unfold()?;
+            Ok(())
+        }
+        Command::ToggleCutEdge(edge_id) => apply_toggle_cut_edge(doc, edge_id),
+        Command::ToggleEdgeLoop(edge_id) => apply_toggle_edge_loop(doc, edge_id),
+        Command::ResetSeams => {
+            doc.forced_cuts.clear();
+            doc.preferred_joins.clear();
+            if doc.mesh.is_some() {
+                doc.recompute_unfold()?;
+            }
+            Ok(())
+        }
+        Command::CycleEdgeFlap(edge_id) => apply_cycle_edge_flap(doc, edge_id),
+        Command::CycleSeamChainFlaps(edge_id) => apply_cycle_seam_chain_flaps(doc, edge_id),
+        Command::SetIslandFlaps { island_id, action } => {
+            apply_island_flap_action(doc, island_id, action)
+        }
+        Command::UpdateFlapConfig(flap_cfg) => {
+            doc.config.flaps = flap_cfg;
+            if doc.mesh.is_some() {
+                doc.regenerate_flaps_in_place()?;
+            }
+            Ok(())
+        }
+        Command::ResetFlaps => {
+            doc.flap_overrides.clear();
+            if doc.mesh.is_some() {
+                doc.regenerate_flaps_in_place()?;
+            }
+            Ok(())
+        }
+        Command::MoveIsland {
+            island_id,
+            delta_mm,
+        } => mutate_island(doc, island_id, |island| {
+            island.transform.translation += delta_mm;
+        }),
+        Command::RotateIsland {
+            island_id,
+            delta_rad,
+        } => mutate_island(doc, island_id, |island| {
+            island.rotate_around_center(delta_rad);
+        }),
+        Command::SetIslandTransform {
+            island_id,
+            transform,
+        } => mutate_island(doc, island_id, |island| {
+            island.transform = transform;
+        }),
+        Command::AlignIslands => {
+            let cfg = doc.config;
+            let pattern = doc.pattern.as_mut().ok_or(CoreError::NoMeshLoaded)?;
+            for island in &mut pattern.islands {
+                island.align_to_longest_axis();
+                island.transform = Transform2D::IDENTITY;
+            }
+            doc.regenerate_flaps_in_place()?;
+            if let Some(pat) = doc.pattern.as_mut() {
+                for island in &mut pat.islands {
+                    island.normalize_local_origin();
+                }
+                pack_islands_shelf(&mut pat.islands, &cfg);
+                pat.recompute_sheet_bbox();
+            }
+            Ok(())
+        }
+        Command::AutoPackIslands => {
+            let cfg = doc.config;
+            let pattern = doc.pattern.as_mut().ok_or(CoreError::NoMeshLoaded)?;
+            pack_islands_shelf(&mut pattern.islands, &cfg);
+            pattern.recompute_sheet_bbox();
+            Ok(())
+        }
+    }
+}
+
+fn apply_toggle_cut_edge(doc: &mut Document, edge_id: usize) -> Result<(), CoreError> {
+    let mesh = doc.mesh.as_ref().ok_or(CoreError::NoMeshLoaded)?;
+    let edge_count = mesh.edges().len();
+    let edge = mesh
+        .edges()
+        .get(edge_id)
+        .ok_or(CoreError::InvalidEdgeIndex {
+            edge_id,
+            edge_count,
+        })?;
+
+    if edge.is_boundary() {
+        return Ok(());
+    }
+
+    let currently_joined = doc
+        .pattern
+        .as_ref()
+        .is_some_and(|pat| pat.joined_edges.contains(&edge_id));
+
+    if currently_joined {
+        doc.preferred_joins.remove(&edge_id);
+        doc.forced_cuts.insert(edge_id);
+    } else {
+        doc.forced_cuts.remove(&edge_id);
+        doc.preferred_joins.insert(edge_id);
+    }
+    doc.recompute_unfold()?;
+    Ok(())
+}
+
+fn apply_toggle_edge_loop(doc: &mut Document, edge_id: usize) -> Result<(), CoreError> {
+    let mesh = doc.mesh.as_ref().ok_or(CoreError::NoMeshLoaded)?;
+    let edge_count = mesh.edges().len();
+    let edge = mesh
+        .edges()
+        .get(edge_id)
+        .ok_or(CoreError::InvalidEdgeIndex {
+            edge_id,
+            edge_count,
+        })?;
+    if edge.is_boundary() {
+        return Ok(());
+    }
+
+    let flat_rad = doc.config.flat_angle_threshold_deg.to_radians();
+    let loop_edges = find_edge_loop(mesh, edge_id, flat_rad);
+    let currently_joined = doc
+        .pattern
+        .as_ref()
+        .is_some_and(|pat| pat.joined_edges.contains(&edge_id));
+
+    for eid in loop_edges {
+        if currently_joined {
+            doc.preferred_joins.remove(&eid);
+            doc.forced_cuts.insert(eid);
+        } else {
+            doc.forced_cuts.remove(&eid);
+            doc.preferred_joins.insert(eid);
+        }
+    }
+    doc.recompute_unfold()?;
+    Ok(())
+}
+
+fn apply_cycle_edge_flap(doc: &mut Document, edge_id: usize) -> Result<(), CoreError> {
+    let mesh = doc.mesh.as_ref().ok_or(CoreError::NoMeshLoaded)?;
+    let edge_count = mesh.edges().len();
+    if edge_id >= edge_count {
+        return Err(CoreError::InvalidEdgeIndex {
+            edge_id,
+            edge_count,
+        });
+    }
+    let current = doc
+        .flap_overrides
+        .get(&edge_id)
+        .copied()
+        .unwrap_or(FlapPlacement::Auto);
+    let next = current.next_cycle();
+    if next == FlapPlacement::Auto {
+        doc.flap_overrides.remove(&edge_id);
+    } else {
+        doc.flap_overrides.insert(edge_id, next);
+    }
+    doc.regenerate_flaps_in_place()?;
+    Ok(())
+}
+
+fn apply_cycle_seam_chain_flaps(doc: &mut Document, edge_id: usize) -> Result<(), CoreError> {
+    let mesh = doc.mesh.as_ref().ok_or(CoreError::NoMeshLoaded)?;
+    let edge_count = mesh.edges().len();
+    if edge_id >= edge_count {
+        return Err(CoreError::InvalidEdgeIndex {
+            edge_id,
+            edge_count,
+        });
+    }
+    let Some(pattern) = doc.pattern.as_ref() else {
+        return Err(CoreError::NoMeshLoaded);
+    };
+    let chain = find_seam_chain(&pattern.islands, edge_id);
+    let current = doc
+        .flap_overrides
+        .get(&edge_id)
+        .copied()
+        .unwrap_or(FlapPlacement::Auto);
+    let next = current.next_cycle();
+
+    for eid in chain {
+        if next == FlapPlacement::Auto {
+            doc.flap_overrides.remove(&eid);
+        } else {
+            doc.flap_overrides.insert(eid, next);
+        }
+    }
+    doc.regenerate_flaps_in_place()?;
+    Ok(())
+}
+
+fn apply_island_flap_action(
+    doc: &mut Document,
+    island_id: usize,
+    action: IslandFlapAction,
+) -> Result<(), CoreError> {
+    let Some(pattern) = doc.pattern.as_ref() else {
+        return Err(CoreError::NoMeshLoaded);
+    };
+    let island_count = pattern.islands.len();
+    if island_id >= island_count {
+        return Err(CoreError::InvalidIslandIndex {
+            island_id,
+            island_count,
+        });
+    }
+
+    let cut_occurrences = collect_cut_occurrences(&pattern.islands);
+    let island = &pattern.islands[island_id];
+
+    // Collect desired overrides for every paired cut edge touching `island_id`.
+    let mut updates: Vec<(usize, FlapPlacement)> = Vec::new();
+    for (edge_idx, edge) in island.edges.iter().enumerate() {
+        if edge.kind != crate::PatternEdgeKind::Cut {
+            continue;
+        }
+        let Some(occs) = cut_occurrences.get(&edge.mesh_edge_id) else {
+            continue;
+        };
+        if occs.len() != 2 {
+            continue;
+        }
+        // Determine which placement (`SideA` or `SideB`) corresponds to THIS island edge.
+        let this_is_side_a = occs[0] == (island_id, edge_idx);
+        let this_side = if this_is_side_a {
+            FlapPlacement::SideA
+        } else {
+            FlapPlacement::SideB
+        };
+        let other_side = if this_is_side_a {
+            FlapPlacement::SideB
+        } else {
+            FlapPlacement::SideA
+        };
+
+        let is_self_seam = occs[0].0 == occs[1].0;
+        let normal = edge_sheet_outward_normal(island, edge_idx).unwrap_or(Vec2::ZERO);
+
+        let desired = match action {
+            IslandFlapAction::AllOn => {
+                if is_self_seam && !this_is_side_a {
+                    continue;
+                }
+                this_side
+            }
+            IslandFlapAction::AllOff => {
+                if is_self_seam {
+                    FlapPlacement::None
+                } else {
+                    other_side
+                }
+            }
+            IslandFlapAction::FlipAll => {
+                if is_self_seam && !this_is_side_a {
+                    continue;
+                }
+                if edge.has_flap { other_side } else { this_side }
+            }
+            IslandFlapAction::OnlyTop => {
+                if normal.y < -0.25 {
+                    this_side
+                } else if is_self_seam {
+                    continue;
+                } else {
+                    other_side
+                }
+            }
+            IslandFlapAction::OnlyBottom => {
+                if normal.y > 0.25 {
+                    this_side
+                } else if is_self_seam {
+                    continue;
+                } else {
+                    other_side
+                }
+            }
+            IslandFlapAction::OnlyLeft => {
+                if normal.x < -0.25 {
+                    this_side
+                } else if is_self_seam {
+                    continue;
+                } else {
+                    other_side
+                }
+            }
+            IslandFlapAction::OnlyRight => {
+                if normal.x > 0.25 {
+                    this_side
+                } else if is_self_seam {
+                    continue;
+                } else {
+                    other_side
+                }
+            }
+        };
+        updates.push((edge.mesh_edge_id, desired));
+    }
+
+    for (eid, placement) in updates {
+        doc.flap_overrides.insert(eid, placement);
+    }
+    doc.regenerate_flaps_in_place()?;
+    Ok(())
+}
+
+fn mutate_island(
+    doc: &mut Document,
+    island_id: usize,
+    edit: impl FnOnce(&mut crate::UnfoldedIsland),
+) -> Result<(), CoreError> {
+    let pattern = doc.pattern.as_mut().ok_or(CoreError::NoMeshLoaded)?;
+    let island_count = pattern.islands.len();
+    let island = pattern
+        .islands
+        .get_mut(island_id)
+        .ok_or(CoreError::InvalidIslandIndex {
+            island_id,
+            island_count,
+        })?;
+    edit(island);
+    pattern.recompute_sheet_bbox();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives;
+    use foldcraft_math::triangle_area_2d;
+
+    fn assert_isometric_and_overlap_free(mesh: &Mesh, doc: &Document) {
+        let pattern = doc.pattern.as_ref().expect("pattern must exist");
+        assert_eq!(
+            pattern.total_face_count(),
+            mesh.faces().len(),
+            "every 3D face must appear exactly once in 2D"
+        );
+        let scale = doc.config.scale;
+        for island in &pattern.islands {
+            assert!(
+                !island.has_internal_overlap(doc.config.overlap_epsilon_mm),
+                "island {} has internal overlapping triangles",
+                island.id
+            );
+            for uf in &island.faces {
+                let [p0, p1, p2] = mesh.face_positions(uf.face_id).expect("valid face");
+                let [q0, q1, q2] = uf.vertices_2d;
+                assert!((q0.distance(q1) - p0.distance(p1) * scale).abs() < 1e-6);
+                assert!((q1.distance(q2) - p1.distance(p2) * scale).abs() < 1e-6);
+                assert!((q2.distance(q0) - p2.distance(p0) * scale).abs() < 1e-6);
+                assert!(triangle_area_2d(q0, q1, q2) > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn cube_generates_exactly_one_flap_per_cut_pair_and_matching_pair_ids() {
+        let cube = primitives::cube(40.0).expect("cube builds");
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "Cube".to_string(),
+                mesh: cube.clone(),
+            })
+            .expect("load cube");
+        engine.execute(Command::UnfoldAll).expect("unfold cube");
+
+        let pattern = engine.document().pattern.as_ref().expect("pattern");
+        assert_eq!(pattern.islands.len(), 1);
+        assert_isometric_and_overlap_free(&cube, engine.document());
+
+        // A cube has 18 edges (12 mountain + 6 flat), spanning tree joins 11 -> 7 cut pairs!
+        assert_eq!(pattern.cut_edges.len(), 7);
+        assert_eq!(
+            pattern.total_flap_count(),
+            7,
+            "every cut seam pair on a 40mm cube should receive exactly 1 collision-free flap"
+        );
+
+        // Verify every cut edge pair_id appears on exactly 2 edges
+        let mut pair_counts = std::collections::BTreeMap::<usize, usize>::new();
+        for edge in &pattern.islands[0].edges {
+            if let Some(pid) = edge.pair_id {
+                *pair_counts.entry(pid).or_default() += 1;
+            }
+        }
+        assert_eq!(pair_counts.len(), 7);
+        assert!(pair_counts.values().all(|&c| c == 2));
+    }
+
+    #[test]
+    fn cycling_edge_flap_toggles_side_and_off_with_undo() {
+        let cube = primitives::cube(40.0).expect("cube");
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "Cube".to_string(),
+                mesh: cube,
+            })
+            .expect("load");
+        engine.execute(Command::UnfoldAll).expect("unfold");
+
+        let cut_eid = *engine
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pat")
+            .cut_edges
+            .iter()
+            .next()
+            .expect("cut edge");
+
+        // Auto -> SideB -> None (flap removed!)
+        engine
+            .execute(Command::CycleEdgeFlap(cut_eid))
+            .expect("SideB");
+        assert_eq!(
+            engine.document().flap_overrides.get(&cut_eid),
+            Some(&FlapPlacement::SideB)
+        );
+        engine
+            .execute(Command::CycleEdgeFlap(cut_eid))
+            .expect("None");
+        assert_eq!(
+            engine.document().flap_overrides.get(&cut_eid),
+            Some(&FlapPlacement::None)
+        );
+        assert_eq!(
+            engine
+                .document()
+                .pattern
+                .as_ref()
+                .expect("pat")
+                .total_flap_count(),
+            6
+        );
+
+        // Undo restores the 7th flap
+        engine.undo().expect("undo");
+        assert_eq!(
+            engine
+                .document()
+                .pattern
+                .as_ref()
+                .expect("pat")
+                .total_flap_count(),
+            7
+        );
+    }
+
+    #[test]
+    fn multipage_packer_splits_large_islands_across_multiple_pages() {
+        let cube = primitives::cube(120.0).expect("big cube");
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "BigCube".to_string(),
+                mesh: cube,
+            })
+            .expect("load");
+        engine.execute(Command::UnfoldAll).expect("unfold");
+
+        // Cut several mountain edges so we have multiple 120x120mm squares -> must spill across pages!
+        let m_edges: Vec<usize> = engine
+            .document()
+            .mesh
+            .as_ref()
+            .expect("mesh")
+            .edges()
+            .iter()
+            .filter(|e| e.fold_kind == crate::FoldKind::Mountain)
+            .map(|e| e.id)
+            .collect();
+        for eid in m_edges {
+            if engine
+                .document()
+                .pattern
+                .as_ref()
+                .expect("pat")
+                .joined_edges
+                .contains(&eid)
+            {
+                engine.execute(Command::ToggleCutEdge(eid)).expect("cut");
+            }
+        }
+
+        let pat = engine.document().pattern.as_ref().expect("pat");
+        assert_eq!(pat.islands.len(), 6, "6 separate 120mm cube faces");
+        assert!(
+            pat.overlapping_islands(1e-3).is_empty(),
+            "multi-page packed islands must not overlap"
+        );
+        assert!(
+            pat.sheet_bbox.max.x > engine.document().config.page_width_mm,
+            "6 x 120mm faces must advance across multiple A4 page columns"
+        );
+        assert!(
+            pat.out_of_margin_islands(&engine.document().config)
+                .is_empty(),
+            "every single 120mm face (+flaps) must sit cleanly inside its A4 page margins"
+        );
+    }
+
+    #[test]
+    fn icosahedron_and_l_prism_unfold_cleanly_with_valley_folds() {
+        let ico = primitives::icosahedron(30.0).expect("ico builds");
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "Icosahedron".to_string(),
+                mesh: ico.clone(),
+            })
+            .expect("load ico");
+        engine.execute(Command::UnfoldAll).expect("unfold ico");
+        assert_isometric_and_overlap_free(&ico, engine.document());
+
+        let l = primitives::l_prism(25.0).expect("l_prism builds");
+        let l_stats = l.stats();
+        assert!(l_stats.valley_edge_count >= 1);
+        assert!(l_stats.mountain_edge_count >= 1);
+
+        let mut l_engine = CommandEngine::default();
+        l_engine
+            .execute(Command::LoadMesh {
+                name: "L-Prism".to_string(),
+                mesh: l.clone(),
+            })
+            .expect("load l_prism");
+        l_engine.execute(Command::UnfoldAll).expect("unfold l_prism");
+        assert_isometric_and_overlap_free(&l, l_engine.document());
+    }
+
+    #[test]
+    fn toggle_cut_and_join_works_in_both_directions_with_undo_redo() {
+        let cube = primitives::cube(30.0).expect("cube");
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "Cube".to_string(),
+                mesh: cube.clone(),
+            })
+            .expect("load");
+        engine.execute(Command::UnfoldAll).expect("unfold");
+
+        let cut_edge = *engine
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pattern")
+            .cut_edges
+            .iter()
+            .next()
+            .expect("cube has cut edges");
+        engine
+            .execute(Command::ToggleCutEdge(cut_edge))
+            .expect("join cut edge");
+        assert!(
+            engine
+                .document()
+                .pattern
+                .as_ref()
+                .expect("pattern")
+                .joined_edges
+                .contains(&cut_edge)
+        );
+        assert_isometric_and_overlap_free(&cube, engine.document());
+
+        engine
+            .execute(Command::ToggleCutEdge(cut_edge))
+            .expect("cut edge again");
+        assert!(engine.document().forced_cuts.contains(&cut_edge));
+
+        engine.undo().expect("undo");
+        assert!(
+            engine
+                .document()
+                .pattern
+                .as_ref()
+                .expect("pattern")
+                .joined_edges
+                .contains(&cut_edge)
+        );
+        engine.redo().expect("redo");
+        assert!(engine.document().forced_cuts.contains(&cut_edge));
+    }
+
+    #[test]
+    fn moving_island_onto_another_triggers_overlap_warning() {
+        let cube = primitives::cube(30.0).expect("cube");
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "Cube".to_string(),
+                mesh: cube,
+            })
+            .expect("load");
+        engine.execute(Command::UnfoldAll).expect("unfold");
+
+        let mountain_edges: Vec<usize> = engine
+            .document()
+            .mesh
+            .as_ref()
+            .expect("mesh")
+            .edges()
+            .iter()
+            .filter(|e| e.fold_kind == crate::FoldKind::Mountain)
+            .map(|e| e.id)
+            .collect();
+        for eid in mountain_edges.into_iter().take(4) {
+            if engine
+                .document()
+                .pattern
+                .as_ref()
+                .expect("pat")
+                .joined_edges
+                .contains(&eid)
+            {
+                engine.execute(Command::ToggleCutEdge(eid)).expect("cut");
+            }
+        }
+
+        let pat = engine.document().pattern.as_ref().expect("pat");
+        assert!(pat.islands.len() >= 2);
+        assert!(pat.overlapping_islands(1e-3).is_empty());
+
+        let c0 = pat.islands[0].sheet_bbox().center();
+        let c1 = pat.islands[1].sheet_bbox().center();
+        engine
+            .execute(Command::MoveIsland {
+                island_id: 1,
+                delta_mm: c0 - c1,
+            })
+            .expect("move island 1 onto island 0");
+
+        let overlaps = engine
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pat")
+            .overlapping_islands(1e-3);
+        assert!(overlaps.contains(&0) && overlaps.contains(&1));
+
+        engine.execute(Command::AutoPackIslands).expect("auto pack");
+        assert!(
+            engine
+                .document()
+                .pattern
+                .as_ref()
+                .expect("pat")
+                .overlapping_islands(1e-3)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn strip_and_ring_unfolding_produces_aligned_strips_with_one_sided_flaps() {
+        let ico = primitives::icosahedron(30.0).expect("icosahedron");
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "Ico".to_string(),
+                mesh: ico.clone(),
+            })
+            .expect("load");
+
+        for strategy in [crate::UnfoldStrategy::Strips, crate::UnfoldStrategy::RingsZ] {
+            let mut cfg = engine.document().config;
+            cfg.strategy = strategy;
+            cfg.auto_align_islands = true;
+            cfg.flaps.side_rule = crate::FlapSideRule::OneSideTop;
+            engine
+                .execute(Command::UpdateConfig(cfg))
+                .expect("unfold strip/ring");
+            assert_isometric_and_overlap_free(&ico, engine.document());
+
+            let pat = engine.document().pattern.as_ref().expect("pattern");
+            assert_ne!(pat.islands.len(), 0);
+            // Every auto-aligned island should be oriented horizontally (width >= height) in local space.
+            for island in &pat.islands {
+                let b = island.faces_sheet_bbox();
+                assert!(
+                    b.width() + 1e-3 >= b.height() || island.transform.rotation_rad.abs() > 0.1,
+                    "island {} should be horizontally aligned ({:?})",
+                    island.id,
+                    strategy
+                );
+            }
+            // Sequential pair IDs must cover 1..=N without gaps.
+            let pair_ids: std::collections::BTreeSet<usize> = pat
+                .islands
+                .iter()
+                .flat_map(|i| i.edges.iter().filter_map(|e| e.pair_id))
+                .collect();
+            assert_ne!(pair_ids.len(), 0);
+            assert_eq!(*pair_ids.iter().next().expect("min"), 1);
+            assert_eq!(*pair_ids.iter().next_back().expect("max"), pair_ids.len());
+        }
+    }
+
+    #[test]
+    fn edge_loop_cut_and_island_flap_actions_support_undo_redo() {
+        let ico = primitives::icosahedron(30.0).expect("icosahedron");
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "Ico".to_string(),
+                mesh: ico.clone(),
+            })
+            .expect("load");
+        let mut cfg = engine.document().config;
+        cfg.strategy = crate::UnfoldStrategy::RingsZ;
+        cfg.flaps.side_rule = crate::FlapSideRule::OneSideTop;
+        engine.execute(Command::UpdateConfig(cfg)).expect("unfold");
+
+        // Edge-loop cut on a joined edge cuts multiple edges atomically and undoes cleanly.
+        let joined_edge = *engine
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pat")
+            .joined_edges
+            .iter()
+            .next()
+            .expect("joined edge");
+        let cuts_before = engine.document().forced_cuts.len();
+        engine
+            .execute(Command::ToggleEdgeLoop(joined_edge))
+            .expect("toggle edge loop");
+        assert!(engine.document().forced_cuts.len() > cuts_before);
+        assert_isometric_and_overlap_free(&ico, engine.document());
+        engine.undo().expect("undo edge loop");
+        assert_eq!(engine.document().forced_cuts.len(), cuts_before);
+
+        // Island batch flap action AllOff removes all flaps from island 0; AllOn puts them back.
+        engine
+            .execute(Command::SetIslandFlaps {
+                island_id: 0,
+                action: IslandFlapAction::AllOff,
+            })
+            .expect("island flaps all off");
+        assert_eq!(
+            engine
+                .document()
+                .pattern
+                .as_ref()
+                .expect("pat")
+                .islands[0]
+                .flaps
+                .len(),
+            0
+        );
+
+        engine
+            .execute(Command::SetIslandFlaps {
+                island_id: 0,
+                action: IslandFlapAction::AllOn,
+            })
+            .expect("island flaps all on");
+        assert_ne!(
+            engine
+                .document()
+                .pattern
+                .as_ref()
+                .expect("pat")
+                .islands[0]
+                .flaps
+                .len(),
+            0
+        );
+
+        // Seam-chain cycle updates a full contiguous seam between two islands atomically.
+        let cut_edge = *engine
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pat")
+            .cut_edges
+            .iter()
+            .next()
+            .expect("cut edge");
+        engine
+            .execute(Command::CycleSeamChainFlaps(cut_edge))
+            .expect("cycle seam chain");
+        engine.undo().expect("undo seam chain");
+    }
+
+    #[test]
+    fn straight_strips_respect_max_bend_angle_without_kinks() {
+        // 1. Cube (quad strip): at max_bend = 15°, no 90° L-kinks are allowed -> every strip is 1 face tall!
+        let cube = primitives::cube(40.0).expect("cube");
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "Cube".to_string(),
+                mesh: cube.clone(),
+            })
+            .expect("load");
+        let mut cfg = engine.document().config;
+        cfg.strategy = crate::UnfoldStrategy::Strips;
+        cfg.strip_max_bend_deg = 15.0;
+        cfg.auto_align_islands = true;
+        cfg.flaps.side_rule = crate::FlapSideRule::OneSideTop;
+        engine.execute(Command::UpdateConfig(cfg)).expect("unfold");
+        assert_isometric_and_overlap_free(&cube, engine.document());
+
+        let pat = engine.document().pattern.as_ref().expect("pat");
+        for island in &pat.islands {
+            let b = island.faces_sheet_bbox();
+            let short_side = b.width().min(b.height());
+            assert!(
+                short_side <= 40.0 + 1e-2,
+                "cube strip {} has a kink (short side {:.2} > 40 mm)",
+                island.id,
+                short_side
+            );
+        }
+
+        // 2. Icosahedron (triangle strip): at max_bend = 20°, 60° boomerang fans are rejected ->
+        // every strip is a single straight triangle ribbon (height <= 1 equilateral triangle altitude)!
+        let ico = primitives::icosahedron(30.0).expect("icosahedron");
+        let edge_len = ico.edges()[0].length;
+        let tri_altitude = edge_len * (3.0_f64.sqrt() * 0.5);
+        engine
+            .execute(Command::LoadMesh {
+                name: "Ico".to_string(),
+                mesh: ico.clone(),
+            })
+            .expect("load ico");
+        engine
+            .execute(Command::UpdateConfig(cfg))
+            .expect("unfold ico strips");
+        assert_isometric_and_overlap_free(&ico, engine.document());
+
+        let ico_pat = engine.document().pattern.as_ref().expect("ico pat");
+        for island in &ico_pat.islands {
+            let b = island.faces_sheet_bbox();
+            let short_side = b.width().min(b.height());
+            assert!(
+                short_side <= tri_altitude + 0.5,
+                "icosahedron strip {} has a kink (short side {:.2} > tri altitude {:.2})",
+                island.id,
+                short_side,
+                tri_altitude
+            );
+        }
+    }
+}

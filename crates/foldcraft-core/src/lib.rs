@@ -1,0 +1,31 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+//! Engine-first core crate for FoldCraft.
+//!
+//! Contains the 3D mesh topology model, dihedral fold classifier, overlap-free
+//! spanning-tree & linear strip/ring unfolding engine, one-sided collision-checked
+//! glue flap generator, multi-page 2D packer, document state, and undo/redo command engine.
+
+mod command;
+mod document;
+mod error;
+mod flaps;
+mod material;
+mod mesh;
+pub mod primitives;
+mod unfolder;
+
+pub use command::{COMMAND_REGISTRY, Command, CommandEngine, CommandRecord, CommandSpec};
+pub use document::{Document, ScaleAxis};
+pub use error::CoreError;
+pub use flaps::{
+    FlapConfig, FlapPlacement, FlapSideRule, FlapStyle, GlueFlap, IslandFlapAction,
+    edge_sheet_outward_normal, find_seam_chain, generate_flaps_and_pair_ids,
+};
+pub use material::{Material, TextureImage, generate_craft_dice_atlas};
+pub use mesh::{FoldKind, Mesh, MeshEdge, MeshStats};
+pub use unfolder::{
+    IslandEdge, PatternEdgeKind, UnfoldConfig, UnfoldStrategy, UnfoldedFace, UnfoldedIsland,
+    UnfoldedPattern, find_edge_loop, pack_islands_shelf, unfold_mesh, unfold_mesh_full,
+    unfold_mesh_with_preferences,
+};

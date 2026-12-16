@@ -1,0 +1,34 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+//! GUI-agnostic viewport cameras, 3D/2D scene builders, interactive hit-testing,
+//! and desktop application controller for FoldCraft.
+//!
+//! Keeps all 3D projection, lighting, 2D sheet layout, picking, and application state
+//! strictly decoupled from `egui`/`eframe` so it can be unit-tested headlessly.
+
+mod camera2d;
+mod camera3d;
+mod controller;
+mod picking;
+mod preview;
+mod render2d;
+mod render3d;
+mod style;
+
+pub use camera2d::SheetCamera2D;
+pub use camera3d::{OrbitCamera3D, ProjectedPoint};
+pub use controller::{AppController, SampleModel};
+pub use picking::{
+    pick_2d_edge, pick_2d_face_and_island, pick_3d_edge, pick_3d_face, point_in_triangle,
+    point_to_segment_distance,
+};
+pub use preview::render_split_preview_svg;
+pub use render2d::{
+    Scene2D, View2DOptions, build_scene_2d, build_scene_2d_full, build_scene_2d_interactive,
+    sheet_pages_bbox,
+};
+pub use render3d::{Scene3D, View3DOptions, build_scene_3d, build_scene_3d_interactive};
+pub use style::{
+    Color, DrawLabel, DrawLine, DrawRect, DrawTriangle, InteractionState, LineStyle, PaperPreset,
+    Rect2, ToolMode, UiTheme, palette,
+};

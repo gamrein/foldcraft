@@ -1,0 +1,10 @@
+[package]
+name = "foldcraft-math"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure-Rust 2D/3D geometry, dihedral angle, unfolding projection, and 2D collision math for FoldCraft"
+
+[lints]
+workspace = true

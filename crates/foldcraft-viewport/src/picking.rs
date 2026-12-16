@@ -1,0 +1,239 @@
+//! Hit-testing / picking utilities for interactive 3D and 2D edge, face, and island selection.
+
+use foldcraft_core::{Mesh, UnfoldedPattern};
+use foldcraft_math::{Transform2D, Vec2};
+
+use crate::{OrbitCamera3D, Rect2, Scene3D, SheetCamera2D};
+
+/// Computes the Euclidean distance from point `p` to the finite line segment `[a, b]`.
+pub fn point_to_segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if len_sq <= 1e-12 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    let closest = a + ab * t;
+    p.distance(closest)
+}
+
+/// Tests whether 2D point `p` lies inside (or on the boundary of) triangle `tri` (either winding).
+pub fn point_in_triangle(p: Vec2, tri: [Vec2; 3]) -> bool {
+    let d0 = (tri[1] - tri[0]).perp_dot(p - tri[0]);
+    let d1 = (tri[2] - tri[1]).perp_dot(p - tri[1]);
+    let d2 = (tri[0] - tri[2]).perp_dot(p - tri[2]);
+
+    let has_neg = d0 < -1e-9 || d1 < -1e-9 || d2 < -1e-9;
+    let has_pos = d0 > 1e-9 || d1 > 1e-9 || d2 > 1e-9;
+    !(has_neg && has_pos)
+}
+
+/// Picks the closest visible 3D mesh edge within `max_dist_px` of `cursor_px`.
+pub fn pick_3d_edge(
+    mesh: &Mesh,
+    camera: &OrbitCamera3D,
+    viewport: Rect2,
+    cursor_px: Vec2,
+    backface_culling: bool,
+    max_dist_px: f64,
+) -> Option<usize> {
+    if !viewport.contains(cursor_px) {
+        return None;
+    }
+
+    let projected: Vec<Option<crate::ProjectedPoint>> = mesh
+        .vertices()
+        .iter()
+        .map(|&v| camera.project(v, viewport))
+        .collect();
+
+    let mut face_visible = vec![false; mesh.faces().len()];
+    for (fid, tri) in mesh.faces().iter().enumerate() {
+        let (Some(p0), Some(p1), Some(p2)) =
+            (projected[tri[0]], projected[tri[1]], projected[tri[2]])
+        else {
+            continue;
+        };
+        let screen_area2 = (p1.screen - p0.screen).perp_dot(p2.screen - p0.screen);
+        if !backface_culling || screen_area2 < 0.0 {
+            face_visible[fid] = true;
+        }
+    }
+
+    let mut best: Option<(usize, f64, f64)> = None; // (edge_id, dist_px, depth)
+    for edge in mesh.edges() {
+        let vis_a = face_visible[edge.face_a];
+        let vis_b = edge.face_b.is_some_and(|fb| face_visible[fb]);
+        if backface_culling && !vis_a && !vis_b {
+            continue;
+        }
+        let (Some(p0), Some(p1)) = (projected[edge.v0], projected[edge.v1]) else {
+            continue;
+        };
+        let dist = point_to_segment_distance(cursor_px, p0.screen, p1.screen);
+        if dist > max_dist_px {
+            continue;
+        }
+        let avg_depth = f64::midpoint(p0.depth, p1.depth);
+        let better = match best {
+            None => true,
+            Some((_, best_dist, best_depth)) => {
+                // Prefer closer edge on screen; if nearly tied, prefer nearer to camera.
+                if (dist - best_dist).abs() < 2.0 {
+                    avg_depth < best_depth
+                } else {
+                    dist < best_dist
+                }
+            }
+        };
+        if better {
+            best = Some((edge.id, dist, avg_depth));
+        }
+    }
+    best.map(|(eid, _, _)| eid)
+}
+
+/// Picks the front-most rendered 3D face under `cursor_px`.
+pub fn pick_3d_face(scene_3d: &Scene3D, cursor_px: Vec2) -> Option<usize> {
+    // `scene_3d.triangles` is sorted farthest -> nearest, so iterating in reverse hits front-most first.
+    for tri in scene_3d.triangles.iter().rev() {
+        if point_in_triangle(cursor_px, tri.points) {
+            return Some(tri.face_id);
+        }
+    }
+    None
+}
+
+/// Picks the closest 2D pattern edge within `max_dist_px` of `cursor_px`.
+///
+/// Returns `(island_id, mesh_edge_id)`.
+pub fn pick_2d_edge(
+    pattern: &UnfoldedPattern,
+    camera_2d: &SheetCamera2D,
+    viewport_2d: Rect2,
+    cursor_px: Vec2,
+    max_dist_px: f64,
+    live_override: Option<(usize, Transform2D)>,
+) -> Option<(usize, usize)> {
+    if !viewport_2d.contains(cursor_px) {
+        return None;
+    }
+
+    let mut best: Option<(usize, usize, f64)> = None;
+    for island in &pattern.islands {
+        let transform = effective_transform(island.id, island.transform, live_override);
+        for edge in &island.edges {
+            let p0 = camera_2d.mm_to_screen(transform.apply(edge.p0), viewport_2d);
+            let p1 = camera_2d.mm_to_screen(transform.apply(edge.p1), viewport_2d);
+            let dist = point_to_segment_distance(cursor_px, p0, p1);
+            if dist <= max_dist_px && best.is_none_or(|(_, _, bd)| dist < bd) {
+                best = Some((island.id, edge.mesh_edge_id, dist));
+            }
+        }
+    }
+    best.map(|(iid, eid, _)| (iid, eid))
+}
+
+/// Picks the 2D island and face ID under `cursor_px`.
+///
+/// Returns `(island_id, face_id)`.
+pub fn pick_2d_face_and_island(
+    pattern: &UnfoldedPattern,
+    camera_2d: &SheetCamera2D,
+    viewport_2d: Rect2,
+    cursor_px: Vec2,
+    live_override: Option<(usize, Transform2D)>,
+) -> Option<(usize, usize)> {
+    if !viewport_2d.contains(cursor_px) {
+        return None;
+    }
+
+    // Iterate islands in reverse so later-drawn islands win on overlap.
+    for island in pattern.islands.iter().rev() {
+        let transform = effective_transform(island.id, island.transform, live_override);
+        for face in &island.faces {
+            let tri = [
+                camera_2d.mm_to_screen(transform.apply(face.vertices_2d[0]), viewport_2d),
+                camera_2d.mm_to_screen(transform.apply(face.vertices_2d[1]), viewport_2d),
+                camera_2d.mm_to_screen(transform.apply(face.vertices_2d[2]), viewport_2d),
+            ];
+            if point_in_triangle(cursor_px, tri) {
+                return Some((island.id, face.face_id));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn effective_transform(
+    island_id: usize,
+    base: Transform2D,
+    live_override: Option<(usize, Transform2D)>,
+) -> Transform2D {
+    match live_override {
+        Some((id, tr)) if id == island_id => tr,
+        _ => base,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AppController, SampleModel, build_scene_3d};
+
+    #[test]
+    fn picks_3d_face_and_edge_on_centered_cube() {
+        let mut ctrl = AppController::default();
+        ctrl.load_sample(SampleModel::Cube);
+        let vp_3d = Rect2::new(0.0, 0.0, 600.0, 600.0);
+        let doc = ctrl.document();
+        let mesh = doc.mesh.as_ref().expect("mesh");
+
+        let scene_3d = build_scene_3d(
+            Some(mesh),
+            doc.pattern.as_ref(),
+            &ctrl.camera_3d,
+            vp_3d,
+            &ctrl.view_3d,
+        );
+
+        // Center of viewport hits a front face of the cube
+        let hit_face = pick_3d_face(&scene_3d, vp_3d.center());
+        assert!(hit_face.is_some(), "center of cube should hit a front face");
+
+        // Midpoint of a visible edge should pick that edge
+        let any_edge = mesh
+            .edges()
+            .iter()
+            .find_map(|e| {
+                let p0 = ctrl.camera_3d.project(mesh.vertices()[e.v0], vp_3d)?;
+                let p1 = ctrl.camera_3d.project(mesh.vertices()[e.v1], vp_3d)?;
+                let mid = (p0.screen + p1.screen) * 0.5;
+                pick_3d_edge(mesh, &ctrl.camera_3d, vp_3d, mid, true, 8.0)
+            });
+        assert!(any_edge.is_some(), "should pick at least one visible 3D edge");
+    }
+
+    #[test]
+    fn picks_2d_island_and_edge_on_unfolded_cube() {
+        let mut ctrl = AppController::default();
+        ctrl.load_sample(SampleModel::Cube);
+        let vp_2d = Rect2::new(0.0, 0.0, 600.0, 600.0);
+        ctrl.fit_2d_camera(vp_2d);
+
+        let pat = ctrl.document().pattern.as_ref().expect("pattern");
+        let face0 = &pat.islands[0].faces[0];
+        let tri_mm = pat.islands[0].face_sheet_vertices(face0);
+        let centroid_mm = (tri_mm[0] + tri_mm[1] + tri_mm[2]) * (1.0 / 3.0);
+        let cursor = ctrl.camera_2d.mm_to_screen(centroid_mm, vp_2d);
+
+        let picked = pick_2d_face_and_island(pat, &ctrl.camera_2d, vp_2d, cursor, None);
+        assert_eq!(picked, Some((0, face0.face_id)));
+
+        let edge0 = &pat.islands[0].edges[0];
+        let mid_mm = (pat.islands[0].to_sheet(edge0.p0) + pat.islands[0].to_sheet(edge0.p1)) * 0.5;
+        let edge_cursor = ctrl.camera_2d.mm_to_screen(mid_mm, vp_2d);
+        let picked_edge = pick_2d_edge(pat, &ctrl.camera_2d, vp_2d, edge_cursor, 8.0, None);
+        assert_eq!(picked_edge, Some((0, edge0.mesh_edge_id)));
+    }
+}

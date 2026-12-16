@@ -1,0 +1,40 @@
+[package]
+name = "foldcraft-app"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["FoldCraft Contributors"]
+description = "Native cross-platform desktop GUI (egui + wgpu) for FoldCraft"
+
+# Standalone package so the core workspace stays 100% offline-testable while
+# `foldcraft-app` pulls native GUI crates (eframe/wgpu + rfd) from crates.io.
+# Run on Windows, macOS, or Linux with:
+#   cargo run --manifest-path crates/foldcraft-app/Cargo.toml --release
+[workspace]
+
+[dependencies]
+foldcraft-math = { path = "../foldcraft-math" }
+foldcraft-core = { path = "../foldcraft-core" }
+foldcraft-io = { path = "../foldcraft-io" }
+foldcraft-viewport = { path = "../foldcraft-viewport" }
+eframe = "0.37"
+rfd = "0.17"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+module_name_repetitions = "allow"
+doc_markdown = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+

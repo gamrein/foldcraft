@@ -1,0 +1,327 @@
+//! Headless SVG snapshot renderer for the 3D + 2D Split-View workspace.
+//!
+//! Used for visual verification, regression testing, and headless documentation screenshots.
+
+use std::fmt::Write as _;
+
+use crate::{AppController, DrawLabel, DrawLine, DrawRect, DrawTriangle, LineStyle, Rect2, palette};
+
+/// Renders the current Split-View (3D viewport left, 2D pattern sheet right) to an SVG image.
+pub fn render_split_preview_svg(ctrl: &mut AppController, width: f64, height: f64) -> String {
+    let header_h = 34.0;
+    let divider_w = 2.0;
+    let half_w = (width - divider_w) * 0.5;
+    let vp_h = (height - header_h).max(100.0);
+
+    let vp_3d = Rect2::new(0.0, header_h, half_w, vp_h);
+    let vp_2d = Rect2::new(half_w + divider_w, header_h, half_w, vp_h);
+
+    let (scene_3d, scene_2d) = ctrl.build_scenes(vp_3d, vp_2d);
+
+    let mut out = String::with_capacity(16_384);
+    let _ = writeln!(out, r#"<?xml version="1.0" encoding="UTF-8"?>"#);
+    let _ = writeln!(
+        out,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width:.0}" height="{height:.0}" viewBox="0 0 {width:.0} {height:.0}">"#
+    );
+
+    // Clip paths for left (3D) and right (2D) viewports
+    let _ = writeln!(out, "  <defs>");
+    let _ = writeln!(
+        out,
+        r#"    <clipPath id="clip3d"><rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"/></clipPath>"#,
+        vp_3d.x, vp_3d.y, vp_3d.width, vp_3d.height
+    );
+    let _ = writeln!(
+        out,
+        r#"    <clipPath id="clip2d"><rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"/></clipPath>"#,
+        vp_2d.x, vp_2d.y, vp_2d.width, vp_2d.height
+    );
+    let _ = writeln!(out, "  </defs>");
+
+    // Top bar
+    let _ = writeln!(
+        out,
+        r##"  <rect x="0" y="0" width="{width:.1}" height="{header_h:.1}" fill="#181b22"/>"##
+    );
+    let _ = writeln!(
+        out,
+        r##"  <text x="14" y="22" fill="#e2e8f0" font-family="sans-serif" font-size="13" font-weight="600">FoldCraft — {} | 3D-Ansicht (links) &amp; 2D-Schnittbogen (rechts)</text>"##,
+        escape_xml(&ctrl.document().name)
+    );
+
+    // 3D viewport background & primitives
+    let _ = writeln!(
+        out,
+        r#"  <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="{}"/>"#,
+        vp_3d.x,
+        vp_3d.y,
+        vp_3d.width,
+        vp_3d.height,
+        palette::VIEWPORT_3D_BG.to_hex()
+    );
+    let _ = writeln!(out, r#"  <g clip-path="url(#clip3d)">"#);
+    for line in &scene_3d.grid_lines {
+        write_line(&mut out, line);
+    }
+    for tri in &scene_3d.triangles {
+        write_triangle(&mut out, tri);
+    }
+    for line in &scene_3d.edge_lines {
+        write_line(&mut out, line);
+    }
+    for line in &scene_3d.highlight_lines {
+        write_line(&mut out, line);
+    }
+    for line in &scene_3d.gizmo_lines {
+        write_line(&mut out, line);
+    }
+    for label in &scene_3d.gizmo_labels {
+        write_label(&mut out, label);
+    }
+    let _ = writeln!(out, "  </g>");
+
+    // Split divider
+    let _ = writeln!(
+        out,
+        r##"  <rect x="{half_w:.1}" y="{header_h:.1}" width="{divider_w:.1}" height="{vp_h:.1}" fill="#0f172a"/>"##
+    );
+
+    write_scene_2d_svg(&mut out, vp_2d, &scene_2d);
+    let _ = writeln!(out, "</svg>");
+    out
+}
+
+fn write_scene_2d_svg(out: &mut String, vp_2d: Rect2, scene_2d: &crate::Scene2D) {
+    let _ = writeln!(
+        out,
+        r#"  <rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" fill="{}"/>"#,
+        vp_2d.x,
+        vp_2d.y,
+        vp_2d.width,
+        vp_2d.height,
+        palette::VIEWPORT_2D_BG.to_hex()
+    );
+    let _ = writeln!(out, r#"  <g clip-path="url(#clip2d)">"#);
+    for rect in &scene_2d.page_rects {
+        write_rect(out, rect);
+    }
+    for label in &scene_2d.page_labels {
+        write_label(out, label);
+    }
+    for tri in &scene_2d.triangles {
+        write_triangle(out, tri);
+    }
+    for line in &scene_2d.lines {
+        write_line(out, line);
+    }
+    for rect in &scene_2d.overlay_rects {
+        write_rect(out, rect);
+    }
+    for line in &scene_2d.highlight_lines {
+        write_line(out, line);
+    }
+    for label in &scene_2d.island_labels {
+        write_label(out, label);
+    }
+    let _ = writeln!(out, "  </g>");
+}
+
+fn write_triangle(out: &mut String, tri: &DrawTriangle) {
+    let [p0, p1, p2] = tri.points;
+    let _ = writeln!(
+        out,
+        r#"    <polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="{}" fill-opacity="{:.3}" stroke="none"/>"#,
+        p0.x,
+        p0.y,
+        p1.x,
+        p1.y,
+        p2.x,
+        p2.y,
+        tri.fill.to_hex(),
+        tri.fill.alpha_f64()
+    );
+}
+
+fn write_line(out: &mut String, line: &DrawLine) {
+    let dash = match line.style {
+        LineStyle::Solid => "",
+        LineStyle::Dashed => r#" stroke-dasharray="6,3""#,
+        LineStyle::DashDot => r#" stroke-dasharray="6,2.5,1.5,2.5""#,
+        LineStyle::Dotted => r#" stroke-dasharray="2,3""#,
+    };
+    let _ = writeln!(
+        out,
+        r#"    <line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="{}" stroke-opacity="{:.3}" stroke-width="{:.2}" stroke-linecap="round"{dash}/>"#,
+        line.p0.x,
+        line.p0.y,
+        line.p1.x,
+        line.p1.y,
+        line.color.to_hex(),
+        line.color.alpha_f64(),
+        line.width_px
+    );
+}
+
+fn write_rect(out: &mut String, rect: &DrawRect) {
+    let fill_attr = rect.fill.map_or_else(
+        || r#"fill="none""#.to_string(),
+        |c| format!(r#"fill="{}" fill-opacity="{:.3}""#, c.to_hex(), c.alpha_f64()),
+    );
+    let stroke_attr = rect.stroke.map_or_else(
+        || r#"stroke="none""#.to_string(),
+        |(c, w, style)| {
+            let dash = match style {
+                LineStyle::Solid => "",
+                LineStyle::Dashed => r#" stroke-dasharray="6,3""#,
+                LineStyle::DashDot => r#" stroke-dasharray="6,2.5,1.5,2.5""#,
+                LineStyle::Dotted => r#" stroke-dasharray="2,3""#,
+            };
+            format!(
+                r#"stroke="{}" stroke-opacity="{:.3}" stroke-width="{w:.2}"{dash}"#,
+                c.to_hex(),
+                c.alpha_f64()
+            )
+        },
+    );
+    let _ = writeln!(
+        out,
+        r#"    <rect x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" {fill_attr} {stroke_attr}/>"#,
+        rect.rect.x, rect.rect.y, rect.rect.width, rect.rect.height
+    );
+}
+
+fn write_label(out: &mut String, label: &DrawLabel) {
+    let anchor = if label.centered { "middle" } else { "start" };
+    let _ = writeln!(
+        out,
+        r#"    <text x="{:.2}" y="{:.2}" fill="{}" font-family="sans-serif" font-size="{:.1}" text-anchor="{anchor}" dominant-baseline="central">{}</text>"#,
+        label.pos.x,
+        label.pos.y,
+        label.color.to_hex(),
+        label.size_px,
+        escape_xml(&label.text)
+    );
+}
+
+fn escape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PaperPreset, SampleModel};
+
+    #[test]
+    fn split_preview_renders_both_3d_and_2d_scenes() {
+        let mut ctrl = AppController::default();
+        ctrl.load_sample(SampleModel::LPrism);
+        ctrl.set_paper_preset(PaperPreset::Letter);
+
+        let svg = render_split_preview_svg(&mut ctrl, 1280.0, 720.0);
+        assert!(svg.contains(r#"id="clip3d""#));
+        assert!(svg.contains(r#"id="clip2d""#));
+        assert!(svg.contains("<polygon "));
+        assert!(svg.contains("Seite 1 (216×279 mm)"));
+    }
+
+    #[test]
+    fn controller_supports_scale_and_undo_redo() {
+        let mut ctrl = AppController::default();
+        ctrl.load_sample(SampleModel::Cube);
+        let before = ctrl.document().config.scale;
+        ctrl.apply_target_height_mm(80.0);
+        assert!((ctrl.document().config.scale - 2.0).abs() < 1e-6);
+
+        ctrl.undo();
+        assert!((ctrl.document().config.scale - before).abs() < 1e-6);
+
+        ctrl.redo();
+        assert!((ctrl.document().config.scale - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn interactive_cut_join_and_bidirectional_hover_highlight_sync() {
+        let mut ctrl = AppController::default();
+        ctrl.load_sample(SampleModel::Cube);
+        let vp_3d = Rect2::new(0.0, 0.0, 600.0, 600.0);
+        let vp_2d = Rect2::new(600.0, 0.0, 600.0, 600.0);
+        ctrl.fit_2d_camera(vp_2d);
+        ctrl.set_tool(crate::ToolMode::CutJoin);
+
+        // Hover over a 2D cut edge -> both 2D partner segments AND the 3D edge must highlight!
+        let cut_edge_mid = {
+            let pat = ctrl.document().pattern.as_ref().expect("pattern");
+            let island = &pat.islands[0];
+            let edge = island
+                .edges
+                .iter()
+                .find(|e| e.kind == foldcraft_core::PatternEdgeKind::Cut)
+                .expect("cut edge");
+            let mid_mm = (island.to_sheet(edge.p0) + island.to_sheet(edge.p1)) * 0.5;
+            ctrl.camera_2d.mm_to_screen(mid_mm, vp_2d)
+        };
+
+        ctrl.hover_2d(cut_edge_mid, vp_2d);
+        let hovered_eid = ctrl.interaction.hovered_edge.expect("must pick 2D cut edge");
+        let (scene_3d, scene_2d) = ctrl.build_scenes(vp_3d, vp_2d);
+        assert_eq!(scene_3d.highlight_lines.len(), 1, "3D edge must highlight");
+        assert_eq!(
+            scene_2d.highlight_lines.len(),
+            2,
+            "both matching partner cut edges in 2D must highlight simultaneously"
+        );
+
+        // Clicking that cut edge in CutJoin mode joins it!
+        ctrl.click_2d(cut_edge_mid, vp_2d);
+        assert!(
+            ctrl.document()
+                .pattern
+                .as_ref()
+                .expect("pattern")
+                .joined_edges
+                .contains(&hovered_eid),
+            "clicked cut edge should become joined"
+        );
+    }
+
+    #[test]
+    fn island_drag_commits_single_undo_step() {
+        let mut ctrl = AppController::default();
+        ctrl.load_sample(SampleModel::Cube);
+        let vp_2d = Rect2::new(0.0, 0.0, 600.0, 600.0);
+        ctrl.fit_2d_camera(vp_2d);
+        ctrl.set_tool(crate::ToolMode::MoveRotateIsland);
+
+        let start_px = {
+            let pat = ctrl.document().pattern.as_ref().expect("pattern");
+            let face = &pat.islands[0].faces[0];
+            let tri = pat.islands[0].face_sheet_vertices(face);
+            let center_mm = (tri[0] + tri[1] + tri[2]) * (1.0 / 3.0);
+            ctrl.camera_2d.mm_to_screen(center_mm, vp_2d)
+        };
+
+        let undo_before = ctrl.engine.undo_labels().len();
+        assert!(ctrl.begin_island_drag(start_px, vp_2d, false));
+        // Multiple intermediate frames during drag must not spam undo history
+        ctrl.update_island_drag(start_px + foldcraft_math::Vec2::new(15.0, 10.0), vp_2d);
+        ctrl.update_island_drag(start_px + foldcraft_math::Vec2::new(35.0, 20.0), vp_2d);
+        assert_eq!(ctrl.engine.undo_labels().len(), undo_before);
+
+        // Releasing mouse commits exactly ONE Undo entry
+        ctrl.commit_island_drag();
+        assert_eq!(ctrl.engine.undo_labels().len(), undo_before + 1);
+    }
+}

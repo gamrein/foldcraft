@@ -1,0 +1,971 @@
+//! Multi-page, millimeter-accurate PDF 1.4 vector exporter written in pure Rust.
+//!
+//! Renders unfolded papercraft sheets at exact 1:1 physical scale (`1 mm = 72 / 25.4 pt`)
+//! with configurable cut/mountain/valley line styles, fold-angle threshold filtering,
+//! glue flaps, matching edge pair IDs, registration corner marks, and page headers/footers.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+
+use foldcraft_core::{Material, PatternEdgeKind, UnfoldConfig, UnfoldedIsland, UnfoldedPattern};
+use foldcraft_math::Vec2;
+
+use crate::texture_bake::{BakedIslandImage, bake_island_texture};
+use crate::IoError;
+
+/// Exact conversion factor from millimeters to PDF points (72 pt / 25.4 mm).
+const PT_PER_MM: f64 = 72.0 / 25.4;
+
+/// Configurable print and vector styling options for multi-page PDF export.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct PdfExportOptions {
+    /// Stroke width of exterior cut lines in millimeters.
+    pub cut_stroke_mm: f64,
+    /// Stroke width of mountain & valley fold lines in millimeters.
+    pub fold_stroke_mm: f64,
+    /// Mountain fold dash/gap lengths in millimeters `(dash, gap)`.
+    pub mountain_dash_mm: (f64, f64),
+    /// Valley fold dash-dot pattern in millimeters `[dash, gap, dot, gap]`.
+    pub valley_dash_mm: [f64; 4],
+    /// Hide interior fold lines whose absolute dihedral angle is smaller than this threshold (degrees).
+    pub min_fold_angle_deg: f64,
+    /// Fill face and glue-flap polygons with light paper tints or material colors.
+    pub fill_faces: bool,
+    /// Render baked UV textures (with bleed) when the mesh has textured materials.
+    pub show_textures: bool,
+    /// Outward texture bleed beyond cut edges in millimeters (Beschnittzugabe).
+    pub bleed_mm: f64,
+    /// Raster DPI used for baked 2D UV textures in PDF XObjects.
+    pub texture_dpi: f64,
+    /// Render glue flaps (outer cut contour + fold hinge).
+    pub show_flaps: bool,
+    /// Tint glue flaps lightly with their adjacent face material/texture color.
+    pub color_flaps: bool,
+    /// Render matching cut-edge pair IDs (`1`, `2`, ...).
+    pub show_edge_ids: bool,
+    /// Render island index labels (`#1`, `#2`, ...).
+    pub show_island_labels: bool,
+    /// Draw printable-area corner registration/crop marks on every page.
+    pub show_registration_marks: bool,
+    /// Draw page title, scale info, page number, and fold legend in the margin.
+    pub show_header_footer: bool,
+    /// Skip grid pages that contain no island geometry.
+    pub skip_empty_pages: bool,
+}
+
+impl Default for PdfExportOptions {
+    fn default() -> Self {
+        Self {
+            cut_stroke_mm: 0.35,
+            fold_stroke_mm: 0.25,
+            mountain_dash_mm: (4.0, 2.0),
+            valley_dash_mm: [4.0, 1.4, 0.8, 1.4],
+            min_fold_angle_deg: 5.0,
+            fill_faces: true,
+            show_textures: true,
+            bleed_mm: 1.5,
+            texture_dpi: 150.0,
+            show_flaps: true,
+            color_flaps: false,
+            show_edge_ids: true,
+            show_island_labels: true,
+            show_registration_marks: true,
+            show_header_footer: true,
+            skip_empty_pages: true,
+        }
+    }
+}
+
+/// Summary metadata returned after exporting a multi-page PDF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PdfExportSummary {
+    pub page_count: usize,
+    pub grid_cols: usize,
+    pub grid_rows: usize,
+    pub byte_len: usize,
+}
+
+/// Generates a multi-page, 1:1 millimeter-scale PDF 1.4 document as raw bytes (without materials).
+pub fn export_pdf_bytes(
+    pattern: &UnfoldedPattern,
+    config: &UnfoldConfig,
+    title: &str,
+    options: &PdfExportOptions,
+) -> (Vec<u8>, PdfExportSummary) {
+    export_pdf_bytes_with_materials(pattern, &[], config, title, options)
+}
+
+/// Generates a multi-page, 1:1 millimeter-scale PDF 1.4 document including `.mtl` colors
+/// and baked UV texture XObjects with alpha `/SMask` and cut-edge bleed.
+pub fn export_pdf_bytes_with_materials(
+    pattern: &UnfoldedPattern,
+    materials: &[Material],
+    config: &UnfoldConfig,
+    title: &str,
+    options: &PdfExportOptions,
+) -> (Vec<u8>, PdfExportSummary) {
+    let pw = config.page_width_mm.max(40.0);
+    let ph = config.page_height_mm.max(40.0);
+    let margin = config.page_margin_mm.clamp(0.0, pw.min(ph) * 0.35);
+
+    let (grid_cols, grid_rows) = compute_page_grid(pattern, pw, ph);
+    let mut active_pages: Vec<(usize, usize)> = Vec::new();
+
+    for row in 0..grid_rows {
+        for col in 0..grid_cols {
+            let probe = PageGeometry {
+                page_num: 1,
+                total_pages: 1,
+                col,
+                row,
+                width_mm: pw,
+                height_mm: ph,
+                margin_mm: margin,
+            };
+            if !options.skip_empty_pages
+                || page_has_geometry(pattern, probe, options.show_flaps)
+            {
+                active_pages.push((col, row));
+            }
+        }
+    }
+    if active_pages.is_empty() {
+        active_pages.push((0, 0));
+    }
+
+    // Bake per-island UV textures once and share them across all PDF pages that intersect each island.
+    let mut baked_images: Vec<(usize, BakedIslandImage)> = Vec::new();
+    if options.fill_faces && options.show_textures && !materials.is_empty() {
+        for (island_idx, island) in pattern.islands.iter().enumerate() {
+            if let Some(baked) =
+                bake_island_texture(island, materials, options.texture_dpi, options.bleed_mm)
+            {
+                baked_images.push((island_idx, baked));
+            }
+        }
+    }
+
+    let total_pages = active_pages.len();
+    let page_streams: Vec<String> = active_pages
+        .iter()
+        .enumerate()
+        .map(|(page_idx, &(col, row))| {
+            build_page_stream(
+                pattern,
+                materials,
+                &baked_images,
+                title,
+                options,
+                PageGeometry {
+                    page_num: page_idx + 1,
+                    total_pages,
+                    col,
+                    row,
+                    width_mm: pw,
+                    height_mm: ph,
+                    margin_mm: margin,
+                },
+            )
+        })
+        .collect();
+
+    let bytes = assemble_pdf_document(
+        &page_streams,
+        &baked_images,
+        title,
+        pw * PT_PER_MM,
+        ph * PT_PER_MM,
+    );
+    let summary = PdfExportSummary {
+        page_count: total_pages,
+        grid_cols,
+        grid_rows,
+        byte_len: bytes.len(),
+    };
+    (bytes, summary)
+}
+
+/// Exports an `UnfoldedPattern` directly to a multi-page `.pdf` file on disk.
+pub fn write_pdf_file(
+    path: &Path,
+    pattern: &UnfoldedPattern,
+    config: &UnfoldConfig,
+    title: &str,
+    options: &PdfExportOptions,
+) -> Result<PdfExportSummary, IoError> {
+    write_pdf_file_with_materials(path, pattern, &[], config, title, options)
+}
+
+/// Exports an `UnfoldedPattern` together with materials/textures to a multi-page `.pdf` file on disk.
+pub fn write_pdf_file_with_materials(
+    path: &Path,
+    pattern: &UnfoldedPattern,
+    materials: &[Material],
+    config: &UnfoldConfig,
+    title: &str,
+    options: &PdfExportOptions,
+) -> Result<PdfExportSummary, IoError> {
+    let (bytes, summary) =
+        export_pdf_bytes_with_materials(pattern, materials, config, title, options);
+    fs::write(path, bytes)?;
+    Ok(summary)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PageGeometry {
+    page_num: usize,
+    total_pages: usize,
+    col: usize,
+    row: usize,
+    width_mm: f64,
+    height_mm: f64,
+    margin_mm: f64,
+}
+
+impl PageGeometry {
+    fn origin_mm(self) -> Vec2 {
+        Vec2::new(
+            self.col as f64 * self.width_mm,
+            self.row as f64 * self.height_mm,
+        )
+    }
+
+    /// Printable rectangle in sheet coordinates `(min_x, min_y, max_x, max_y)` in mm.
+    fn printable_rect_mm(self) -> (f64, f64, f64, f64) {
+        let origin = self.origin_mm();
+        (
+            origin.x + self.margin_mm,
+            origin.y + self.margin_mm,
+            origin.x + self.width_mm - self.margin_mm,
+            origin.y + self.height_mm - self.margin_mm,
+        )
+    }
+
+    fn contains_sheet_point(self, pt: Vec2) -> bool {
+        let (min_x, min_y, max_x, max_y) = self.printable_rect_mm();
+        pt.x >= min_x && pt.x <= max_x && pt.y >= min_y && pt.y <= max_y
+    }
+
+    /// Converts a 2D sheet coordinate (mm, Y-down) into PDF page points (Y-up).
+    fn to_pdf_pt(self, sheet_mm: Vec2) -> (f64, f64) {
+        let local = sheet_mm - self.origin_mm();
+        (local.x * PT_PER_MM, (self.height_mm - local.y) * PT_PER_MM)
+    }
+}
+
+fn compute_page_grid(pattern: &UnfoldedPattern, pw: f64, ph: f64) -> (usize, usize) {
+    if !pattern.sheet_bbox.is_valid() {
+        return (1, 1);
+    }
+    let max_x = pattern.sheet_bbox.max.x.max(pw * 0.5);
+    let max_y = pattern.sheet_bbox.max.y.max(ph * 0.5);
+    let cols = (max_x / pw).ceil().clamp(1.0, 20.0) as usize;
+    let rows = (max_y / ph).ceil().clamp(1.0, 20.0) as usize;
+    (cols, rows)
+}
+
+fn poly_bbox_intersects_rect(pts: &[Vec2], rect: (f64, f64, f64, f64)) -> bool {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &p in pts {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    max_x >= rect.0 && min_x <= rect.2 && max_y >= rect.1 && min_y <= rect.3
+}
+
+fn page_has_geometry(pattern: &UnfoldedPattern, page: PageGeometry, show_flaps: bool) -> bool {
+    let rect = page.printable_rect_mm();
+    pattern.islands.iter().any(|island| {
+        if !island_intersects_page(island, page) {
+            return false;
+        }
+        let face_hit = island.faces.iter().any(|face| {
+            let pts = [
+                island.to_sheet(face.vertices_2d[0]),
+                island.to_sheet(face.vertices_2d[1]),
+                island.to_sheet(face.vertices_2d[2]),
+            ];
+            poly_bbox_intersects_rect(&pts, rect)
+        });
+        if face_hit {
+            return true;
+        }
+        show_flaps
+            && island.flaps.iter().any(|flap| {
+                let pts = [
+                    island.to_sheet(flap.polygon[0]),
+                    island.to_sheet(flap.polygon[1]),
+                    island.to_sheet(flap.polygon[2]),
+                    island.to_sheet(flap.polygon[3]),
+                ];
+                poly_bbox_intersects_rect(&pts, rect)
+            })
+    })
+}
+
+fn build_page_stream(
+    pattern: &UnfoldedPattern,
+    materials: &[Material],
+    baked_images: &[(usize, BakedIslandImage)],
+    title: &str,
+    options: &PdfExportOptions,
+    page: PageGeometry,
+) -> String {
+    let mut s = String::with_capacity(8192);
+    let w_pt = page.width_mm * PT_PER_MM;
+    let h_pt = page.height_mm * PT_PER_MM;
+    let m_pt = page.margin_mm * PT_PER_MM;
+
+    // 1. Margin guides, registration marks, and header/footer outside the clip region
+    if options.show_registration_marks {
+        emit_registration_marks(&mut s, w_pt, h_pt, m_pt);
+    }
+    if options.show_header_footer {
+        emit_header_footer(&mut s, title, page, w_pt, h_pt, m_pt);
+    }
+
+    // 2. Clip pattern artwork cleanly to the printable area
+    let _ = writeln!(s, "q");
+    if m_pt > 0.5 && w_pt > 2.0 * m_pt && h_pt > 2.0 * m_pt {
+        let _ = writeln!(
+            s,
+            "{m_pt:.3} {m_pt:.3} {:.3} {:.3} re W n",
+            w_pt - 2.0 * m_pt,
+            h_pt - 2.0 * m_pt
+        );
+    }
+
+    let min_fold_rad = options.min_fold_angle_deg.max(0.0).to_radians();
+
+    if options.fill_faces {
+        emit_pdf_fills(&mut s, pattern, materials, baked_images, page, options);
+    }
+    emit_pdf_folds(&mut s, pattern, page, options, min_fold_rad);
+    emit_pdf_cuts(&mut s, pattern, page, options);
+    emit_pdf_labels(&mut s, pattern, page, options);
+
+    let _ = writeln!(s, "Q");
+    s
+}
+
+fn emit_pdf_fills(
+    s: &mut String,
+    pattern: &UnfoldedPattern,
+    materials: &[Material],
+    baked_images: &[(usize, BakedIslandImage)],
+    page: PageGeometry,
+    options: &PdfExportOptions,
+) {
+    if options.show_flaps {
+        for island in &pattern.islands {
+            if !island_intersects_page(island, page) {
+                continue;
+            }
+            for flap in &island.flaps {
+                if options.color_flaps
+                    && let Some(rgb) = flap.color_hint
+                {
+                    let r = (f64::from(rgb[0]) * 0.6 + 255.0 * 0.4) / 255.0;
+                    let g = (f64::from(rgb[1]) * 0.6 + 255.0 * 0.4) / 255.0;
+                    let b = (f64::from(rgb[2]) * 0.6 + 255.0 * 0.4) / 255.0;
+                    let _ = writeln!(s, "{r:.3} {g:.3} {b:.3} rg");
+                } else {
+                    let _ = writeln!(s, "0.925 0.922 0.894 rg");
+                }
+                let p0 = page.to_pdf_pt(island.to_sheet(flap.polygon[0]));
+                let p1 = page.to_pdf_pt(island.to_sheet(flap.polygon[1]));
+                let p2 = page.to_pdf_pt(island.to_sheet(flap.polygon[2]));
+                let p3 = page.to_pdf_pt(island.to_sheet(flap.polygon[3]));
+                let _ = writeln!(
+                    s,
+                    "{:.3} {:.3} m {:.3} {:.3} l {:.3} {:.3} l {:.3} {:.3} l h f",
+                    p0.0, p0.1, p1.0, p1.1, p2.0, p2.1, p3.0, p3.1
+                );
+            }
+        }
+    }
+
+    for island in &pattern.islands {
+        if !island_intersects_page(island, page) {
+            continue;
+        }
+        for face in &island.faces {
+            if let Some([r, g, b]) = face
+                .material_id
+                .and_then(|mid| materials.get(mid))
+                .map(|mat| mat.representative_rgb(face.uvs))
+            {
+                let _ = writeln!(
+                    s,
+                    "{:.3} {:.3} {:.3} rg",
+                    f64::from(r) / 255.0,
+                    f64::from(g) / 255.0,
+                    f64::from(b) / 255.0
+                );
+            } else {
+                let _ = writeln!(s, "0.968 0.968 0.961 rg");
+            }
+            let p0 = page.to_pdf_pt(island.to_sheet(face.vertices_2d[0]));
+            let p1 = page.to_pdf_pt(island.to_sheet(face.vertices_2d[1]));
+            let p2 = page.to_pdf_pt(island.to_sheet(face.vertices_2d[2]));
+            let _ = writeln!(
+                s,
+                "{:.3} {:.3} m {:.3} {:.3} l {:.3} {:.3} l h f",
+                p0.0, p0.1, p1.0, p1.1, p2.0, p2.1
+            );
+        }
+    }
+
+    // Draw baked UV texture patches (with cut-edge bleed and alpha SMask) cleanly above base fills.
+    for (img_idx, (island_idx, baked)) in baked_images.iter().enumerate() {
+        let Some(island) = pattern.islands.get(*island_idx) else {
+            continue;
+        };
+        if !island_intersects_page(island, page) {
+            continue;
+        }
+        let bl_mm = Vec2::new(baked.origin_mm.x, baked.origin_mm.y + baked.height_mm);
+        let (x_pt, y_pt) = page.to_pdf_pt(bl_mm);
+        let w_pt = baked.width_mm * PT_PER_MM;
+        let h_pt = baked.height_mm * PT_PER_MM;
+        let _ = writeln!(
+            s,
+            "q {w_pt:.3} 0 0 {h_pt:.3} {x_pt:.3} {y_pt:.3} cm /Im{img_idx} Do Q"
+        );
+    }
+}
+
+fn emit_pdf_folds(
+    s: &mut String,
+    pattern: &UnfoldedPattern,
+    page: PageGeometry,
+    options: &PdfExportOptions,
+    min_fold_rad: f64,
+) {
+    let fold_w_pt = (options.fold_stroke_mm * PT_PER_MM).max(0.2);
+
+    // Mountain folds (dashed red)
+    let _ = writeln!(
+        s,
+        "1 J {fold_w_pt:.3} w 0.753 0.224 0.169 RG [{:.3} {:.3}] 0 d",
+        options.mountain_dash_mm.0 * PT_PER_MM,
+        options.mountain_dash_mm.1 * PT_PER_MM
+    );
+    emit_fold_segments(
+        s,
+        pattern,
+        page,
+        PatternEdgeKind::Mountain,
+        options.show_flaps,
+        min_fold_rad,
+    );
+
+    // Valley folds (dash-dot blue)
+    let vd = options.valley_dash_mm;
+    let _ = writeln!(
+        s,
+        "1 J {fold_w_pt:.3} w 0.145 0.388 0.922 RG [{:.3} {:.3} {:.3} {:.3}] 0 d",
+        vd[0] * PT_PER_MM,
+        vd[1] * PT_PER_MM,
+        vd[2] * PT_PER_MM,
+        vd[3] * PT_PER_MM
+    );
+    emit_fold_segments(
+        s,
+        pattern,
+        page,
+        PatternEdgeKind::Valley,
+        options.show_flaps,
+        min_fold_rad,
+    );
+}
+
+fn emit_fold_segments(
+    s: &mut String,
+    pattern: &UnfoldedPattern,
+    page: PageGeometry,
+    kind: PatternEdgeKind,
+    show_flaps: bool,
+    min_fold_rad: f64,
+) {
+    for island in &pattern.islands {
+        if !island_intersects_page(island, page) {
+            continue;
+        }
+        for edge in &island.edges {
+            if edge.kind == kind && edge.dihedral_angle_rad.abs() >= min_fold_rad {
+                let a = page.to_pdf_pt(island.to_sheet(edge.p0));
+                let b = page.to_pdf_pt(island.to_sheet(edge.p1));
+                let _ = writeln!(s, "{:.3} {:.3} m {:.3} {:.3} l S", a.0, a.1, b.0, b.1);
+            }
+        }
+        if show_flaps {
+            for flap in &island.flaps {
+                if flap.hinge_kind == kind {
+                    let a = page.to_pdf_pt(island.to_sheet(flap.polygon[0]));
+                    let b = page.to_pdf_pt(island.to_sheet(flap.polygon[3]));
+                    let _ = writeln!(s, "{:.3} {:.3} m {:.3} {:.3} l S", a.0, a.1, b.0, b.1);
+                }
+            }
+        }
+    }
+}
+
+fn emit_pdf_cuts(
+    s: &mut String,
+    pattern: &UnfoldedPattern,
+    page: PageGeometry,
+    options: &PdfExportOptions,
+) {
+    let cut_w_pt = (options.cut_stroke_mm * PT_PER_MM).max(0.25);
+    let _ = writeln!(s, "1 J 1 j {cut_w_pt:.3} w 0.067 0.094 0.153 RG [] 0 d");
+
+    for island in &pattern.islands {
+        if !island_intersects_page(island, page) {
+            continue;
+        }
+        for edge in &island.edges {
+            if edge.kind == PatternEdgeKind::Cut && (!options.show_flaps || !edge.has_flap) {
+                let a = page.to_pdf_pt(island.to_sheet(edge.p0));
+                let b = page.to_pdf_pt(island.to_sheet(edge.p1));
+                let _ = writeln!(s, "{:.3} {:.3} m {:.3} {:.3} l S", a.0, a.1, b.0, b.1);
+            }
+        }
+        if options.show_flaps {
+            for flap in &island.flaps {
+                let p0 = page.to_pdf_pt(island.to_sheet(flap.polygon[0]));
+                let q0 = page.to_pdf_pt(island.to_sheet(flap.polygon[1]));
+                let q1 = page.to_pdf_pt(island.to_sheet(flap.polygon[2]));
+                let p1 = page.to_pdf_pt(island.to_sheet(flap.polygon[3]));
+                let _ = writeln!(
+                    s,
+                    "{:.3} {:.3} m {:.3} {:.3} l {:.3} {:.3} l {:.3} {:.3} l S",
+                    p0.0, p0.1, q0.0, q0.1, q1.0, q1.1, p1.0, p1.1
+                );
+            }
+        }
+    }
+}
+
+fn emit_pdf_labels(
+    s: &mut String,
+    pattern: &UnfoldedPattern,
+    page: PageGeometry,
+    options: &PdfExportOptions,
+) {
+    if options.show_edge_ids {
+        let _ = writeln!(s, "0.278 0.333 0.412 rg");
+        for island in &pattern.islands {
+            if !island_intersects_page(island, page) {
+                continue;
+            }
+            for edge in &island.edges {
+                let Some(pair_id) = edge.pair_id else {
+                    continue;
+                };
+                let p0 = island.to_sheet(edge.p0);
+                let p1 = island.to_sheet(edge.p1);
+                let delta = p1 - p0;
+                let len = delta.length();
+                if len < 5.0 {
+                    continue;
+                }
+                let inward = (delta * (1.0 / len)).perp();
+                let pos = (p0 + p1) * 0.5 + inward * 2.5;
+                if !page.contains_sheet_point(pos) {
+                    continue;
+                }
+                let (x_pt, y_pt) = page.to_pdf_pt(pos);
+                let label = pair_id.to_string();
+                let approx_w = label.len() as f64 * 3.6;
+                emit_pdf_text(s, x_pt - approx_w * 0.5, y_pt - 2.3, 6.8, &label);
+            }
+        }
+    }
+
+    if options.show_island_labels {
+        let _ = writeln!(s, "0.392 0.455 0.545 rg");
+        for island in &pattern.islands {
+            if !island_intersects_page(island, page) {
+                continue;
+            }
+            let center = island.faces_sheet_bbox().center();
+            if !page.contains_sheet_point(center) {
+                continue;
+            }
+            let (x_pt, y_pt) = page.to_pdf_pt(center);
+            let label = format!("#{}", island.id + 1);
+            let approx_w = label.len() as f64 * 5.2;
+            emit_pdf_text(s, x_pt - approx_w * 0.5, y_pt - 3.2, 9.5, &label);
+        }
+    }
+}
+
+fn emit_registration_marks(s: &mut String, w_pt: f64, h_pt: f64, m_pt: f64) {
+    let mark = 4.0 * PT_PER_MM;
+    let corners = [
+        (m_pt, m_pt),
+        (w_pt - m_pt, m_pt),
+        (w_pt - m_pt, h_pt - m_pt),
+        (m_pt, h_pt - m_pt),
+    ];
+
+    let _ = writeln!(s, "0.5 w 0.55 0.60 0.68 RG [] 0 d");
+    for (cx, cy) in corners {
+        let _ = writeln!(
+            s,
+            "{:.3} {:.3} m {:.3} {:.3} l S {:.3} {:.3} m {:.3} {:.3} l S",
+            cx - mark,
+            cy,
+            cx + mark,
+            cy,
+            cx,
+            cy - mark,
+            cx,
+            cy + mark
+        );
+    }
+
+    // Subtle dotted printable border
+    let _ = writeln!(s, "0.35 w 0.78 0.82 0.87 RG [2 3] 0 d");
+    let _ = writeln!(
+        s,
+        "{m_pt:.3} {m_pt:.3} {:.3} {:.3} re S",
+        (w_pt - 2.0 * m_pt).max(1.0),
+        (h_pt - 2.0 * m_pt).max(1.0)
+    );
+}
+
+fn emit_header_footer(
+    s: &mut String,
+    title: &str,
+    page: PageGeometry,
+    w_pt: f64,
+    h_pt: f64,
+    m_pt: f64,
+) {
+    let _ = writeln!(s, "0.28 0.33 0.41 rg");
+    let header_y = (h_pt - m_pt + 4.0).min(h_pt - 10.0);
+    let header_left = format!("FoldCraft  |  {title}");
+    emit_pdf_text(s, m_pt, header_y, 8.5, &header_left);
+
+    let header_right = format!(
+        "Seite {}/{}  (Raster {},{})  |  {:.0}x{:.0} mm  |  100% Massstab",
+        page.page_num,
+        page.total_pages,
+        page.col + 1,
+        page.row + 1,
+        page.width_mm,
+        page.height_mm
+    );
+    let est_right_w = header_right.len() as f64 * 4.2;
+    emit_pdf_text(
+        s,
+        (w_pt - m_pt - est_right_w).max(m_pt + 120.0),
+        header_y,
+        7.8,
+        &header_right,
+    );
+
+    // Footer legend + 50 mm calibration bar so the user can verify 100% printer scaling!
+    let footer_y = (m_pt - 12.0).max(6.0);
+    emit_pdf_text(
+        s,
+        m_pt,
+        footer_y,
+        7.2,
+        "Durchgezogen = Schnitt   |   Gestrichelt (rot) = Bergfalte   |   Strich-Punkt (blau) = Talfalte",
+    );
+
+    let bar_len_pt = 50.0 * PT_PER_MM;
+    let bar_x1 = w_pt - m_pt;
+    let bar_x0 = (bar_x1 - bar_len_pt).max(m_pt + 200.0);
+    let bar_y = footer_y + 2.5;
+    let _ = writeln!(s, "0.6 w 0.28 0.33 0.41 RG [] 0 d");
+    let _ = writeln!(
+        s,
+        "{bar_x0:.3} {bar_y:.3} m {bar_x1:.3} {bar_y:.3} l S \
+         {bar_x0:.3} {:.3} m {bar_x0:.3} {:.3} l S \
+         {bar_x1:.3} {:.3} m {bar_x1:.3} {:.3} l S",
+        bar_y - 2.5,
+        bar_y + 2.5,
+        bar_y - 2.5,
+        bar_y + 2.5
+    );
+    emit_pdf_text(s, bar_x0 - 46.0, footer_y, 7.0, "50 mm Test:");
+}
+
+fn emit_pdf_text(s: &mut String, x_pt: f64, y_pt: f64, size_pt: f64, text: &str) {
+    let escaped = escape_pdf_string(text);
+    let _ = writeln!(
+        s,
+        "BT /F1 {size_pt:.2} Tf {x_pt:.3} {y_pt:.3} Td ({escaped}) Tj ET"
+    );
+}
+
+fn escape_pdf_string(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            // Map common German umlauts and symbols to WinAnsi / ASCII safely
+            'ä' => out.push_str("\\344"),
+            'ö' => out.push_str("\\366"),
+            'ü' => out.push_str("\\374"),
+            'Ä' => out.push_str("\\304"),
+            'Ö' => out.push_str("\\326"),
+            'Ü' => out.push_str("\\334"),
+            'ß' => out.push_str("\\337"),
+            '×' => out.push('x'),
+            '°' => out.push_str("\\260"),
+            c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
+            _ => out.push(' '),
+        }
+    }
+    out
+}
+
+fn island_intersects_page(island: &UnfoldedIsland, page: PageGeometry) -> bool {
+    let b = island.sheet_bbox();
+    if !b.is_valid() {
+        return false;
+    }
+    let origin = page.origin_mm();
+    b.max.x >= origin.x - 1.0
+        && b.min.x <= origin.x + page.width_mm + 1.0
+        && b.max.y >= origin.y - 1.0
+        && b.min.y <= origin.y + page.height_mm + 1.0
+}
+
+/// Assembles a valid PDF 1.4 binary with exact byte-offset `xref` table and optional Image XObjects.
+fn assemble_pdf_document(
+    page_streams: &[String],
+    baked_images: &[(usize, BakedIslandImage)],
+    title: &str,
+    page_width_pt: f64,
+    page_height_pt: f64,
+) -> Vec<u8> {
+    let mut pdf: Vec<u8> = Vec::with_capacity(16_384);
+    pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+
+    // Object numbering:
+    // 1 = Catalog
+    // 2 = Pages
+    // 3 = Helvetica Type1 Font (WinAnsiEncoding)
+    // 4 = Info dictionary
+    // For each baked image k in 0..M:
+    //   5 + 2*k     = Soft-mask (/DeviceGray alpha) XObject
+    //   5 + 2*k + 1 = RGB Image XObject referencing /SMask (5 + 2*k)
+    // For each page i in 0..N:
+    //   page_base + 2*i     = Content stream
+    //   page_base + 2*i + 1 = Page object
+    let image_count = baked_images.len();
+    let page_base = 5 + image_count * 2;
+    let total_objects = 4 + image_count * 2 + page_streams.len() * 2;
+    let mut offsets: Vec<usize> = vec![0; total_objects + 1];
+
+    // Object 1: Catalog
+    offsets[1] = pdf.len();
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+    // Object 2: Pages
+    offsets[2] = pdf.len();
+    let mut kids = String::new();
+    for i in 0..page_streams.len() {
+        let page_obj = page_base + i * 2 + 1;
+        let _ = write!(kids, "{page_obj} 0 R ");
+    }
+    let pages_dict = format!(
+        "2 0 obj\n<< /Type /Pages /Kids [ {kids}] /Count {} >>\nendobj\n",
+        page_streams.len()
+    );
+    pdf.extend_from_slice(pages_dict.as_bytes());
+
+    // Object 3: Built-in Helvetica Type1 font
+    offsets[3] = pdf.len();
+    pdf.extend_from_slice(
+        b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n",
+    );
+
+    // Object 4: Document Info
+    offsets[4] = pdf.len();
+    let info_obj = format!(
+        "4 0 obj\n<< /Title ({}) /Creator (FoldCraft) /Producer (FoldCraft Pure-Rust PDF Engine) >>\nendobj\n",
+        escape_pdf_string(title)
+    );
+    pdf.extend_from_slice(info_obj.as_bytes());
+
+    // Image XObjects (SMask + RGB Image per textured island)
+    let mut xobject_entries = String::new();
+    for (k, (_, baked)) in baked_images.iter().enumerate() {
+        let mask_id = 5 + k * 2;
+        let img_id = mask_id + 1;
+        let w = baked.image.width;
+        let h = baked.image.height;
+
+        let mut alpha = Vec::with_capacity((w as usize) * (h as usize));
+        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        for px in baked.image.rgba.as_chunks::<4>().0 {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+            alpha.push(px[3]);
+        }
+
+        offsets[mask_id] = pdf.len();
+        let mask_hdr = format!(
+            "{mask_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} \
+             /ColorSpace /DeviceGray /BitsPerComponent 8 /Length {} >>\nstream\n",
+            alpha.len()
+        );
+        pdf.extend_from_slice(mask_hdr.as_bytes());
+        pdf.extend_from_slice(&alpha);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        offsets[img_id] = pdf.len();
+        let img_hdr = format!(
+            "{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} \
+             /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask {mask_id} 0 R /Length {} >>\nstream\n",
+            rgb.len()
+        );
+        pdf.extend_from_slice(img_hdr.as_bytes());
+        pdf.extend_from_slice(&rgb);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        let _ = write!(xobject_entries, "/Im{k} {img_id} 0 R ");
+    }
+
+    let xobj_res = if xobject_entries.is_empty() {
+        String::new()
+    } else {
+        format!(" /XObject << {xobject_entries}>>")
+    };
+
+    // Content streams + Page objects
+    for (i, stream) in page_streams.iter().enumerate() {
+        let content_id = page_base + i * 2;
+        let page_id = content_id + 1;
+
+        offsets[content_id] = pdf.len();
+        let header = format!(
+            "{content_id} 0 obj\n<< /Length {} >>\nstream\n",
+            stream.len()
+        );
+        pdf.extend_from_slice(header.as_bytes());
+        pdf.extend_from_slice(stream.as_bytes());
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+        offsets[page_id] = pdf.len();
+        let page_obj = format!(
+            "{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_width_pt:.3} {page_height_pt:.3}] \
+             /Resources << /Font << /F1 3 0 R >>{xobj_res} >> /Contents {content_id} 0 R >>\nendobj\n"
+        );
+        pdf.extend_from_slice(page_obj.as_bytes());
+    }
+
+    // Cross-reference table
+    let xref_offset = pdf.len();
+    let xref_header = format!("xref\n0 {}\n0000000000 65535 f \n", total_objects + 1);
+    pdf.extend_from_slice(xref_header.as_bytes());
+    for offset in offsets.iter().skip(1) {
+        let entry = format!("{offset:010} 00000 n \n");
+        pdf.extend_from_slice(entry.as_bytes());
+    }
+
+    let trailer = format!(
+        "trailer\n<< /Size {} /Root 1 0 R /Info 4 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+        total_objects + 1
+    );
+    pdf.extend_from_slice(trailer.as_bytes());
+    pdf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use foldcraft_core::{Command, CommandEngine, FoldKind, primitives};
+
+    #[test]
+    fn generates_valid_single_page_a4_pdf_with_calibration_bar_and_xref() {
+        let cube = primitives::cube(40.0).expect("cube");
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "Würfel".to_string(),
+                mesh: cube,
+            })
+            .expect("load");
+        engine.execute(Command::UnfoldAll).expect("unfold");
+
+        let doc = engine.document();
+        let pat = doc.pattern.as_ref().expect("pattern");
+        let (bytes, summary) =
+            export_pdf_bytes(pat, &doc.config, &doc.name, &PdfExportOptions::default());
+
+        assert_eq!(summary.page_count, 1);
+        assert!(bytes.starts_with(b"%PDF-1.4\n"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("/MediaBox [0 0 595.276 841.890]"));
+        assert!(text.contains("50 mm Test:"));
+        assert!(text.contains("xref"));
+        assert!(text.ends_with("%%EOF\n"));
+    }
+
+    #[test]
+    fn generates_multipage_pdf_when_large_islands_span_multiple_pages() {
+        let big_cube = primitives::cube(120.0).expect("big cube");
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "BigCube".to_string(),
+                mesh: big_cube,
+            })
+            .expect("load");
+        engine.execute(Command::UnfoldAll).expect("unfold");
+
+        let m_edges: Vec<usize> = engine
+            .document()
+            .mesh
+            .as_ref()
+            .expect("mesh")
+            .edges()
+            .iter()
+            .filter(|e| e.fold_kind == FoldKind::Mountain)
+            .map(|e| e.id)
+            .collect();
+        for eid in m_edges {
+            if engine
+                .document()
+                .pattern
+                .as_ref()
+                .expect("pat")
+                .joined_edges
+                .contains(&eid)
+            {
+                engine.execute(Command::ToggleCutEdge(eid)).expect("cut");
+            }
+        }
+
+        let doc = engine.document();
+        let pat = doc.pattern.as_ref().expect("pattern");
+        let (bytes, summary) =
+            export_pdf_bytes(pat, &doc.config, &doc.name, &PdfExportOptions::default());
+
+        assert!(
+            summary.page_count >= 3,
+            "6 x 120mm cube faces should span >= 3 A4 pages, got {}",
+            summary.page_count
+        );
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains(&format!("/Count {}", summary.page_count)));
+    }
+}

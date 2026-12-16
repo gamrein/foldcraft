@@ -1,0 +1,13 @@
+[package]
+name = "foldcraft-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Engine-first document model, mesh topology, unfolding engine, and command history for FoldCraft"
+
+[dependencies]
+foldcraft-math = { path = "../foldcraft-math" }
+
+[lints]
+workspace = true

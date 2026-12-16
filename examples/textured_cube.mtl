@@ -1,0 +1,5 @@
+# FoldCraft Material Library
+newmtl craft_dice_atlas
+Kd 1.0000 1.0000 1.0000
+map_Kd craft_dice_atlas_0.png
+

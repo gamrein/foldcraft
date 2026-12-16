@@ -1,0 +1,20 @@
+[package]
+name = "foldcraft-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Headless command-line interface and batch unfolder for FoldCraft"
+
+[[bin]]
+name = "foldcraft"
+path = "src/main.rs"
+
+[dependencies]
+foldcraft-math = { path = "../foldcraft-math" }
+foldcraft-core = { path = "../foldcraft-core" }
+foldcraft-io = { path = "../foldcraft-io" }
+foldcraft-viewport = { path = "../foldcraft-viewport" }
+
+[lints]
+workspace = true

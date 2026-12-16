@@ -1,0 +1,22 @@
+# Rust / Cargo build outputs
+/target/
+crates/foldcraft-app/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Standalone app Cargo.lock (optional to keep untracked or tracked; keep workspace Cargo.lock)
+crates/foldcraft-app/Cargo.lock
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Temporary archives
+*.zip

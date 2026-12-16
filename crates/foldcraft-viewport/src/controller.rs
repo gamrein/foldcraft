@@ -1,0 +1,1105 @@
+//! GUI-agnostic desktop application controller coordinating `CommandEngine`,
+//! 3D/2D viewport cameras, interactive Cut/Join, 2D island move/rotate drags,
+//! bidirectional hover synchronization, paper settings, file I/O, and status feedback.
+
+use std::path::Path;
+
+use foldcraft_core::{
+    Command, CommandEngine, Document, FlapConfig, FlapPlacement, FlapSideRule, IslandFlapAction,
+    ScaleAxis, UnfoldStrategy, find_edge_loop, find_seam_chain, primitives,
+};
+use foldcraft_io::{
+    PdfExportOptions, PdfExportSummary, SvgExportOptions, load_mesh_file, load_project_file,
+    save_project_file, write_pdf_file_with_materials, write_svg_file_with_materials,
+};
+use foldcraft_math::{Transform2D, Vec2};
+
+use crate::{
+    InteractionState, OrbitCamera3D, PaperPreset, Rect2, Scene2D, Scene3D, SheetCamera2D, ToolMode,
+    UiTheme, View2DOptions, View3DOptions, build_scene_2d_full, build_scene_3d_interactive,
+    pick_2d_edge, pick_2d_face_and_island, pick_3d_edge, pick_3d_face, sheet_pages_bbox,
+};
+
+/// Built-in 3D models available from the desktop File/Samples menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleModel {
+    Cube,
+    TexturedCube,
+    Tetrahedron,
+    Pyramid,
+    Icosahedron,
+    LPrism,
+}
+
+impl SampleModel {
+    pub const ALL: [Self; 6] = [
+        Self::TexturedCube,
+        Self::Cube,
+        Self::Tetrahedron,
+        Self::Pyramid,
+        Self::Icosahedron,
+        Self::LPrism,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cube => "Würfel (40 mm)",
+            Self::TexturedCube => "Texturierter Würfel (45 mm)",
+            Self::Tetrahedron => "Tetraeder (60 mm)",
+            Self::Pyramid => "Pyramide (50 mm)",
+            Self::Icosahedron => "Ikosaeder (70 mm)",
+            Self::LPrism => "L-Prisma (Berg- & Talfalten)",
+        }
+    }
+}
+
+/// Active drag session for smooth 60fps 2D island manipulation before committing one Undo record.
+#[derive(Debug, Clone, Copy)]
+struct IslandDragSession {
+    island_id: usize,
+    start_transform: Transform2D,
+    rotating: bool,
+    pivot_mm: Vec2,
+    start_angle_rad: f64,
+    start_cursor_mm: Vec2,
+}
+
+/// Complete stateful controller behind the FoldCraft desktop application.
+#[derive(Debug, Clone)]
+pub struct AppController {
+    pub engine: CommandEngine,
+    pub camera_3d: OrbitCamera3D,
+    pub camera_2d: SheetCamera2D,
+    pub view_3d: View3DOptions,
+    pub view_2d: View2DOptions,
+    pub pdf_options: PdfExportOptions,
+    pub interaction: InteractionState,
+    pub paper_preset: PaperPreset,
+    pub scale_axis: ScaleAxis,
+    pub theme: UiTheme,
+    /// Monotonically incremented whenever mesh materials/textures change (for GPU texture cache invalidation).
+    pub mesh_generation: u64,
+    pub target_height_mm: f64,
+    pub status_message: String,
+    needs_fit_2d: bool,
+    active_drag: Option<IslandDragSession>,
+}
+
+impl Default for AppController {
+    fn default() -> Self {
+        let mut ctrl = Self {
+            engine: CommandEngine::default(),
+            camera_3d: OrbitCamera3D::default(),
+            camera_2d: SheetCamera2D::default(),
+            view_3d: View3DOptions::default(),
+            view_2d: View2DOptions::default(),
+            pdf_options: PdfExportOptions::default(),
+            interaction: InteractionState::default(),
+            paper_preset: PaperPreset::A4,
+            scale_axis: ScaleAxis::Height,
+            theme: UiTheme::Dark,
+            mesh_generation: 0,
+            target_height_mm: 70.0,
+            status_message: "Bereit".to_string(),
+            needs_fit_2d: true,
+            active_drag: None,
+        };
+        ctrl.load_sample(SampleModel::Icosahedron);
+        ctrl
+    }
+}
+
+impl AppController {
+    pub fn document(&self) -> &Document {
+        self.engine.document()
+    }
+
+    pub fn set_tool(&mut self, tool: ToolMode) {
+        self.cancel_island_drag();
+        self.interaction.tool = tool;
+        self.status_message = format!("Werkzeug: {}", tool.label());
+    }
+
+    pub fn is_dragging_island(&self) -> bool {
+        self.active_drag.is_some()
+    }
+
+    /// Loads one of the built-in procedural 3D models and unfolds it immediately.
+    pub fn load_sample(&mut self, sample: SampleModel) {
+        self.cancel_island_drag();
+        self.interaction.selected_island = None;
+        self.clear_hover();
+
+        let result = match sample {
+            SampleModel::Cube => primitives::cube(40.0),
+            SampleModel::TexturedCube => primitives::textured_cube(45.0),
+            SampleModel::Tetrahedron => primitives::tetrahedron(60.0),
+            SampleModel::Pyramid => primitives::pyramid(50.0, 50.0),
+            SampleModel::Icosahedron => primitives::icosahedron(35.0),
+            SampleModel::LPrism => primitives::l_prism(25.0),
+        };
+        match result {
+            Ok(mesh) => {
+                let name = sample.label().to_string();
+                let size = mesh.bbox().size();
+                self.target_height_mm = if size.z > 1e-6 { size.z } else { 60.0 };
+                let _ = self.engine.execute(Command::LoadMesh { name, mesh });
+                let _ = self.engine.execute(Command::UnfoldAll);
+                self.mesh_generation = self.mesh_generation.wrapping_add(1);
+                self.fit_3d_camera();
+                self.needs_fit_2d = true;
+                self.status_message = format!("Beispiel geladen: {}", sample.label());
+            }
+            Err(err) => {
+                self.status_message = format!("Fehler beim Erzeugen des Beispiels: {err}");
+            }
+        }
+    }
+
+    /// Loads an `.obj`, `.stl`, or `.foldcraft` file from disk.
+    pub fn open_mesh_file(&mut self, path: &Path) -> Result<(), String> {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map_or_default(str::to_ascii_lowercase);
+        if ext == "foldcraft" {
+            return self.open_project_file(path);
+        }
+
+        self.cancel_island_drag();
+        self.interaction.selected_island = None;
+        self.clear_hover();
+
+        let mesh = load_mesh_file(path).map_err(|e| format!("Import fehlgeschlagen: {e}"))?;
+        let mat_info = if mesh.has_textures() {
+            format!(" · {} Material(ien) mit Textur", mesh.materials().len())
+        } else if mesh.has_materials() {
+            format!(" · {} Material(ien)", mesh.materials().len())
+        } else {
+            String::new()
+        };
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Modell")
+            .to_string();
+        let size = mesh.bbox().size();
+        self.target_height_mm = if size.z > 1e-6 { size.z } else { 80.0 };
+
+        self.engine
+            .execute(Command::LoadMesh {
+                name: name.clone(),
+                mesh,
+            })
+            .map_err(|e| e.to_string())?;
+        self.engine
+            .execute(Command::UnfoldAll)
+            .map_err(|e| e.to_string())?;
+
+        self.mesh_generation = self.mesh_generation.wrapping_add(1);
+        self.fit_3d_camera();
+        self.needs_fit_2d = true;
+        self.status_message = format!("Geladen: {name}{mat_info} ({})", path.display());
+        Ok(())
+    }
+
+    /// Saves the complete current `Document` (mesh, textures, seams, flaps, transforms) to a `.foldcraft` file.
+    pub fn save_project_file(&mut self, path: &Path) -> Result<(), String> {
+        save_project_file(path, self.engine.document())
+            .map_err(|e| format!("Projekt speichern fehlgeschlagen: {e}"))?;
+        self.status_message = format!("Projekt gespeichert: {}", path.display());
+        Ok(())
+    }
+
+    /// Loads a `.foldcraft` project file, restoring mesh, textures, manual seams, flaps, and 2D layout.
+    pub fn open_project_file(&mut self, path: &Path) -> Result<(), String> {
+        self.cancel_island_drag();
+        self.interaction.selected_island = None;
+        self.clear_hover();
+
+        let doc = load_project_file(path)
+            .map_err(|e| format!("Projekt laden fehlgeschlagen: {e}"))?;
+        let name = doc.name.clone();
+        if let Some(mesh) = doc.mesh.as_ref() {
+            let size = mesh.bbox().size();
+            self.target_height_mm = if size.z > 1e-6 {
+                size.z * doc.config.scale
+            } else {
+                80.0
+            };
+        }
+        self.pdf_options.bleed_mm = doc.config.texture_bleed_mm;
+        self.pdf_options.color_flaps = doc.config.flaps.color_flaps;
+        self.engine = CommandEngine::new(doc);
+        self.mesh_generation = self.mesh_generation.wrapping_add(1);
+        self.fit_3d_camera();
+        self.needs_fit_2d = true;
+        self.status_message = format!("Projekt geöffnet: {name} ({})", path.display());
+        Ok(())
+    }
+
+    /// Exports the currently unfolded 2D pattern (including materials & baked UV textures) as a 1:1 mm SVG.
+    pub fn export_svg_file(&mut self, path: &Path) -> Result<(), String> {
+        let doc = self.engine.document();
+        let pattern = doc
+            .pattern
+            .as_ref()
+            .ok_or_else(|| "Kein abgewickeltes Schnittmuster vorhanden".to_string())?;
+        let materials = doc.mesh.as_ref().map_or(&[][..], foldcraft_core::Mesh::materials);
+        let opts = SvgExportOptions {
+            show_flat_edges: self.view_2d.show_flat_edges,
+            fill_faces: self.view_2d.fill_islands,
+            show_textures: self.view_2d.show_textures && self.pdf_options.show_textures,
+            bleed_mm: self.pdf_options.bleed_mm,
+            texture_dpi: self.pdf_options.texture_dpi,
+            show_flaps: self.view_2d.show_flaps && doc.config.flaps.enabled,
+            color_flaps: doc.config.flaps.color_flaps,
+            show_island_labels: self.view_2d.show_island_labels,
+            show_edge_ids: self.view_2d.show_edge_ids,
+            ..SvgExportOptions::default()
+        };
+        write_svg_file_with_materials(path, pattern, materials, &doc.name, &opts)
+            .map_err(|e| format!("SVG-Export fehlgeschlagen: {e}"))?;
+        self.status_message = format!("SVG exportiert: {}", path.display());
+        Ok(())
+    }
+
+    /// Exports the currently unfolded 2D pattern (including materials & baked UV textures) as a 1:1 mm multi-page PDF.
+    pub fn export_pdf_file(&mut self, path: &Path) -> Result<PdfExportSummary, String> {
+        let doc = self.engine.document();
+        let pattern = doc
+            .pattern
+            .as_ref()
+            .ok_or_else(|| "Kein abgewickeltes Schnittmuster vorhanden".to_string())?;
+        let materials = doc.mesh.as_ref().map_or(&[][..], foldcraft_core::Mesh::materials);
+        let mut opts = self.pdf_options.clone();
+        opts.fill_faces = self.view_2d.fill_islands;
+        opts.show_textures = self.view_2d.show_textures && self.pdf_options.show_textures;
+        opts.show_flaps = self.view_2d.show_flaps && doc.config.flaps.enabled;
+        opts.color_flaps = doc.config.flaps.color_flaps;
+        opts.show_edge_ids = self.view_2d.show_edge_ids;
+        opts.show_island_labels = self.view_2d.show_island_labels;
+        opts.min_fold_angle_deg = self.view_2d.min_fold_angle_deg;
+
+        let summary =
+            write_pdf_file_with_materials(path, pattern, materials, &doc.config, &doc.name, &opts)
+                .map_err(|e| format!("PDF-Export fehlgeschlagen: {e}"))?;
+        self.status_message = format!(
+            "PDF exportiert ({} Seite(n)): {}",
+            summary.page_count,
+            path.display()
+        );
+        Ok(summary)
+    }
+
+    /// Applies custom paper dimensions and printable margin in millimeters.
+    pub fn set_custom_paper_mm(&mut self, width_mm: f64, height_mm: f64, margin_mm: f64) {
+        self.cancel_island_drag();
+        self.paper_preset = PaperPreset::Custom;
+        let mut cfg = self.engine.document().config;
+        cfg.page_width_mm = width_mm.clamp(50.0, 2000.0);
+        cfg.page_height_mm = height_mm.clamp(50.0, 2000.0);
+        cfg.page_margin_mm = margin_mm.clamp(0.0, cfg.page_width_mm.min(cfg.page_height_mm) * 0.35);
+        if let Err(err) = self.engine.execute(Command::UpdateConfig(cfg)) {
+            self.status_message = format!("Papierformat-Fehler: {err}");
+        } else {
+            self.needs_fit_2d = true;
+            self.status_message = format!(
+                "Papierformat: {:.0}×{:.0} mm (Rand {:.0} mm)",
+                cfg.page_width_mm, cfg.page_height_mm, cfg.page_margin_mm
+            );
+        }
+    }
+
+    /// Re-runs automatic unfolding on the current mesh.
+    pub fn reunfold(&mut self) {
+        self.cancel_island_drag();
+        match self.engine.execute(Command::UnfoldAll) {
+            Ok(()) => {
+                self.clamp_selected_island();
+                self.needs_fit_2d = true;
+                self.status_message = "Modell neu abgewickelt".to_string();
+            }
+            Err(err) => {
+                self.status_message = format!("Abwicklung fehlgeschlagen: {err}");
+            }
+        }
+    }
+
+    /// Clears all manual cuts and joins and restores the default automatic spanning tree.
+    pub fn reset_seams(&mut self) {
+        self.cancel_island_drag();
+        match self.engine.execute(Command::ResetSeams) {
+            Ok(()) => {
+                self.clamp_selected_island();
+                self.needs_fit_2d = true;
+                self.status_message = "Alle manuellen Schnittnähte zurückgesetzt".to_string();
+            }
+            Err(err) => {
+                self.status_message = format!("Zurücksetzen fehlgeschlagen: {err}");
+            }
+        }
+    }
+
+    /// Cycles glue flap placement (`Auto -> SideB -> None -> SideA`) for a cut edge.
+    pub fn cycle_edge_flap(&mut self, edge_id: usize) {
+        self.cancel_island_drag();
+        let is_cut = self
+            .engine
+            .document()
+            .pattern
+            .as_ref()
+            .is_some_and(|p| p.cut_edges.contains(&edge_id));
+        if !is_cut {
+            self.status_message = format!("Kante #{edge_id} ist eine Faltkante (keine Schnittnaht)");
+            return;
+        }
+        match self.engine.execute(Command::CycleEdgeFlap(edge_id)) {
+            Ok(()) => {
+                let placement = self
+                    .engine
+                    .document()
+                    .flap_overrides
+                    .get(&edge_id)
+                    .copied()
+                    .unwrap_or(FlapPlacement::Auto);
+                self.status_message =
+                    format!("Klebelasche an Kante #{edge_id}: {}", placement.label());
+            }
+            Err(err) => {
+                self.status_message = format!("Laschen-Fehler: {err}");
+            }
+        }
+    }
+
+    /// Updates global glue flap configuration (width, angle, style, enabled) in place.
+    pub fn update_flap_config(&mut self, flap_cfg: FlapConfig) {
+        self.cancel_island_drag();
+        match self.engine.execute(Command::UpdateFlapConfig(flap_cfg)) {
+            Ok(()) => {
+                let count = self
+                    .engine
+                    .document()
+                    .pattern
+                    .as_ref()
+                    .map_or(0, foldcraft_core::UnfoldedPattern::total_flap_count);
+                self.status_message = format!(
+                    "Klebelaschen aktualisiert: {} ({:.1} mm, {:.0}° · {} Laschen)",
+                    flap_cfg.style.label(),
+                    flap_cfg.width_mm,
+                    flap_cfg.angle_deg,
+                    count
+                );
+            }
+            Err(err) => {
+                self.status_message = format!("Laschen-Einstellung fehlgeschlagen: {err}");
+            }
+        }
+    }
+
+    /// Resets all manual per-edge flap overrides back to automatic collision-free placement.
+    pub fn reset_flaps(&mut self) {
+        self.cancel_island_drag();
+        match self.engine.execute(Command::ResetFlaps) {
+            Ok(()) => {
+                self.status_message = "Alle Klebelaschen auf Automatik zurückgesetzt".to_string();
+            }
+            Err(err) => {
+                self.status_message = format!("Zurücksetzen fehlgeschlagen: {err}");
+            }
+        }
+    }
+
+    /// Switches unfolding strategy (Compact, Strips, Rings Z/Y/X) and re-unfolds.
+    pub fn set_unfold_strategy(&mut self, strategy: UnfoldStrategy) {
+        self.cancel_island_drag();
+        let mut cfg = self.engine.document().config;
+        if cfg.strategy == strategy {
+            return;
+        }
+        cfg.strategy = strategy;
+        if strategy.is_strip_like() {
+            cfg.auto_align_islands = true;
+        }
+        match self.engine.execute(Command::UpdateConfig(cfg)) {
+            Ok(()) => {
+                self.clamp_selected_island();
+                self.needs_fit_2d = true;
+                let islands = self
+                    .engine
+                    .document()
+                    .pattern
+                    .as_ref()
+                    .map_or(0, |p| p.islands.len());
+                self.status_message = format!(
+                    "Abwicklungs-Modus: {} → {islands} Insel(n)",
+                    strategy.label()
+                );
+            }
+            Err(err) => {
+                self.status_message = format!("Abwicklungs-Fehler: {err}");
+            }
+        }
+    }
+
+    /// Toggles automatic horizontal alignment of unfolded islands along their longest axis.
+    pub fn set_auto_align(&mut self, enabled: bool) {
+        self.cancel_island_drag();
+        let mut cfg = self.engine.document().config;
+        cfg.auto_align_islands = enabled;
+        match self.engine.execute(Command::UpdateConfig(cfg)) {
+            Ok(()) => {
+                self.needs_fit_2d = true;
+                self.status_message = if enabled {
+                    "Streifen werden automatisch waagerecht ausgerichtet".to_string()
+                } else {
+                    "Automatische Streifen-Ausrichtung deaktiviert".to_string()
+                };
+            }
+            Err(err) => {
+                self.status_message = format!("Einstellungs-Fehler: {err}");
+            }
+        }
+    }
+
+    /// Sets the maximum allowed 2D bend ("Knick") angle in degrees along unfolded strips/rings.
+    pub fn set_strip_max_bend_deg(&mut self, max_bend_deg: f64) {
+        self.cancel_island_drag();
+        let clamped = max_bend_deg.clamp(0.0, 180.0);
+        let mut cfg = self.engine.document().config;
+        if (cfg.strip_max_bend_deg - clamped).abs() < 1e-6 {
+            return;
+        }
+        cfg.strip_max_bend_deg = clamped;
+        match self.engine.execute(Command::UpdateConfig(cfg)) {
+            Ok(()) => {
+                self.clamp_selected_island();
+                self.needs_fit_2d = true;
+                let islands = self
+                    .engine
+                    .document()
+                    .pattern
+                    .as_ref()
+                    .map_or(0, |p| p.islands.len());
+                self.status_message =
+                    format!("Max. Streifen-Knickwinkel: {clamped:.0}° → {islands} Insel(n)");
+            }
+            Err(err) => {
+                self.status_message = format!("Knickwinkel-Fehler: {err}");
+            }
+        }
+    }
+
+    /// One-click preset for productive papercraft: Strips + Auto-Align + One-Sided Top Flaps.
+    pub fn apply_strip_one_side_preset(&mut self) {
+        self.cancel_island_drag();
+        let mut cfg = self.engine.document().config;
+        cfg.strategy = UnfoldStrategy::Strips;
+        cfg.auto_align_islands = true;
+        cfg.flaps.enabled = true;
+        cfg.flaps.side_rule = FlapSideRule::OneSideTop;
+        match self.engine.execute(Command::UpdateConfig(cfg)) {
+            Ok(()) => {
+                self.clamp_selected_island();
+                self.needs_fit_2d = true;
+                let (islands, flaps) = self
+                    .engine
+                    .document()
+                    .pattern
+                    .as_ref()
+                    .map_or((0, 0), |p| (p.islands.len(), p.total_flap_count()));
+                self.status_message = format!(
+                    "Streifen + Einseitige Laschen (Oben): {islands} Streifen, {flaps} Laschen"
+                );
+            }
+            Err(err) => {
+                self.status_message = format!("Preset-Fehler: {err}");
+            }
+        }
+    }
+
+    /// Updates the automatic one-sided glue flap rule in place.
+    pub fn set_flap_side_rule(&mut self, rule: FlapSideRule) {
+        let mut flap_cfg = self.engine.document().config.flaps;
+        if flap_cfg.side_rule == rule {
+            return;
+        }
+        flap_cfg.side_rule = rule;
+        self.update_flap_config(flap_cfg);
+    }
+
+    /// Cycles glue flap placement for the entire contiguous seam chain containing `edge_id`.
+    pub fn cycle_seam_chain_flaps(&mut self, edge_id: usize) {
+        self.cancel_island_drag();
+        let chain_len = self
+            .engine
+            .document()
+            .pattern
+            .as_ref()
+            .map_or(0, |p| find_seam_chain(&p.islands, edge_id).len());
+        if chain_len == 0 {
+            self.status_message = format!("Kante #{edge_id} ist keine Schnittnaht");
+            return;
+        }
+        match self.engine.execute(Command::CycleSeamChainFlaps(edge_id)) {
+            Ok(()) => {
+                let placement = self
+                    .engine
+                    .document()
+                    .flap_overrides
+                    .get(&edge_id)
+                    .copied()
+                    .unwrap_or(FlapPlacement::Auto);
+                self.status_message = format!(
+                    "Naht-Kette ({chain_len} Kanten): {}",
+                    placement.label()
+                );
+            }
+            Err(err) => {
+                self.status_message = format!("Naht-Ketten-Fehler: {err}");
+            }
+        }
+    }
+
+    /// Applies a one-click batch flap action (`AllOn`, `AllOff`, `FlipAll`, `OnlyTop`...) to an island.
+    pub fn apply_island_flaps(&mut self, island_id: usize, action: IslandFlapAction) {
+        self.cancel_island_drag();
+        match self.engine.execute(Command::SetIslandFlaps {
+            island_id,
+            action,
+        }) {
+            Ok(()) => {
+                let flaps = self
+                    .engine
+                    .document()
+                    .pattern
+                    .as_ref()
+                    .and_then(|p| p.islands.get(island_id))
+                    .map_or(0, |i| i.flaps.len());
+                self.status_message = format!(
+                    "Insel #{}: {} ({flaps} Laschen aktiv)",
+                    island_id + 1,
+                    action.label()
+                );
+            }
+            Err(err) => {
+                self.status_message = format!("Insel-Laschen-Fehler: {err}");
+            }
+        }
+    }
+
+    /// Aligns all islands horizontally along their longest axis and re-packs cleanly.
+    pub fn align_islands(&mut self) {
+        self.cancel_island_drag();
+        match self.engine.execute(Command::AlignIslands) {
+            Ok(()) => {
+                self.needs_fit_2d = true;
+                self.status_message = "Alle Streifen waagerecht ausgerichtet & gepackt".to_string();
+            }
+            Err(err) => {
+                self.status_message = format!("Ausrichten fehlgeschlagen: {err}");
+            }
+        }
+    }
+
+    /// Re-packs all 2D islands cleanly using multi-page flap-aware shelf packing.
+    pub fn auto_pack_islands(&mut self) {
+        self.cancel_island_drag();
+        match self.engine.execute(Command::AutoPackIslands) {
+            Ok(()) => {
+                self.needs_fit_2d = true;
+                self.status_message = "Inseln überlappungsfrei über Seiten angeordnet".to_string();
+            }
+            Err(err) => {
+                self.status_message = format!("Auto-Pack fehlgeschlagen: {err}");
+            }
+        }
+    }
+
+    /// Cuts or joins an entire 3D edge loop starting at `edge_id` in one Undo step.
+    pub fn toggle_edge_loop(&mut self, edge_id: usize) {
+        self.cancel_island_drag();
+        let flat_rad = self
+            .engine
+            .document()
+            .config
+            .flat_angle_threshold_deg
+            .to_radians();
+        let loop_len = self
+            .engine
+            .document()
+            .mesh
+            .as_ref()
+            .map_or(0, |m| find_edge_loop(m, edge_id, flat_rad).len());
+        let was_joined = self
+            .engine
+            .document()
+            .pattern
+            .as_ref()
+            .is_some_and(|p| p.joined_edges.contains(&edge_id));
+
+        match self.engine.execute(Command::ToggleEdgeLoop(edge_id)) {
+            Ok(()) => {
+                self.clamp_selected_island();
+                let island_count = self
+                    .engine
+                    .document()
+                    .pattern
+                    .as_ref()
+                    .map_or(0, |p| p.islands.len());
+                let action = if was_joined { "getrennt (Cut)" } else { "verbunden (Join)" };
+                self.status_message = format!(
+                    "Kanten-Schleife ({loop_len} Kanten) {action} → {island_count} Insel(n)"
+                );
+            }
+            Err(err) => {
+                self.status_message = format!("Kanten-Schleife fehlgeschlagen: {err}");
+            }
+        }
+    }
+
+    /// Toggles Cut/Join on a 3D mesh edge and reports the resulting seam status.
+    pub fn toggle_edge_seam(&mut self, edge_id: usize) {
+        self.cancel_island_drag();
+        let was_joined = self
+            .engine
+            .document()
+            .pattern
+            .as_ref()
+            .is_some_and(|p| p.joined_edges.contains(&edge_id));
+
+        match self.engine.execute(Command::ToggleCutEdge(edge_id)) {
+            Ok(()) => {
+                self.clamp_selected_island();
+                let is_joined = self
+                    .engine
+                    .document()
+                    .pattern
+                    .as_ref()
+                    .is_some_and(|p| p.joined_edges.contains(&edge_id));
+                let island_count = self
+                    .engine
+                    .document()
+                    .pattern
+                    .as_ref()
+                    .map_or(0, |p| p.islands.len());
+
+                if was_joined && !is_joined {
+                    self.status_message =
+                        format!("Kante #{edge_id} getrennt (Cut) → {island_count} Insel(n)");
+                } else if !was_joined && is_joined {
+                    self.status_message =
+                        format!("Kante #{edge_id} verbunden (Join) → {island_count} Insel(n)");
+                } else if !was_joined {
+                    self.status_message = format!(
+                        "Kante #{edge_id} konnte wegen 2D-Überlappung oder Rand nicht verbunden werden"
+                    );
+                }
+            }
+            Err(err) => {
+                self.status_message = format!("Cut/Join fehlgeschlagen: {err}");
+            }
+        }
+    }
+
+    /// Rotates the currently selected 2D island by `degrees` around its center.
+    pub fn rotate_selected_island_deg(&mut self, degrees: f64) {
+        let Some(island_id) = self.interaction.selected_island else {
+            self.status_message = "Keine Insel ausgewählt".to_string();
+            return;
+        };
+        match self.engine.execute(Command::RotateIsland {
+            island_id,
+            delta_rad: degrees.to_radians(),
+        }) {
+            Ok(()) => {
+                self.status_message = format!("Insel #{} um {degrees:+.0}° gedreht", island_id + 1);
+            }
+            Err(err) => {
+                self.status_message = format!("Drehen fehlgeschlagen: {err}");
+            }
+        }
+    }
+
+    /// Switches paper format (A4, A3, Letter) and re-packs islands via the command engine.
+    pub fn set_paper_preset(&mut self, preset: PaperPreset) {
+        if self.paper_preset == preset {
+            return;
+        }
+        self.cancel_island_drag();
+        self.paper_preset = preset;
+        let (w, h) = preset.dimensions_mm();
+        let mut cfg = self.engine.document().config;
+        cfg.page_width_mm = w;
+        cfg.page_height_mm = h;
+        if let Err(err) = self.engine.execute(Command::UpdateConfig(cfg)) {
+            self.status_message = format!("Papierformat-Fehler: {err}");
+        } else {
+            self.needs_fit_2d = true;
+            self.status_message = format!("Papierformat: {}", preset.label());
+        }
+    }
+
+    /// Scales the 3D model so its height matches `height_mm` and re-unfolds.
+    pub fn apply_target_height_mm(&mut self, height_mm: f64) {
+        self.apply_target_dimension(ScaleAxis::Height, height_mm);
+    }
+
+    /// Scales the 3D model so the chosen axis (`Height`, `Width`, `Depth`) matches `target_mm`.
+    pub fn apply_target_dimension(&mut self, axis: ScaleAxis, target_mm: f64) {
+        self.cancel_island_drag();
+        self.scale_axis = axis;
+        self.target_height_mm = target_mm;
+        match self
+            .engine
+            .execute(Command::SetTargetDimension { axis, target_mm })
+        {
+            Ok(()) => {
+                self.needs_fit_2d = true;
+                self.status_message = format!("{} auf {target_mm:.1} mm skaliert", axis.label());
+            }
+            Err(err) => {
+                self.status_message = format!("Maßstab-Fehler: {err}");
+            }
+        }
+    }
+
+    pub fn undo(&mut self) {
+        self.cancel_island_drag();
+        match self.engine.undo() {
+            Ok(label) => {
+                self.clamp_selected_island();
+                self.status_message = format!("Rückgängig: {label}");
+            }
+            Err(err) => {
+                self.status_message = format!("{err}");
+            }
+        }
+    }
+
+    pub fn redo(&mut self) {
+        self.cancel_island_drag();
+        match self.engine.redo() {
+            Ok(label) => {
+                self.clamp_selected_island();
+                self.status_message = format!("Wiederhergestellt: {label}");
+            }
+            Err(err) => {
+                self.status_message = format!("{err}");
+            }
+        }
+    }
+
+    pub fn clear_hover(&mut self) {
+        self.interaction.hovered_edge = None;
+        self.interaction.hovered_face = None;
+        self.interaction.hovered_island = None;
+    }
+
+    /// Updates synchronized hover state from pointer position inside the 3D viewport.
+    pub fn hover_3d(&mut self, cursor_px: Vec2, vp_3d: Rect2, scene_3d: &Scene3D) {
+        let Some(mesh) = self.engine.document().mesh.as_ref() else {
+            self.clear_hover();
+            return;
+        };
+        let edge_tol = if matches!(self.interaction.tool, ToolMode::CutJoin | ToolMode::EditFlaps) {
+            11.0
+        } else {
+            7.5
+        };
+        let effective_cull = self.view_3d.backface_culling && self.view_3d.opacity >= 0.995;
+        let hovered_edge = pick_3d_edge(
+            mesh,
+            &self.camera_3d,
+            vp_3d,
+            cursor_px,
+            effective_cull,
+            edge_tol,
+        );
+        let hovered_face = pick_3d_face(scene_3d, cursor_px);
+        let hovered_island = hovered_face.and_then(|fid| {
+            self.engine.document().pattern.as_ref().and_then(|pat| {
+                pat.islands
+                    .iter()
+                    .find(|i| i.faces.iter().any(|f| f.face_id == fid))
+                    .map(|i| i.id)
+            })
+        });
+
+        self.interaction.hovered_edge = hovered_edge;
+        self.interaction.hovered_face = hovered_face;
+        self.interaction.hovered_island = hovered_island;
+    }
+
+    /// Updates synchronized hover state from pointer position inside the 2D sheet viewport.
+    pub fn hover_2d(&mut self, cursor_px: Vec2, vp_2d: Rect2) {
+        let Some(pat) = self.engine.document().pattern.as_ref() else {
+            self.clear_hover();
+            return;
+        };
+        let edge_tol = if matches!(self.interaction.tool, ToolMode::CutJoin | ToolMode::EditFlaps) {
+            11.0
+        } else {
+            7.5
+        };
+        let picked_edge = pick_2d_edge(
+            pat,
+            &self.camera_2d,
+            vp_2d,
+            cursor_px,
+            edge_tol,
+            self.interaction.live_island_override,
+        );
+        let picked_face = pick_2d_face_and_island(
+            pat,
+            &self.camera_2d,
+            vp_2d,
+            cursor_px,
+            self.interaction.live_island_override,
+        );
+
+        self.interaction.hovered_edge = picked_edge.map(|(_, eid)| eid);
+        self.interaction.hovered_face = picked_face.map(|(_, fid)| fid);
+        self.interaction.hovered_island = picked_face
+            .map(|(iid, _)| iid)
+            .or_else(|| picked_edge.map(|(iid, _)| iid));
+    }
+
+    /// Handles a primary click inside the 3D viewport according to the active tool.
+    pub fn click_3d(&mut self, cursor_px: Vec2, vp_3d: Rect2, scene_3d: &Scene3D) {
+        self.click_3d_ex(cursor_px, vp_3d, scene_3d, false);
+    }
+
+    /// Handles a primary click inside the 3D viewport with optional `shift_held` modifier
+    /// (Shift+Click cuts/joins an entire 3D edge loop in `CutJoin`, or cycles a whole seam chain in `EditFlaps`).
+    pub fn click_3d_ex(
+        &mut self,
+        cursor_px: Vec2,
+        vp_3d: Rect2,
+        scene_3d: &Scene3D,
+        shift_held: bool,
+    ) {
+        self.hover_3d(cursor_px, vp_3d, scene_3d);
+        match self.interaction.tool {
+            ToolMode::CutJoin => {
+                if let Some(eid) = self.interaction.hovered_edge {
+                    if shift_held {
+                        self.toggle_edge_loop(eid);
+                    } else {
+                        self.toggle_edge_seam(eid);
+                    }
+                }
+            }
+            ToolMode::EditFlaps => {
+                if let Some(eid) = self.interaction.hovered_edge {
+                    if shift_held {
+                        self.cycle_seam_chain_flaps(eid);
+                    } else {
+                        self.cycle_edge_flap(eid);
+                    }
+                }
+            }
+            ToolMode::Navigate | ToolMode::MoveRotateIsland => {
+                self.interaction.selected_island = self.interaction.hovered_island;
+                if let Some(iid) = self.interaction.selected_island {
+                    self.status_message = format!("Insel #{} ausgewählt", iid + 1);
+                }
+            }
+        }
+    }
+
+    /// Handles a primary click inside the 2D viewport according to the active tool.
+    pub fn click_2d(&mut self, cursor_px: Vec2, vp_2d: Rect2) {
+        self.click_2d_ex(cursor_px, vp_2d, false);
+    }
+
+    /// Handles a primary click inside the 2D viewport with optional `shift_held` modifier.
+    pub fn click_2d_ex(&mut self, cursor_px: Vec2, vp_2d: Rect2, shift_held: bool) {
+        self.hover_2d(cursor_px, vp_2d);
+        match self.interaction.tool {
+            ToolMode::CutJoin => {
+                if let Some(eid) = self.interaction.hovered_edge {
+                    if shift_held {
+                        self.toggle_edge_loop(eid);
+                    } else {
+                        self.toggle_edge_seam(eid);
+                    }
+                }
+            }
+            ToolMode::EditFlaps => {
+                if let Some(eid) = self.interaction.hovered_edge {
+                    if shift_held {
+                        self.cycle_seam_chain_flaps(eid);
+                    } else {
+                        self.cycle_edge_flap(eid);
+                    }
+                }
+            }
+            ToolMode::Navigate | ToolMode::MoveRotateIsland => {
+                self.interaction.selected_island = self.interaction.hovered_island;
+                if let Some(iid) = self.interaction.selected_island {
+                    self.status_message = format!("Insel #{} ausgewählt", iid + 1);
+                }
+            }
+        }
+    }
+
+    /// Attempts to begin an interactive 2D island move or rotate drag at `cursor_px`.
+    ///
+    /// Returns `true` if an island was grabbed (otherwise caller may pan the 2D camera).
+    pub fn begin_island_drag(
+        &mut self,
+        cursor_px: Vec2,
+        vp_2d: Rect2,
+        rotating: bool,
+    ) -> bool {
+        let Some(pat) = self.engine.document().pattern.as_ref() else {
+            return false;
+        };
+        let picked = pick_2d_face_and_island(pat, &self.camera_2d, vp_2d, cursor_px, None)
+            .map(|(iid, _)| iid);
+        let Some(island_id) = picked else {
+            return false;
+        };
+        let Some(island) = pat.islands.iter().find(|i| i.id == island_id) else {
+            return false;
+        };
+
+        let cursor_mm = self.camera_2d.screen_to_mm(cursor_px, vp_2d);
+        let pivot_mm = island.sheet_bbox().center();
+        let rel = cursor_mm - pivot_mm;
+        let start_angle_rad = rel.y.atan2(rel.x);
+
+        self.interaction.selected_island = Some(island_id);
+        self.interaction.live_island_override = Some((island_id, island.transform));
+        self.active_drag = Some(IslandDragSession {
+            island_id,
+            start_transform: island.transform,
+            rotating,
+            pivot_mm,
+            start_angle_rad,
+            start_cursor_mm: cursor_mm,
+        });
+        true
+    }
+
+    /// Updates the live preview transform while dragging or rotating an island.
+    pub fn update_island_drag(&mut self, cursor_px: Vec2, vp_2d: Rect2) {
+        let Some(session) = self.active_drag else {
+            return;
+        };
+        let cursor_mm = self.camera_2d.screen_to_mm(cursor_px, vp_2d);
+        let mut next = session.start_transform;
+
+        if session.rotating {
+            let rel = cursor_mm - session.pivot_mm;
+            if rel.length() > 1.0 {
+                let current_angle = rel.y.atan2(rel.x);
+                let delta_rad = current_angle - session.start_angle_rad;
+                // Rotate around pivot_mm so the island spins cleanly in place.
+                next.rotation_rad = session.start_transform.rotation_rad + delta_rad;
+                let offset = session.start_transform.translation - session.pivot_mm;
+                next.translation = session.pivot_mm + offset.rotate(delta_rad);
+            }
+        } else {
+            let delta_mm = cursor_mm - session.start_cursor_mm;
+            next.translation = session.start_transform.translation + delta_mm;
+        }
+
+        self.interaction.live_island_override = Some((session.island_id, next));
+    }
+
+    /// Commits the finished island drag as a single atomic Undo/Redo command.
+    pub fn commit_island_drag(&mut self) {
+        let Some(session) = self.active_drag.take() else {
+            return;
+        };
+        let Some((island_id, final_transform)) = self.interaction.live_island_override.take()
+        else {
+            return;
+        };
+        if final_transform == session.start_transform {
+            return;
+        }
+        match self.engine.execute(Command::SetIslandTransform {
+            island_id,
+            transform: final_transform,
+        }) {
+            Ok(()) => {
+                let action = if session.rotating {
+                    "gedreht"
+                } else {
+                    "verschoben"
+                };
+                self.status_message = format!("Insel #{} {action}", island_id + 1);
+            }
+            Err(err) => {
+                self.status_message = format!("Transformation fehlgeschlagen: {err}");
+            }
+        }
+    }
+
+    pub fn cancel_island_drag(&mut self) {
+        self.active_drag = None;
+        self.interaction.live_island_override = None;
+    }
+
+    /// Fits the 3D camera to the currently loaded mesh bounding box.
+    pub fn fit_3d_camera(&mut self) {
+        if let Some(mesh) = self.engine.document().mesh.as_ref() {
+            self.camera_3d.fit_bbox(mesh.bbox());
+        }
+    }
+
+    /// Fits the 2D camera to the active paper sheet(s) in `viewport_2d`.
+    pub fn fit_2d_camera(&mut self, viewport_2d: Rect2) {
+        let doc = self.engine.document();
+        let (_, _, pages_bbox) = sheet_pages_bbox(doc.pattern.as_ref(), &doc.config);
+        self.camera_2d.fit_bounds(pages_bbox, viewport_2d);
+        self.needs_fit_2d = false;
+    }
+
+    /// Builds both viewport scenes with synchronized hover/selection highlights and warnings.
+    pub fn build_scenes(&mut self, vp_3d: Rect2, vp_2d: Rect2) -> (Scene3D, Scene2D) {
+        if self.needs_fit_2d && vp_2d.width > 10.0 && vp_2d.height > 10.0 {
+            self.fit_2d_camera(vp_2d);
+        }
+        let doc = self.engine.document();
+        let scene_3d = build_scene_3d_interactive(
+            doc.mesh.as_ref(),
+            doc.pattern.as_ref(),
+            &self.camera_3d,
+            vp_3d,
+            &self.view_3d,
+            &self.interaction,
+        );
+        let materials = doc
+            .mesh
+            .as_ref()
+            .map_or(&[][..], foldcraft_core::Mesh::materials);
+        let scene_2d = build_scene_2d_full(
+            doc.pattern.as_ref(),
+            materials,
+            &doc.config,
+            &self.camera_2d,
+            vp_2d,
+            &self.view_2d,
+            &self.interaction,
+        );
+        (scene_3d, scene_2d)
+    }
+
+    fn clamp_selected_island(&mut self) {
+        let count = self
+            .engine
+            .document()
+            .pattern
+            .as_ref()
+            .map_or(0, |p| p.islands.len());
+        if let Some(sel) = self.interaction.selected_island
+            && sel >= count
+        {
+            self.interaction.selected_island = None;
+        }
+    }
+}

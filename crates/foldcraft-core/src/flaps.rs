@@ -1,0 +1,735 @@
+//! Automatic and manually-overridable glue flap (Klebelaschen) generation
+//! with one-sided strip rules, SAT collision checking, seam-chain helpers,
+//! and sequential contour cut-edge pair numbering.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use foldcraft_math::{Vec2, triangles_strictly_overlap};
+
+use crate::{Mesh, PatternEdgeKind, UnfoldedIsland};
+
+/// Visual shape style for generated glue flaps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlapStyle {
+    /// Classic symmetric trapezoid (Pepakura standard).
+    #[default]
+    Trapezoid,
+    /// Shallower bevel with wider glue area.
+    Wide,
+    /// Disable glue flaps globally.
+    None,
+}
+
+impl FlapStyle {
+    pub const ALL: [Self; 3] = [Self::Trapezoid, Self::Wide, Self::None];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Trapezoid => "Trapez (Standard)",
+            Self::Wide => "Breit (steile Kanten)",
+            Self::None => "Keine Laschen",
+        }
+    }
+}
+
+/// Strategy controlling which side of each cut seam automatically receives glue flaps.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlapSideRule {
+    /// Default collision-free placement (`SideA`, falling back to `SideB`).
+    #[default]
+    Auto,
+    /// Place flaps consistently along the TOP edge (`-Y`) of horizontal strips (+ right closing tab).
+    OneSideTop,
+    /// Place flaps consistently along the BOTTOM edge (`+Y`) of horizontal strips (+ right closing tab).
+    OneSideBottom,
+    /// Keep all flaps along any contiguous seam chain consistently on the same island (lower island ID).
+    OneSidePerSeam,
+}
+
+impl FlapSideRule {
+    pub const ALL: [Self; 4] = [
+        Self::Auto,
+        Self::OneSideTop,
+        Self::OneSideBottom,
+        Self::OneSidePerSeam,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Standard (Auto)",
+            Self::OneSideTop => "Einseitig (Oben)",
+            Self::OneSideBottom => "Einseitig (Unten)",
+            Self::OneSidePerSeam => "Einseitig pro Naht",
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::OneSideTop => "top",
+            Self::OneSideBottom => "bottom",
+            Self::OneSidePerSeam => "per-seam",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" | "default" | "standard" => Some(Self::Auto),
+            "top" | "oben" | "one-side-top" => Some(Self::OneSideTop),
+            "bottom" | "unten" | "one-side-bottom" => Some(Self::OneSideBottom),
+            "per-seam" | "per_seam" | "seam" | "naht" => Some(Self::OneSidePerSeam),
+            _ => None,
+        }
+    }
+}
+
+/// Batch one-click glue-flap action targeting all paired cut seams of a single island.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IslandFlapAction {
+    /// Put flaps on ALL paired cut edges of this island.
+    AllOn,
+    /// Remove flaps from ALL cut edges of this island (move them to partner islands).
+    AllOff,
+    /// Invert every paired cut edge on this island (on -> off, off -> on).
+    FlipAll,
+    /// Place flaps only on TOP-facing cut edges (`outward.y < -0.25`) of this island; partner gets the rest.
+    OnlyTop,
+    /// Place flaps only on BOTTOM-facing cut edges (`outward.y > 0.25`) of this island; partner gets the rest.
+    OnlyBottom,
+    /// Place flaps only on LEFT-facing cut edges (`outward.x < -0.25`) of this island; partner gets the rest.
+    OnlyLeft,
+    /// Place flaps only on RIGHT-facing cut edges (`outward.x > 0.25`) of this island; partner gets the rest.
+    OnlyRight,
+}
+
+impl IslandFlapAction {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AllOn => "Alle Laschen an",
+            Self::AllOff => "Alle Laschen aus",
+            Self::FlipAll => "Laschen umkehren",
+            Self::OnlyTop => "Nur Oben",
+            Self::OnlyBottom => "Nur Unten",
+            Self::OnlyLeft => "Nur Links",
+            Self::OnlyRight => "Nur Rechts",
+        }
+    }
+}
+
+/// Configuration for automatic glue flap generation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlapConfig {
+    pub enabled: bool,
+    pub style: FlapStyle,
+    /// Desired flap height (perpendicular to edge) in millimeters.
+    pub width_mm: f64,
+    /// Bevel angle at the flap corners in degrees (typically 35°–60°).
+    pub angle_deg: f64,
+    /// Minimum edge length (mm) required to attach a glue flap.
+    pub min_edge_length_mm: f64,
+    /// When true, tint glue flaps using the neighboring face's material/texture color.
+    pub color_flaps: bool,
+    /// Rule deciding which side of each cut seam receives the glue flap.
+    pub side_rule: FlapSideRule,
+}
+
+impl Default for FlapConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            style: FlapStyle::Trapezoid,
+            width_mm: 6.0,
+            angle_deg: 45.0,
+            min_edge_length_mm: 4.0,
+            color_flaps: false,
+            side_rule: FlapSideRule::Auto,
+        }
+    }
+}
+
+/// Per-edge user override choosing which half of a cut seam carries the glue flap.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlapPlacement {
+    /// Engine automatically chooses the collision-free side (one flap per cut pair).
+    #[default]
+    Auto,
+    /// Place flap on the first occurrence (Side A) of this cut seam.
+    SideA,
+    /// Place flap on the second occurrence (Side B) of this cut seam.
+    SideB,
+    /// Place no flap on either side of this cut seam.
+    None,
+}
+
+impl FlapPlacement {
+    /// Cycles placement interactively when the user clicks a cut seam in `EditFlaps` mode.
+    pub const fn next_cycle(self) -> Self {
+        match self {
+            Self::Auto => Self::SideB,
+            Self::SideB => Self::None,
+            Self::None => Self::SideA,
+            Self::SideA => Self::Auto,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::SideA => "Seite A",
+            Self::SideB => "Seite B",
+            Self::None => "Aus",
+        }
+    }
+}
+
+/// A generated 2D glue flap attached to an exterior cut edge of an island (island-local mm).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlueFlap {
+    pub mesh_edge_id: usize,
+    /// Index of the owning `IslandEdge` inside `island.edges`.
+    pub edge_index: usize,
+    /// Four corners in order: `[base_p0, tip_q0, tip_q1, base_p1]`.
+    pub polygon: [Vec2; 4],
+    /// Fold style along the hinge `[base_p0, base_p1]` (Mountain, Valley, or Flat).
+    pub hinge_kind: PatternEdgeKind,
+    /// Optional representative RGB color sampled from the adjacent material/texture.
+    pub color_hint: Option<[u8; 3]>,
+}
+
+impl GlueFlap {
+    /// Splits the convex trapezoid quad into 2 triangles for exact SAT collision & rendering.
+    pub fn triangles(&self) -> [[Vec2; 3]; 2] {
+        let [p0, q0, q1, p1] = self.polygon;
+        [[p0, q0, q1], [p0, q1, p1]]
+    }
+}
+
+/// Returns the outward unit normal of an island's cut edge in **2D sheet space** (accounting for island rotation).
+pub fn edge_sheet_outward_normal(island: &UnfoldedIsland, edge_idx: usize) -> Option<Vec2> {
+    let edge = island.edges.get(edge_idx)?;
+    let edge_vec = edge.p1 - edge.p0;
+    let len = edge_vec.length();
+    if len <= 1e-9 {
+        return None;
+    }
+    let dir = edge_vec * (1.0 / len);
+    let local_outward = Vec2::new(dir.y, -dir.x);
+    Some(local_outward.rotate(island.transform.rotation_rad))
+}
+
+/// Collects `(island_idx, edge_idx)` pairs for every cut edge across all islands.
+pub(crate) fn collect_cut_occurrences(
+    islands: &[UnfoldedIsland],
+) -> BTreeMap<usize, Vec<(usize, usize)>> {
+    let mut cut_occurrences: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+    for (island_idx, island) in islands.iter().enumerate() {
+        for (edge_idx, edge) in island.edges.iter().enumerate() {
+            if edge.kind == PatternEdgeKind::Cut {
+                cut_occurrences
+                    .entry(edge.mesh_edge_id)
+                    .or_default()
+                    .push((island_idx, edge_idx));
+            }
+        }
+    }
+    cut_occurrences
+}
+
+/// Finds the maximal contiguous seam chain of paired cut edges containing `start_mesh_edge_id`.
+///
+/// Two paired cut edges belong to the same seam chain when they connect the same pair of
+/// islands and share an endpoint vertex along at least one of those islands' 2D cut boundaries.
+pub fn find_seam_chain(islands: &[UnfoldedIsland], start_mesh_edge_id: usize) -> Vec<usize> {
+    let cut_occurrences = collect_cut_occurrences(islands);
+    let Some(start_occs) = cut_occurrences.get(&start_mesh_edge_id) else {
+        return Vec::new();
+    };
+    if start_occs.len() != 2 {
+        return vec![start_mesh_edge_id];
+    }
+
+    let target_pair = unordered_pair(start_occs[0].0, start_occs[1].0);
+    let mut same_pair_edges: Vec<usize> = Vec::new();
+    for (&eid, occs) in &cut_occurrences {
+        if occs.len() == 2 && unordered_pair(occs[0].0, occs[1].0) == target_pair {
+            same_pair_edges.push(eid);
+        }
+    }
+
+    let mut visited: BTreeSet<usize> = BTreeSet::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    visited.insert(start_mesh_edge_id);
+    queue.push_back(start_mesh_edge_id);
+
+    while let Some(curr_eid) = queue.pop_front() {
+        let Some(curr_occs) = cut_occurrences.get(&curr_eid) else {
+            continue;
+        };
+        for &cand_eid in &same_pair_edges {
+            if visited.contains(&cand_eid) {
+                continue;
+            }
+            let Some(cand_occs) = cut_occurrences.get(&cand_eid) else {
+                continue;
+            };
+            if occurrences_share_endpoint(islands, curr_occs, cand_occs) {
+                visited.insert(cand_eid);
+                queue.push_back(cand_eid);
+            }
+        }
+    }
+
+    visited.into_iter().collect()
+}
+
+fn unordered_pair(a: usize, b: usize) -> (usize, usize) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+fn occurrences_share_endpoint(
+    islands: &[UnfoldedIsland],
+    occs_a: &[(usize, usize)],
+    occs_b: &[(usize, usize)],
+) -> bool {
+    const EPS_SQ: f64 = 1e-2; // 0.1 mm tolerance in local island mm
+    for &(ia, ea) in occs_a {
+        let edge_a = islands[ia].edges[ea];
+        for &(ib, eb) in occs_b {
+            if ia != ib {
+                continue;
+            }
+            let edge_b = islands[ib].edges[eb];
+            if (edge_a.p0 - edge_b.p0).length_sq() <= EPS_SQ
+                || (edge_a.p0 - edge_b.p1).length_sq() <= EPS_SQ
+                || (edge_a.p1 - edge_b.p0).length_sq() <= EPS_SQ
+                || (edge_a.p1 - edge_b.p1).length_sq() <= EPS_SQ
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Assigns compact sequential pair IDs (`1, 2, 3, ...`) walking each island's 2D cut contour
+/// in physical order, then generates collision-checked glue flaps respecting `config.side_rule`
+/// and manual per-edge `overrides`.
+pub fn generate_flaps_and_pair_ids(
+    mesh: &Mesh,
+    islands: &mut [UnfoldedIsland],
+    config: &FlapConfig,
+    overrides: &BTreeMap<usize, FlapPlacement>,
+    flat_threshold_rad: f64,
+    overlap_eps_mm: f64,
+) {
+    for island in islands.iter_mut() {
+        island.flaps.clear();
+        for edge in &mut island.edges {
+            edge.pair_id = None;
+            edge.has_flap = false;
+        }
+    }
+
+    let cut_occurrences = collect_cut_occurrences(islands);
+    let paired_order = assign_sequential_pair_ids(mesh, islands, &cut_occurrences);
+
+    if !config.enabled || config.style == FlapStyle::None || config.width_mm <= 0.1 {
+        return;
+    }
+
+    // Precompute consistent preferred side (true => SideA, false => SideB) per seam chain
+    // when a one-sided flap rule is active so neighboring cut edges never zig-zag.
+    let chain_prefer_side_a = compute_chain_side_preferences(
+        islands,
+        &cut_occurrences,
+        &paired_order,
+        config.side_rule,
+    );
+
+    for &mesh_edge_id in &paired_order {
+        let Some(occs) = cut_occurrences.get(&mesh_edge_id) else {
+            continue;
+        };
+        if occs.len() != 2 {
+            continue;
+        }
+        let placement = overrides
+            .get(&mesh_edge_id)
+            .copied()
+            .unwrap_or(FlapPlacement::Auto);
+        let mesh_edge = &mesh.edges()[mesh_edge_id];
+        let hinge_kind = match crate::mesh::classify_fold(
+            mesh_edge.dihedral_angle_rad,
+            flat_threshold_rad,
+        ) {
+            crate::FoldKind::Mountain => PatternEdgeKind::Mountain,
+            crate::FoldKind::Valley => PatternEdgeKind::Valley,
+            crate::FoldKind::Flat => PatternEdgeKind::Flat,
+            crate::FoldKind::Boundary => PatternEdgeKind::Cut,
+        };
+        let prefer_side_a = chain_prefer_side_a
+            .get(&mesh_edge_id)
+            .copied()
+            .unwrap_or(true);
+
+        if let Some((island_idx, edge_idx, flap)) = choose_flap_for_pair(
+            mesh,
+            islands,
+            occs[0],
+            occs[1],
+            mesh_edge_id,
+            hinge_kind,
+            placement,
+            prefer_side_a,
+            config,
+            overlap_eps_mm,
+        ) {
+            islands[island_idx].edges[edge_idx].has_flap = true;
+            islands[island_idx].flaps.push(flap);
+        }
+    }
+}
+
+/// Assigns `pair_id = 1, 2, 3, ...` by walking each island's cut boundary continuously so
+/// adjacent glue seams along a strip carry sequential numbers (`1, 2, 3, 4...`).
+fn assign_sequential_pair_ids(
+    mesh: &Mesh,
+    islands: &mut [UnfoldedIsland],
+    cut_occurrences: &BTreeMap<usize, Vec<(usize, usize)>>,
+) -> Vec<usize> {
+    let mut paired_order: Vec<usize> = Vec::new();
+    let mut assigned: BTreeSet<usize> = BTreeSet::new();
+    let mut next_pair_id = 1usize;
+
+    let is_paired = |eid: usize| -> bool {
+        cut_occurrences
+            .get(&eid)
+            .is_some_and(|occs| occs.len() == 2 && !mesh.edges()[eid].is_boundary())
+    };
+
+    for island_idx in 0..islands.len() {
+        let mut remaining: Vec<usize> = islands[island_idx]
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind == PatternEdgeKind::Cut && is_paired(e.mesh_edge_id))
+            .map(|(idx, _)| idx)
+            .collect();
+
+        if remaining.is_empty() {
+            continue;
+        }
+
+        // Start from the top-leftmost paired cut edge on this island.
+        let mut ordered_edge_indices: Vec<usize> = Vec::with_capacity(remaining.len());
+        let start_pos = remaining
+            .iter()
+            .enumerate()
+            .min_by(|&(_, &a), &(_, &b)| {
+                let ea = islands[island_idx].edges[a];
+                let eb = islands[island_idx].edges[b];
+                let ma = Vec2::new(
+                    f64::midpoint(ea.p0.x, ea.p1.x),
+                    f64::midpoint(ea.p0.y, ea.p1.y),
+                );
+                let mb = Vec2::new(
+                    f64::midpoint(eb.p0.x, eb.p1.x),
+                    f64::midpoint(eb.p0.y, eb.p1.y),
+                );
+                ma.y.total_cmp(&mb.y).then_with(|| ma.x.total_cmp(&mb.x))
+            })
+            .map_or(0, |(pos, _)| pos);
+        let mut curr_idx = remaining.swap_remove(start_pos);
+        ordered_edge_indices.push(curr_idx);
+
+        while !remaining.is_empty() {
+            let curr_edge = islands[island_idx].edges[curr_idx];
+            // Prefer the next cut edge continuing from curr_edge.p1 (or closest endpoint).
+            let best_pos = remaining
+                .iter()
+                .enumerate()
+                .min_by(|&(_, &a), &(_, &b)| {
+                    let ea = islands[island_idx].edges[a];
+                    let eb = islands[island_idx].edges[b];
+                    let da = (ea.p0 - curr_edge.p1)
+                        .length_sq()
+                        .min((ea.p1 - curr_edge.p1).length_sq())
+                        .min((ea.p0 - curr_edge.p0).length_sq() + 1e-1)
+                        .min((ea.p1 - curr_edge.p0).length_sq() + 1e-1);
+                    let db = (eb.p0 - curr_edge.p1)
+                        .length_sq()
+                        .min((eb.p1 - curr_edge.p1).length_sq())
+                        .min((eb.p0 - curr_edge.p0).length_sq() + 1e-1)
+                        .min((eb.p1 - curr_edge.p0).length_sq() + 1e-1);
+                    da.total_cmp(&db)
+                })
+                .map_or(0, |(pos, _)| pos);
+            curr_idx = remaining.swap_remove(best_pos);
+            ordered_edge_indices.push(curr_idx);
+        }
+
+        for edge_idx in ordered_edge_indices {
+            let eid = islands[island_idx].edges[edge_idx].mesh_edge_id;
+            if assigned.insert(eid) {
+                if let Some(occs) = cut_occurrences.get(&eid) {
+                    for &(oi, oe) in occs {
+                        islands[oi].edges[oe].pair_id = Some(next_pair_id);
+                    }
+                }
+                paired_order.push(eid);
+                next_pair_id += 1;
+            }
+        }
+    }
+
+    paired_order
+}
+
+/// Computes a consistent `prefer_side_a` decision per paired edge grouped by contiguous seam chains.
+fn compute_chain_side_preferences(
+    islands: &[UnfoldedIsland],
+    cut_occurrences: &BTreeMap<usize, Vec<(usize, usize)>>,
+    paired_order: &[usize],
+    side_rule: FlapSideRule,
+) -> BTreeMap<usize, bool> {
+    let mut prefs: BTreeMap<usize, bool> = BTreeMap::new();
+    if side_rule == FlapSideRule::Auto {
+        return prefs;
+    }
+
+    let mut processed: BTreeSet<usize> = BTreeSet::new();
+    for &start_eid in paired_order {
+        if processed.contains(&start_eid) {
+            continue;
+        }
+        let chain = find_seam_chain(islands, start_eid);
+        for &eid in &chain {
+            processed.insert(eid);
+        }
+
+        // Group each edge's two occurrences into a consistent logical Side 0 vs Side 1 across the chain:
+        // for inter-island seams, Side 0 is always the lower island ID; for self-seams, keep SideA/SideB.
+        let mut sum_n0 = Vec2::ZERO;
+        let mut sum_n1 = Vec2::ZERO;
+        let mut is_inter_island = false;
+        let mut lo_island = usize::MAX;
+
+        for &eid in &chain {
+            let Some(occs) = cut_occurrences.get(&eid) else {
+                continue;
+            };
+            if occs.len() != 2 {
+                continue;
+            }
+            let (s0, s1) = if occs[0].0 == occs[1].0 {
+                (occs[0], occs[1])
+            } else {
+                is_inter_island = true;
+                lo_island = occs[0].0.min(occs[1].0);
+                if occs[0].0 < occs[1].0 {
+                    (occs[0], occs[1])
+                } else {
+                    (occs[1], occs[0])
+                }
+            };
+            if let Some(n0) = edge_sheet_outward_normal(&islands[s0.0], s0.1) {
+                sum_n0 += n0;
+            }
+            if let Some(n1) = edge_sheet_outward_normal(&islands[s1.0], s1.1) {
+                sum_n1 += n1;
+            }
+        }
+
+        let choose_logical_0 = match side_rule {
+            FlapSideRule::Auto | FlapSideRule::OneSidePerSeam => true,
+            FlapSideRule::OneSideTop => {
+                // Screen/sheet Y points downward -> TOP edge has negative outward Y.
+                // Tie-break vertical closing seams by putting the tab on the RIGHT (+X) end.
+                let score0 = -sum_n0.y + sum_n0.x * 0.12;
+                let score1 = -sum_n1.y + sum_n1.x * 0.12;
+                score0 >= score1
+            }
+            FlapSideRule::OneSideBottom => {
+                let score0 = sum_n0.y + sum_n0.x * 0.12;
+                let score1 = sum_n1.y + sum_n1.x * 0.12;
+                score0 >= score1
+            }
+        };
+
+        for &eid in &chain {
+            let Some(occs) = cut_occurrences.get(&eid) else {
+                continue;
+            };
+            if occs.len() != 2 {
+                continue;
+            }
+            let prefer_side_a = if is_inter_island {
+                let side_a_is_lo = occs[0].0 == lo_island;
+                if choose_logical_0 {
+                    side_a_is_lo
+                } else {
+                    !side_a_is_lo
+                }
+            } else {
+                // Self-seam on a single island: evaluate per edge if single edge or keep chain decision.
+                choose_logical_0
+            };
+            prefs.insert(eid, prefer_side_a);
+        }
+    }
+
+    prefs
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_flap_for_pair(
+    mesh: &Mesh,
+    islands: &[UnfoldedIsland],
+    side_a: (usize, usize),
+    side_b: (usize, usize),
+    mesh_edge_id: usize,
+    hinge_kind: PatternEdgeKind,
+    placement: FlapPlacement,
+    prefer_side_a: bool,
+    config: &FlapConfig,
+    overlap_eps_mm: f64,
+) -> Option<(usize, usize, GlueFlap)> {
+    let try_side = |side: (usize, usize), shrink: bool| {
+        try_build_flap_for_side(
+            mesh,
+            &islands[side.0],
+            side.1,
+            mesh_edge_id,
+            hinge_kind,
+            config,
+            overlap_eps_mm,
+            shrink,
+        )
+        .map(|flap| (side.0, side.1, flap))
+    };
+
+    match placement {
+        FlapPlacement::None => None,
+        FlapPlacement::SideA => try_side(side_a, true),
+        FlapPlacement::SideB => try_side(side_b, true),
+        FlapPlacement::Auto => {
+            let (primary, secondary) = if prefer_side_a {
+                (side_a, side_b)
+            } else {
+                (side_b, side_a)
+            };
+            if config.side_rule == FlapSideRule::Auto {
+                try_side(primary, false)
+                    .or_else(|| try_side(secondary, false))
+                    .or_else(|| try_side(primary, true))
+                    .or_else(|| try_side(secondary, true))
+            } else {
+                try_side(primary, false)
+                    .or_else(|| try_side(primary, true))
+                    .or_else(|| try_side(secondary, false))
+                    .or_else(|| try_side(secondary, true))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_build_flap_for_side(
+    mesh: &Mesh,
+    island: &UnfoldedIsland,
+    edge_idx: usize,
+    mesh_edge_id: usize,
+    hinge_kind: PatternEdgeKind,
+    config: &FlapConfig,
+    overlap_eps_mm: f64,
+    allow_shrink: bool,
+) -> Option<GlueFlap> {
+    let edge = island.edges.get(edge_idx)?;
+    let edge_vec = edge.p1 - edge.p0;
+    let edge_len = edge_vec.length();
+    if edge_len < config.min_edge_length_mm {
+        return None;
+    }
+
+    let dir = edge_vec * (1.0 / edge_len);
+    // For CCW island faces, the triangle interior is to the LEFT (+perp);
+    // therefore the outward flap direction is to the RIGHT (-perp).
+    let outward = Vec2::new(dir.y, -dir.x);
+
+    let effective_angle_deg = match config.style {
+        FlapStyle::Trapezoid => config.angle_deg.clamp(20.0, 75.0),
+        FlapStyle::Wide => (config.angle_deg + 15.0).clamp(30.0, 82.0),
+        FlapStyle::None => return None,
+    };
+    let tan_angle = effective_angle_deg.to_radians().tan().max(0.2);
+
+    let color_hint = sample_flap_color_hint(mesh, island, mesh_edge_id);
+
+    let height_factors: &[f64] = if allow_shrink {
+        &[1.0, 0.65, 0.40]
+    } else {
+        &[1.0]
+    };
+
+    for &factor in height_factors {
+        let height = (config.width_mm * factor).min(edge_len * 0.45);
+        if height < 1.2 {
+            continue;
+        }
+        let inset = (height / tan_angle).min(edge_len * 0.35);
+        let q0 = edge.p0 + dir * inset + outward * height;
+        let q1 = edge.p1 - dir * inset + outward * height;
+        let flap = GlueFlap {
+            mesh_edge_id,
+            edge_index: edge_idx,
+            polygon: [edge.p0, q0, q1, edge.p1],
+            hinge_kind,
+            color_hint,
+        };
+
+        if !flap_collides_with_island(island, &flap, overlap_eps_mm) {
+            return Some(flap);
+        }
+    }
+
+    None
+}
+
+fn sample_flap_color_hint(
+    mesh: &Mesh,
+    island: &UnfoldedIsland,
+    mesh_edge_id: usize,
+) -> Option<[u8; 3]> {
+    let me = mesh.edges().get(mesh_edge_id)?;
+    // Prefer the face belonging to this island so tinted flaps match their own parent piece.
+    let mut candidate_face = me.face_a;
+    if let Some(fb) = me.face_b
+        && !island.faces.iter().any(|f| f.face_id == me.face_a)
+        && island.faces.iter().any(|f| f.face_id == fb)
+    {
+        candidate_face = fb;
+    }
+    mesh.face_base_color(candidate_face)
+}
+
+fn flap_collides_with_island(island: &UnfoldedIsland, flap: &GlueFlap, eps_mm: f64) -> bool {
+    let flap_tris = flap.triangles();
+    for f_tri in flap_tris {
+        for face in &island.faces {
+            if triangles_strictly_overlap(f_tri, face.vertices_2d, eps_mm) {
+                return true;
+            }
+        }
+        for existing in &island.flaps {
+            for e_tri in existing.triangles() {
+                if triangles_strictly_overlap(f_tri, e_tri, eps_mm) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}

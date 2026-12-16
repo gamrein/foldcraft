@@ -1,0 +1,451 @@
+//! Self-contained `.foldcraft` project file serializer & loader (pure Rust, zero external deps).
+//!
+//! Persists the complete `Document` state: 3D mesh, materials + embedded PNG textures, UVs,
+//! unfolding & glue-flap configuration, manual Cut/Join seams, flap overrides, and 2D island transforms.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+
+use foldcraft_core::{
+    Document, FlapConfig, FlapPlacement, FlapSideRule, FlapStyle, Material, Mesh, UnfoldConfig,
+    UnfoldStrategy,
+};
+use foldcraft_math::{Transform2D, Vec2, Vec3};
+
+use crate::image_codec::{base64_decode, base64_encode, decode_image_bytes, encode_png};
+use crate::IoError;
+
+const PROJECT_MAGIC: &str = "FOLDCRAFT_PROJECT 1";
+
+/// Serializes a `Document` into a self-contained `.foldcraft` project text representation.
+#[allow(clippy::too_many_lines)]
+pub fn serialize_project(doc: &Document) -> String {
+    let mut out = String::with_capacity(8192);
+    let _ = writeln!(out, "{PROJECT_MAGIC}");
+    let _ = writeln!(out, "NAME {}", doc.name.replace(['\r', '\n'], " "));
+
+    let c = doc.config;
+    let _ = writeln!(
+        out,
+        "CONFIG {:.9} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {} {} {:.3}",
+        c.scale,
+        c.flat_angle_threshold_deg,
+        c.island_spacing_mm,
+        c.page_width_mm,
+        c.page_height_mm,
+        c.page_margin_mm,
+        c.texture_bleed_mm,
+        c.strategy.as_str(),
+        u8::from(c.auto_align_islands),
+        c.strip_max_bend_deg
+    );
+
+    let f = c.flaps;
+    let style_str = match f.style {
+        FlapStyle::Trapezoid => "trapezoid",
+        FlapStyle::Wide => "wide",
+        FlapStyle::None => "none",
+    };
+    let _ = writeln!(
+        out,
+        "FLAPS {} {} {:.6} {:.6} {:.6} {} {}",
+        u8::from(f.enabled),
+        style_str,
+        f.width_mm,
+        f.angle_deg,
+        f.min_edge_length_mm,
+        u8::from(f.color_flaps),
+        f.side_rule.as_str()
+    );
+
+    for &eid in &doc.forced_cuts {
+        let _ = writeln!(out, "FORCED_CUT {eid}");
+    }
+    for &eid in &doc.preferred_joins {
+        let _ = writeln!(out, "PREFERRED_JOIN {eid}");
+    }
+    for (&eid, &placement) in &doc.flap_overrides {
+        let p_str = match placement {
+            FlapPlacement::Auto => "auto",
+            FlapPlacement::SideA => "side_a",
+            FlapPlacement::SideB => "side_b",
+            FlapPlacement::None => "none",
+        };
+        let _ = writeln!(out, "FLAP_OVERRIDE {eid} {p_str}");
+    }
+
+    if let Some(pat) = doc.pattern.as_ref() {
+        for island in &pat.islands {
+            let t = island.transform;
+            let _ = writeln!(
+                out,
+                "ISLAND_TRANSFORM {} {:.9} {:.9} {:.9}",
+                island.id, t.translation.x, t.translation.y, t.rotation_rad
+            );
+        }
+    }
+
+    if let Some(mesh) = doc.mesh.as_ref() {
+        for mat in mesh.materials() {
+            let safe_name = mat.name.replace(['\r', '\n', ' '], "_");
+            let has_tex = u8::from(mat.diffuse_texture.is_some());
+            let _ = writeln!(
+                out,
+                "MATERIAL {} {} {} {} {}",
+                safe_name,
+                mat.diffuse_color[0],
+                mat.diffuse_color[1],
+                mat.diffuse_color[2],
+                has_tex
+            );
+            if let Some(tex) = mat.diffuse_texture.as_ref() {
+                let png = encode_png(tex);
+                let b64 = base64_encode(&png);
+                let _ = writeln!(out, "TEXTURE_PNG {b64}");
+            }
+        }
+
+        for v in mesh.vertices() {
+            let _ = writeln!(out, "V {:.9} {:.9} {:.9}", v.x, v.y, v.z);
+        }
+
+        for (face_id, tri) in mesh.faces().iter().enumerate() {
+            let mat_i: i64 = mesh
+                .face_material_index(face_id)
+                .and_then(|idx| i64::try_from(idx).ok())
+                .unwrap_or(-1);
+            if let Some(uvs) = mesh.face_uvs(face_id) {
+                let _ = writeln!(
+                    out,
+                    "F {} {} {} {} 1 {:.7} {:.7} {:.7} {:.7} {:.7} {:.7}",
+                    tri[0],
+                    tri[1],
+                    tri[2],
+                    mat_i,
+                    uvs[0].x,
+                    uvs[0].y,
+                    uvs[1].x,
+                    uvs[1].y,
+                    uvs[2].x,
+                    uvs[2].y
+                );
+            } else {
+                let _ = writeln!(out, "F {} {} {} {} 0", tri[0], tri[1], tri[2], mat_i);
+            }
+        }
+    }
+
+    out
+}
+
+/// Saves a `Document` directly to a `.foldcraft` file on disk.
+pub fn save_project_file(path: &Path, doc: &Document) -> Result<(), IoError> {
+    let text = serialize_project(doc);
+    fs::write(path, text)?;
+    Ok(())
+}
+
+/// Loads a `.foldcraft` file from disk into a fully unfolded `Document`.
+pub fn load_project_file(path: &Path) -> Result<Document, IoError> {
+    let content = fs::read_to_string(path)?;
+    parse_project(&content)
+}
+
+/// Parses `.foldcraft` project text into a fully reconstructed & unfolded `Document`.
+#[allow(clippy::too_many_lines)]
+pub fn parse_project(content: &str) -> Result<Document, IoError> {
+    let mut lines = content.lines().enumerate();
+    let Some((_, first)) = lines.next() else {
+        return Err(proj_err(1, "empty project file"));
+    };
+    if first.trim() != PROJECT_MAGIC {
+        return Err(proj_err(
+            1,
+            format!("unexpected header '{}' (expected '{PROJECT_MAGIC}')", first.trim()),
+        ));
+    }
+
+    let mut name = "Project".to_string();
+    let mut config = UnfoldConfig::default();
+    let mut forced_cuts = BTreeSet::new();
+    let mut preferred_joins = BTreeSet::new();
+    let mut flap_overrides = BTreeMap::new();
+    let mut island_transforms: BTreeMap<usize, Transform2D> = BTreeMap::new();
+
+    let mut materials: Vec<Material> = Vec::new();
+    let mut vertices: Vec<Vec3> = Vec::new();
+    let mut faces: Vec<[usize; 3]> = Vec::new();
+    let mut face_materials: Vec<Option<usize>> = Vec::new();
+    let mut face_uvs: Vec<Option<[Vec2; 3]>> = Vec::new();
+
+    for (idx, raw) in lines {
+        let line_num = idx + 1;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(tag) = parts.next() else {
+            continue;
+        };
+
+        match tag {
+            "NAME" => {
+                name = line.strip_prefix("NAME").unwrap_or("").trim().to_string();
+            }
+            "CONFIG" => {
+                config.scale = next_f64(&mut parts, line_num)?;
+                config.flat_angle_threshold_deg = next_f64(&mut parts, line_num)?;
+                config.island_spacing_mm = next_f64(&mut parts, line_num)?;
+                config.page_width_mm = next_f64(&mut parts, line_num)?;
+                config.page_height_mm = next_f64(&mut parts, line_num)?;
+                config.page_margin_mm = next_f64(&mut parts, line_num)?;
+                if let Some(bleed_tok) = parts.next() {
+                    config.texture_bleed_mm = bleed_tok
+                        .parse::<f64>()
+                        .map_err(|_| proj_err(line_num, "invalid bleed_mm"))?;
+                }
+                if let Some(strat_tok) = parts.next()
+                    && let Some(strategy) = UnfoldStrategy::from_str_opt(strat_tok)
+                {
+                    config.strategy = strategy;
+                }
+                if let Some(align_tok) = parts.next() {
+                    config.auto_align_islands = align_tok != "0";
+                }
+                if let Some(bend_tok) = parts.next()
+                    && let Ok(bend_deg) = bend_tok.parse::<f64>()
+                {
+                    config.strip_max_bend_deg = bend_deg.clamp(0.0, 180.0);
+                }
+            }
+            "FLAPS" => {
+                let enabled = next_usize(&mut parts, line_num)? != 0;
+                let style = match parts.next() {
+                    Some("trapezoid") => FlapStyle::Trapezoid,
+                    Some("wide") => FlapStyle::Wide,
+                    Some("none") => FlapStyle::None,
+                    _ => return Err(proj_err(line_num, "invalid flap style")),
+                };
+                let width_mm = next_f64(&mut parts, line_num)?;
+                let angle_deg = next_f64(&mut parts, line_num)?;
+                let min_edge_length_mm = next_f64(&mut parts, line_num)?;
+                let color_flaps = parts.next().is_some_and(|s| s == "1");
+                let side_rule = parts
+                    .next()
+                    .and_then(FlapSideRule::from_str_opt)
+                    .unwrap_or(FlapSideRule::Auto);
+                config.flaps = FlapConfig {
+                    enabled,
+                    style,
+                    width_mm,
+                    angle_deg,
+                    min_edge_length_mm,
+                    color_flaps,
+                    side_rule,
+                };
+            }
+            "FORCED_CUT" => {
+                forced_cuts.insert(next_usize(&mut parts, line_num)?);
+            }
+            "PREFERRED_JOIN" => {
+                preferred_joins.insert(next_usize(&mut parts, line_num)?);
+            }
+            "FLAP_OVERRIDE" => {
+                let eid = next_usize(&mut parts, line_num)?;
+                let placement = match parts.next() {
+                    Some("auto") => FlapPlacement::Auto,
+                    Some("side_a") => FlapPlacement::SideA,
+                    Some("side_b") => FlapPlacement::SideB,
+                    Some("none") => FlapPlacement::None,
+                    _ => return Err(proj_err(line_num, "invalid flap override")),
+                };
+                flap_overrides.insert(eid, placement);
+            }
+            "ISLAND_TRANSFORM" => {
+                let id = next_usize(&mut parts, line_num)?;
+                let tx = next_f64(&mut parts, line_num)?;
+                let ty = next_f64(&mut parts, line_num)?;
+                let rot = next_f64(&mut parts, line_num)?;
+                island_transforms.insert(
+                    id,
+                    Transform2D {
+                        translation: Vec2::new(tx, ty),
+                        rotation_rad: rot,
+                    },
+                );
+            }
+            "MATERIAL" => {
+                let mat_name = parts
+                    .next()
+                    .ok_or_else(|| proj_err(line_num, "missing material name"))?;
+                let r = next_usize(&mut parts, line_num)?.min(255) as u8;
+                let g = next_usize(&mut parts, line_num)?.min(255) as u8;
+                let b = next_usize(&mut parts, line_num)?.min(255) as u8;
+                let _has_tex = next_usize(&mut parts, line_num)?;
+                materials.push(Material::solid(mat_name, [r, g, b]));
+            }
+            "TEXTURE_PNG" => {
+                let b64 = line.strip_prefix("TEXTURE_PNG").unwrap_or("").trim();
+                let png_bytes = base64_decode(b64)?;
+                let img = decode_image_bytes(&png_bytes)?;
+                if let Some(last_mat) = materials.last_mut() {
+                    last_mat.diffuse_texture = Some(img);
+                }
+            }
+            "V" => {
+                let x = next_f64(&mut parts, line_num)?;
+                let y = next_f64(&mut parts, line_num)?;
+                let z = next_f64(&mut parts, line_num)?;
+                vertices.push(Vec3::new(x, y, z));
+            }
+            "F" => {
+                let v0 = next_usize(&mut parts, line_num)?;
+                let v1 = next_usize(&mut parts, line_num)?;
+                let v2 = next_usize(&mut parts, line_num)?;
+                let mat_raw: i64 = parts
+                    .next()
+                    .ok_or_else(|| proj_err(line_num, "missing face material"))?
+                    .parse()
+                    .map_err(|_| proj_err(line_num, "invalid face material"))?;
+                let mat_id = (mat_raw >= 0).then_some(mat_raw as usize);
+                let has_uv = next_usize(&mut parts, line_num)? != 0;
+                let uvs = if has_uv {
+                    let u0 = next_f64(&mut parts, line_num)?;
+                    let v0_uv = next_f64(&mut parts, line_num)?;
+                    let u1 = next_f64(&mut parts, line_num)?;
+                    let v1_uv = next_f64(&mut parts, line_num)?;
+                    let u2 = next_f64(&mut parts, line_num)?;
+                    let v2_uv = next_f64(&mut parts, line_num)?;
+                    Some([
+                        Vec2::new(u0, v0_uv),
+                        Vec2::new(u1, v1_uv),
+                        Vec2::new(u2, v2_uv),
+                    ])
+                } else {
+                    None
+                };
+                faces.push([v0, v1, v2]);
+                face_materials.push(mat_id);
+                face_uvs.push(uvs);
+            }
+            _ => {}
+        }
+    }
+
+    let mut doc = Document::new(name);
+    doc.config = config;
+    doc.forced_cuts = forced_cuts;
+    doc.preferred_joins = preferred_joins;
+    doc.flap_overrides = flap_overrides;
+
+    if !vertices.is_empty() && !faces.is_empty() {
+        let mesh = Mesh::from_indexed_with_materials(
+            vertices,
+            faces,
+            materials,
+            &face_materials,
+            &face_uvs,
+        )?;
+        doc.mesh = Some(mesh);
+        doc.recompute_unfold()?;
+
+        if let Some(pat) = doc.pattern.as_mut()
+            && !island_transforms.is_empty()
+        {
+            for island in &mut pat.islands {
+                if let Some(&tr) = island_transforms.get(&island.id) {
+                    island.transform = tr;
+                }
+            }
+            pat.recompute_sheet_bbox();
+        }
+    }
+
+    Ok(doc)
+}
+
+fn proj_err(line: usize, msg: impl Into<String>) -> IoError {
+    IoError::Parse {
+        format: "FOLDCRAFT",
+        line: Some(line),
+        message: msg.into(),
+    }
+}
+
+fn next_f64<'a>(parts: &mut impl Iterator<Item = &'a str>, line: usize) -> Result<f64, IoError> {
+    parts
+        .next()
+        .ok_or_else(|| proj_err(line, "unexpected end of line"))?
+        .parse::<f64>()
+        .map_err(|_| proj_err(line, "invalid float"))
+}
+
+fn next_usize<'a>(parts: &mut impl Iterator<Item = &'a str>, line: usize) -> Result<usize, IoError> {
+    parts
+        .next()
+        .ok_or_else(|| proj_err(line, "unexpected end of line"))?
+        .parse::<usize>()
+        .map_err(|_| proj_err(line, "invalid integer"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use foldcraft_core::{Command, CommandEngine, primitives};
+
+    #[test]
+    fn project_save_and_load_round_trips_textures_seams_and_transforms() {
+        let mesh = primitives::textured_cube(45.0).expect("textured cube");
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "Mein Würfel".to_string(),
+                mesh,
+            })
+            .expect("load");
+        engine.execute(Command::UnfoldAll).expect("unfold");
+
+        let joined_edge = *engine
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pat")
+            .joined_edges
+            .iter()
+            .next()
+            .expect("joined edge");
+        engine
+            .execute(Command::ToggleCutEdge(joined_edge))
+            .expect("cut");
+        engine
+            .execute(Command::SetIslandTransform {
+                island_id: 0,
+                transform: Transform2D {
+                    translation: Vec2::new(42.5, 55.25),
+                    rotation_rad: 0.5,
+                },
+            })
+            .expect("move island");
+
+        let serialized = serialize_project(engine.document());
+        let loaded = parse_project(&serialized).expect("parse project");
+
+        assert_eq!(loaded.name, "Mein Würfel");
+        assert!(loaded.forced_cuts.contains(&joined_edge));
+        let loaded_mesh = loaded.mesh.as_ref().expect("mesh");
+        assert!(loaded_mesh.has_textures());
+        assert_eq!(
+            loaded_mesh.materials()[0]
+                .diffuse_texture
+                .as_ref()
+                .map(|t| (t.width, t.height)),
+            Some((384, 256))
+        );
+        let tr = loaded.pattern.as_ref().expect("pat").islands[0].transform;
+        assert!((tr.translation.x - 42.5).abs() < 1e-6);
+        assert!((tr.rotation_rad - 0.5).abs() < 1e-6);
+    }
+}

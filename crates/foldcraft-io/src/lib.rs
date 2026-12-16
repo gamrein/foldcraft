@@ -1,0 +1,51 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+//! File format importers and exporters for FoldCraft:
+//! - Wavefront `.obj` + `.mtl` material libraries + pure-Rust PNG/BMP/PPM textures
+//! - ASCII & Binary `.stl` (with automatic vertex welding)
+//! - Millimeter-accurate `.svg` & multi-page 1:1 `.pdf` vector exporters (with baked UV textures & bleed)
+//! - Self-contained `.foldcraft` project files
+
+mod error;
+pub mod image_codec;
+pub mod mtl;
+pub mod obj;
+mod pdf;
+pub mod project;
+pub mod stl;
+mod svg;
+pub mod texture_bake;
+
+use std::path::Path;
+
+use foldcraft_core::Mesh;
+
+pub use error::IoError;
+pub use image_codec::{base64_decode, base64_encode, decode_image_bytes, decode_image_file, encode_png};
+pub use mtl::{load_mtl, parse_mtl, write_mtl_and_textures};
+pub use obj::{load_obj, mesh_to_obj, parse_obj, parse_obj_with_base_dir, write_obj_with_materials};
+pub use pdf::{
+    PdfExportOptions, PdfExportSummary, export_pdf_bytes, export_pdf_bytes_with_materials,
+    write_pdf_file, write_pdf_file_with_materials,
+};
+pub use project::{load_project_file, parse_project, save_project_file, serialize_project};
+pub use stl::{load_stl, mesh_to_stl_binary, parse_stl};
+pub use svg::{
+    SvgExportOptions, export_svg, export_svg_with_materials, write_svg_file,
+    write_svg_file_with_materials,
+};
+pub use texture_bake::{BakedIslandImage, bake_island_texture};
+
+/// Loads a 3D mesh from disk, detecting `.obj` or `.stl` by file extension.
+pub fn load_mesh_file(path: &Path) -> Result<Mesh, IoError> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map_or_default(str::to_ascii_lowercase);
+
+    match ext.as_str() {
+        "obj" => load_obj(path),
+        "stl" => load_stl(path),
+        other => Err(IoError::UnsupportedFormat(other.to_string())),
+    }
+}
