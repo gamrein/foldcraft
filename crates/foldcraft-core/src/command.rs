@@ -1226,4 +1226,167 @@ mod tests {
             );
         }
     }
+
+    fn build_sculpted_vase_mesh(rings: usize, segs: usize, radius: f64, height: f64) -> crate::Mesh {
+        use foldcraft_math::Vec3;
+        let mut verts: Vec<Vec3> = Vec::new();
+        for r in 0..=rings {
+            let t = r as f64 / rings as f64;
+            let z = t * height;
+            let profile = radius * (0.72 + 0.28 * (t * std::f64::consts::PI * 2.0).sin());
+            for s in 0..segs {
+                let a = (s as f64 / segs as f64) * std::f64::consts::TAU;
+                // Mild organic asymmetry like a sculpted bust
+                let wobble = 1.0 + 0.08 * (2.0 * a + t * 3.0).cos();
+                verts.push(Vec3::new(
+                    profile * wobble * a.cos(),
+                    profile * wobble * a.sin(),
+                    z,
+                ));
+            }
+        }
+        let bottom_center = verts.len();
+        verts.push(Vec3::new(0.0, 0.0, 0.0));
+        let top_center = verts.len();
+        verts.push(Vec3::new(0.0, 0.0, height));
+
+        let mut faces: Vec<[usize; 3]> = Vec::new();
+        for r in 0..rings {
+            for s in 0..segs {
+                let s_next = (s + 1) % segs;
+                let a = r * segs + s;
+                let b = r * segs + s_next;
+                let c = (r + 1) * segs + s_next;
+                let d = (r + 1) * segs + s;
+                faces.push([a, b, c]);
+                faces.push([a, c, d]);
+            }
+        }
+        for s in 0..segs {
+            let s_next = (s + 1) % segs;
+            faces.push([bottom_center, s_next, s]);
+            let top_ring = rings * segs;
+            faces.push([top_center, top_ring + s, top_ring + s_next]);
+        }
+        crate::Mesh::from_indexed(verts, faces).expect("valid sculpted vase mesh")
+    }
+
+    #[test]
+    fn strip_algorithm_eliminates_single_tile_orphans_on_cube_icosahedron_and_sculpted_mesh() {
+        let cube = primitives::cube(40.0).expect("cube");
+        let ico = primitives::icosahedron(30.0).expect("ico");
+        let vase = build_sculpted_vase_mesh(8, 10, 28.0, 140.0);
+
+        for (name, mesh) in [("Cube", &cube), ("Ico", &ico), ("Vase", &vase)] {
+            for strategy in [crate::UnfoldStrategy::Strips, crate::UnfoldStrategy::RingsZ] {
+                let mut engine = CommandEngine::default();
+                engine
+                    .execute(Command::LoadMesh {
+                        name: name.to_string(),
+                        mesh: mesh.clone(),
+                    })
+                    .expect("load");
+                let mut cfg = engine.document().config;
+                cfg.strategy = strategy;
+                cfg.strip_max_bend_deg = 25.0;
+                cfg.auto_align_islands = true;
+                cfg.flaps.side_rule = crate::FlapSideRule::OneSideTop;
+                engine.execute(Command::UpdateConfig(cfg)).expect("unfold");
+                assert_isometric_and_overlap_free(mesh, engine.document());
+
+                let pat = engine.document().pattern.as_ref().expect("pattern");
+                let single_face_count = pat.islands.iter().filter(|i| i.faces.len() == 1).count();
+                assert_eq!(
+                    single_face_count, 0,
+                    "{name} ({strategy:?}) should produce zero 1-triangle orphan islands (got {single_face_count} out of {})",
+                    pat.islands.len()
+                );
+                // On Cube, every strip should have >= 2 quads (>= 4 triangles), i.e. 0 single-quad caps!
+                if name == "Cube" && strategy == crate::UnfoldStrategy::Strips {
+                    assert!(
+                        pat.islands.iter().all(|i| i.faces.len() >= 4),
+                        "Cube strips should eliminate single-quad cap orphans (counts: {:?})",
+                        pat.islands.iter().map(|i| i.faces.len()).collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adjacency_packer_places_gluing_partner_strips_near_each_other_in_2d() {
+        let vase = build_sculpted_vase_mesh(10, 12, 42.0, 260.0);
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "TallVase".to_string(),
+                mesh: vase.clone(),
+            })
+            .expect("load");
+        let mut cfg = engine.document().config;
+        cfg.strategy = crate::UnfoldStrategy::RingsZ;
+        cfg.strip_max_bend_deg = 25.0;
+        cfg.auto_align_islands = true;
+        cfg.flaps.side_rule = crate::FlapSideRule::OneSideTop;
+        engine.execute(Command::UpdateConfig(cfg)).expect("unfold");
+        assert_isometric_and_overlap_free(&vase, engine.document());
+
+        let pat = engine.document().pattern.as_ref().expect("pattern");
+        assert!(pat.islands.len() >= 6, "expected multiple strips");
+        assert!(
+            pat.overlapping_islands(1e-3).is_empty(),
+            "packed strips must never overlap"
+        );
+
+        // Compute average 2D center distance between gluing partners vs non-partners.
+        let mut cut_owners: std::collections::HashMap<usize, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (idx, isl) in pat.islands.iter().enumerate() {
+            for e in &isl.edges {
+                if e.kind == crate::PatternEdgeKind::Cut {
+                    cut_owners.entry(e.mesh_edge_id).or_default().push(idx);
+                }
+            }
+        }
+        let mut partner_pairs: std::collections::BTreeSet<(usize, usize)> =
+            std::collections::BTreeSet::new();
+        for owners in cut_owners.values() {
+            if owners.len() == 2 && owners[0] != owners[1] {
+                let pair = if owners[0] < owners[1] {
+                    (owners[0], owners[1])
+                } else {
+                    (owners[1], owners[0])
+                };
+                partner_pairs.insert(pair);
+            }
+        }
+
+        let centers: Vec<foldcraft_math::Vec2> = pat
+            .islands
+            .iter()
+            .map(|i| i.sheet_bbox().center())
+            .collect();
+        let mut adj_dist_sum = 0.0;
+        let mut adj_count = 0usize;
+        let mut non_adj_dist_sum = 0.0;
+        let mut non_adj_count = 0usize;
+        for i in 0..pat.islands.len() {
+            for j in (i + 1)..pat.islands.len() {
+                let d = centers[i].distance(centers[j]);
+                if partner_pairs.contains(&(i, j)) {
+                    adj_dist_sum += d;
+                    adj_count += 1;
+                } else {
+                    non_adj_dist_sum += d;
+                    non_adj_count += 1;
+                }
+            }
+        }
+        let avg_adj = adj_dist_sum / (adj_count.max(1) as f64);
+        let avg_non_adj = non_adj_dist_sum / (non_adj_count.max(1) as f64);
+        assert!(
+            avg_adj < avg_non_adj * 0.72,
+            "gluing partner strips must be placed much closer in 2D than non-partners (avg_adj={avg_adj:.1}mm vs avg_non_adj={avg_non_adj:.1}mm)"
+        );
+    }
 }

@@ -590,7 +590,7 @@ fn build_ring_bands(
     };
     let band_count = (extent / (avg_edge.max(1e-6) * 0.95))
         .round()
-        .clamp(2.0, 12.0) as usize;
+        .clamp(2.0, 48.0) as usize;
 
     cell_of
         .iter()
@@ -602,18 +602,15 @@ fn build_ring_bands(
         .collect()
 }
 
-/// Returns true when a non-flat edge separates two distinct horizontal/vertical ring bands along `axis`.
+/// Returns true when a non-flat edge separates two adjacent horizontal/vertical rings along `axis`.
 fn is_ring_boundary_edge(
     mesh: &Mesh,
     edge_id: usize,
     from_face: usize,
     to_face: usize,
     axis: foldcraft_math::Vec3,
-    ring_bands: &[usize],
+    _ring_bands: &[usize],
 ) -> bool {
-    if ring_bands.get(from_face) != ring_bands.get(to_face) {
-        return true;
-    }
     let edge = &mesh.edges()[edge_id];
     let verts = mesh.vertices();
     let Some(edge_dir) = (verts[edge.v1] - verts[edge.v0]).normalized() else {
@@ -625,8 +622,37 @@ fn is_ring_boundary_edge(
         return false;
     };
     let edge_perp_to_axis = edge_dir.dot(axis).abs() < 0.35;
-    let step_along_axis = step_dir.dot(axis).abs() > 0.55;
+    let step_along_axis = step_dir.dot(axis).abs() > 0.50;
     edge_perp_to_axis && step_along_axis
+}
+
+/// Checks whether `face`'s logical cell has at least one unvisited neighboring logical cell
+/// beyond `exclude_cell` (used for 1-step corridor lookahead so strips avoid dead-end turns).
+fn has_unvisited_continuation(
+    mesh: &Mesh,
+    face_id: usize,
+    exclude_cell: usize,
+    visited: &[bool],
+    forced_cuts: &BTreeSet<usize>,
+    cell_of: &[usize],
+) -> bool {
+    let my_cell = cell_of[face_id];
+    let Some(f_edges) = mesh.face_edges(face_id) else {
+        return false;
+    };
+    for eid in f_edges {
+        if forced_cuts.contains(&eid) {
+            continue;
+        }
+        if let Some(other) = mesh.edges()[eid].other_face(face_id)
+            && !visited[other]
+            && cell_of[other] != my_cell
+            && cell_of[other] != exclude_cell
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -641,6 +667,8 @@ fn edge_join_priority(
     cell_of: &[usize],
     outward_2d_hint: Option<Vec2>,
     strip_axis: Option<Vec2>,
+    preferred_3d_tangent: Option<foldcraft_math::Vec3>,
+    can_continue: bool,
 ) -> f64 {
     let edge = &mesh.edges()[edge_id];
     let angle_abs = edge.dihedral_angle_rad.abs();
@@ -660,15 +688,22 @@ fn edge_join_priority(
 
     let mut strip_bonus = 0.0;
     if strategy.is_strip_like() && !same_flat_cell {
-        if let Some(axis) = strategy.ring_axis()
-            && let Some(step_dir) =
-                (face_centroid_3d(mesh, to_face) - face_centroid_3d(mesh, from_face)).normalized()
-        {
+        let step_3d = (face_centroid_3d(mesh, to_face) - face_centroid_3d(mesh, from_face))
+            .normalized();
+        if let (Some(axis), Some(step_dir)) = (strategy.ring_axis(), step_3d) {
             let ring_align = 1.0 - step_dir.dot(axis).abs();
             strip_bonus += ring_align * 2_000.0;
         }
+        if let (Some(pref_t), Some(step_dir)) = (preferred_3d_tangent, step_3d) {
+            // Encourage adjacent strips to run parallel to the neighboring ribbon.
+            strip_bonus += step_dir.dot(pref_t).abs() * 650.0;
+        }
         if let (Some(out_dir), Some(axis_2d)) = (outward_2d_hint, strip_axis) {
             strip_bonus += out_dir.dot(axis_2d).abs() * 800.0;
+        }
+        if can_continue {
+            // Prefer steps that keep the strip corridor open rather than turning into a dead end.
+            strip_bonus += 700.0;
         }
     }
 
@@ -706,8 +741,16 @@ pub fn unfold_mesh_with_preferences(
     )
 }
 
-/// Full unfolding pipeline: spanning-tree or strip/ring projection, optional horizontal
-/// auto-alignment, glue flap generation, sequential cut-pair numbering, and multi-page packing.
+#[derive(Debug, Clone)]
+struct RawIsland {
+    faces: Vec<UnfoldedFace>,
+    joined: BTreeSet<usize>,
+}
+
+/// Full unfolding pipeline: spanning-tree or parallel strip/ring projection, singleton orphan
+/// elimination, optional horizontal auto-alignment, gluing-locality ordering, glue flap
+/// generation, sequential cut-pair numbering, and adjacency-clustered multi-page packing.
+#[allow(clippy::too_many_lines)]
 pub fn unfold_mesh_full(
     mesh: &Mesh,
     config: &UnfoldConfig,
@@ -725,7 +768,7 @@ pub fn unfold_mesh_full(
 
     let mut visited = vec![false; face_count];
     let mut joined_edges = BTreeSet::new();
-    let mut islands: Vec<UnfoldedIsland> = Vec::new();
+    let mut raw_islands: Vec<RawIsland> = Vec::new();
 
     let mut preferred_faces = BTreeSet::new();
     for &eid in preferred_joins {
@@ -762,28 +805,105 @@ pub fn unfold_mesh_full(
         });
     }
 
-    for seed_face in seed_order {
-        if visited[seed_face] {
-            continue;
+    if config.strategy.is_strip_like() {
+        // Coherent parallel wavefront seeding: seed each new strip right beside the previous strip
+        // so ribbons peel off the 3D surface side-by-side without criss-crossing or stranding tiles.
+        let mut last_island_faces: Vec<usize> = Vec::new();
+        let mut last_tangent: Option<foldcraft_math::Vec3> = None;
+
+        while let Some((seed_face, tangent_hint)) = next_strip_seed(
+            mesh,
+            &visited,
+            &seed_order,
+            &preferred_faces,
+            &cell_of,
+            &ring_bands,
+            config.strategy.ring_axis(),
+            &last_island_faces,
+            last_tangent,
+            forced_cuts,
+        ) {
+            if let Some(raw) = grow_raw_island(
+                seed_face,
+                mesh,
+                config,
+                forced_cuts,
+                preferred_joins,
+                flat_threshold_rad,
+                &cell_of,
+                &ring_bands,
+                tangent_hint,
+                &mut visited,
+                &mut joined_edges,
+            ) {
+                last_island_faces = raw.faces.iter().map(|f| f.face_id).collect();
+                if let Some(t) = compute_island_3d_tangent(mesh, &raw.faces) {
+                    last_tangent = Some(t);
+                }
+                raw_islands.push(raw);
+            }
         }
-        if let Some(mut island) = grow_island(
-            islands.len(),
-            seed_face,
+
+        // Multi-stage orphan elimination: absorb single-cell tiles onto adjacent strips without kinks.
+        eliminate_singleton_islands(
+            &mut raw_islands,
             mesh,
             config,
             forced_cuts,
             preferred_joins,
-            flat_threshold_rad,
             &cell_of,
-            &ring_bands,
-            &mut visited,
             &mut joined_edges,
-        ) {
+        );
+    } else {
+        for seed_face in seed_order {
+            if visited[seed_face] {
+                continue;
+            }
+            if let Some(raw) = grow_raw_island(
+                seed_face,
+                mesh,
+                config,
+                forced_cuts,
+                preferred_joins,
+                flat_threshold_rad,
+                &cell_of,
+                &ring_bands,
+                None,
+                &mut visited,
+                &mut joined_edges,
+            ) {
+                raw_islands.push(raw);
+            }
+        }
+    }
+
+    let mut islands: Vec<UnfoldedIsland> = raw_islands
+        .into_iter()
+        .enumerate()
+        .map(|(idx, raw)| {
+            let mut island = build_island(idx, mesh, raw.faces, &raw.joined, flat_threshold_rad);
             if config.auto_align_islands {
                 island.align_to_longest_axis();
             }
-            islands.push(island);
-        }
+            island
+        })
+        .collect();
+
+    // Order islands by 3D gluing adjacency so Island #1, #2, #3... and sequential pair numbers
+    // naturally follow assembly order before flap generation and 2D packing.
+    if islands.len() > 1 {
+        let adj = build_island_adjacency(&islands);
+        let order = compute_adjacency_order(&islands, &adj);
+        let mut reordered: Vec<Option<UnfoldedIsland>> = islands.into_iter().map(Some).collect();
+        islands = order
+            .into_iter()
+            .filter_map(|idx| reordered[idx].take())
+            .enumerate()
+            .map(|(new_id, mut isl)| {
+                isl.id = new_id;
+                isl
+            })
+            .collect();
     }
 
     // Generate collision-checked glue flaps and sequential contour pair numbers, then normalize bboxes.
@@ -815,6 +935,129 @@ pub fn unfold_mesh_full(
     pattern
 }
 
+/// Computes a strip's primary 3D tangent direction (start centroid -> end centroid).
+fn compute_island_3d_tangent(
+    mesh: &Mesh,
+    faces: &[UnfoldedFace],
+) -> Option<foldcraft_math::Vec3> {
+    if faces.len() < 2 {
+        return None;
+    }
+    let first = face_centroid_3d(mesh, faces.first()?.face_id);
+    let last = face_centroid_3d(mesh, faces.last()?.face_id);
+    (last - first).normalized()
+}
+
+/// Selects the next unvisited seed face in strip/ring mode using a coherent parallel wavefront
+/// so consecutive strips sweep cleanly side-by-side instead of criss-crossing the mesh.
+#[allow(clippy::too_many_arguments)]
+fn next_strip_seed(
+    mesh: &Mesh,
+    visited: &[bool],
+    seed_order: &[usize],
+    preferred_faces: &BTreeSet<usize>,
+    cell_of: &[usize],
+    ring_bands: &[usize],
+    ring_axis: Option<foldcraft_math::Vec3>,
+    last_island_faces: &[usize],
+    last_tangent: Option<foldcraft_math::Vec3>,
+    forced_cuts: &BTreeSet<usize>,
+) -> Option<(usize, Option<foldcraft_math::Vec3>)> {
+    // 1. Always honor user preferred joins first.
+    for &fid in seed_order {
+        if !visited[fid] && preferred_faces.contains(&fid) {
+            return Some((fid, last_tangent));
+        }
+    }
+
+    // In ring mode, find the lowest remaining ring band so we finish each band before advancing.
+    let min_band = ring_axis.and_then(|_| {
+        (0..visited.len())
+            .filter(|&fid| !visited[fid])
+            .filter_map(|fid| ring_bands.get(fid).copied())
+            .min()
+    });
+
+    // Helper: count distinct unvisited neighboring logical cells of `fid`.
+    let unvisited_cell_deg = |fid: usize| -> usize {
+        let my_cell = cell_of[fid];
+        let mut nbrs: Vec<usize> = Vec::new();
+        if let Some(edges) = mesh.face_edges(fid) {
+            for eid in edges {
+                if forced_cuts.contains(&eid) {
+                    continue;
+                }
+                if let Some(other) = mesh.edges()[eid].other_face(fid)
+                    && !visited[other]
+                    && cell_of[other] != my_cell
+                    && !nbrs.contains(&cell_of[other])
+                {
+                    nbrs.push(cell_of[other]);
+                }
+            }
+        }
+        nbrs.len()
+    };
+
+    // 2. Prefer unvisited faces directly adjacent to the most recently finished strip.
+    let mut best_adjacent: Option<(usize, usize, f64)> = None; // (face_id, deg, area)
+    for &prev_fid in last_island_faces {
+        let Some(edges) = mesh.face_edges(prev_fid) else {
+            continue;
+        };
+        for eid in edges {
+            if forced_cuts.contains(&eid) {
+                continue;
+            }
+            let Some(cand) = mesh.edges()[eid].other_face(prev_fid) else {
+                continue;
+            };
+            if visited[cand] {
+                continue;
+            }
+            if let Some(band) = min_band
+                && ring_bands.get(cand).copied() != Some(band)
+            {
+                continue;
+            }
+            let deg = unvisited_cell_deg(cand);
+            let area = face_area(mesh, cand);
+            // Prefer constrained boundary/corner faces (low degree >= 1) so they seed clean strips
+            // instead of becoming trapped 1-cell orphans later.
+            let better = match best_adjacent {
+                None => true,
+                Some((_, b_deg, b_area)) => {
+                    let rank = |d: usize| if d == 0 { 99 } else { d };
+                    let r_new = rank(deg);
+                    let r_old = rank(b_deg);
+                    r_new < r_old || (r_new == r_old && area > b_area + 1e-6)
+                }
+            };
+            if better {
+                best_adjacent = Some((cand, deg, area));
+            }
+        }
+    }
+    if let Some((fid, _, _)) = best_adjacent {
+        return Some((fid, last_tangent));
+    }
+
+    // 3. Fallback: next unvisited face in canonical seed_order (respecting current ring band).
+    if let Some(band) = min_band
+        && let Some(&fid) = seed_order
+            .iter()
+            .find(|&&f| !visited[f] && ring_bands.get(f).copied() == Some(band))
+    {
+        return Some((fid, last_tangent));
+    }
+
+    seed_order
+        .iter()
+        .copied()
+        .find(|&fid| !visited[fid])
+        .map(|fid| (fid, last_tangent))
+}
+
 /// Computes the printable length cap (mm) used in strip/ring modes so strips fit on one page.
 fn strip_page_length_cap_mm(config: &UnfoldConfig) -> f64 {
     let usable_w = (config.page_width_mm - 2.0 * config.page_margin_mm).max(40.0);
@@ -832,8 +1075,7 @@ fn tri_centroid_2d(tri: [Vec2; 3]) -> Vec2 {
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn grow_island(
-    island_id: usize,
+fn grow_raw_island(
     seed_face: usize,
     mesh: &Mesh,
     config: &UnfoldConfig,
@@ -842,9 +1084,10 @@ fn grow_island(
     flat_threshold_rad: f64,
     cell_of: &[usize],
     ring_bands: &[usize],
+    preferred_3d_tangent: Option<foldcraft_math::Vec3>,
     visited: &mut [bool],
     joined_edges: &mut BTreeSet<usize>,
-) -> Option<UnfoldedIsland> {
+) -> Option<RawIsland> {
     let scale = config.scale;
     let eps = config.overlap_epsilon_mm;
     let strip_mode = config.strategy.is_strip_like();
@@ -856,6 +1099,14 @@ fn grow_island(
         .to_radians()
         .cos()
         - 1e-4;
+    // Allow smooth gentle cumulative curvature on curved organic models (when max_bend > 20°)
+    // while strictly rejecting any sharp local step-to-step kink above `strip_max_bend_deg`.
+    let global_max_deg = if config.strip_max_bend_deg <= 20.0 {
+        config.strip_max_bend_deg
+    } else {
+        (config.strip_max_bend_deg * 2.2).min(68.0)
+    };
+    let global_bend_cos = global_max_deg.clamp(0.0, 180.0).to_radians().cos() - 1e-4;
 
     let [p0, p1, p2] = mesh.face_positions(seed_face)?;
     let Some([q0, q1, q2]) = place_root_triangle(p0 * scale, p1 * scale, p2 * scale) else {
@@ -897,6 +1148,7 @@ fn grow_island(
         config.strategy,
         cell_of,
         strip_axis,
+        preferred_3d_tangent,
         &mut heap,
     );
 
@@ -955,7 +1207,7 @@ fn grow_island(
                         continue;
                     }
                     if let Some(axis) = strip_axis
-                        && spine_dir.dot(axis).abs() < max_bend_cos
+                        && spine_dir.dot(axis).abs() < global_bend_cos
                     {
                         continue;
                     }
@@ -1001,7 +1253,27 @@ fn grow_island(
             for &pt in &child_2d {
                 next_bbox.expand_point(pt);
             }
-            let span = next_bbox.width().max(next_bbox.height());
+            let span = if let Some(axis) = strip_axis {
+                let mut min_p = f64::INFINITY;
+                let mut max_p = f64::NEG_INFINITY;
+                for f in &island_faces {
+                    for &pt in &f.vertices_2d {
+                        let proj = pt.dot(axis);
+                        min_p = min_p.min(proj);
+                        max_p = max_p.max(proj);
+                    }
+                }
+                for &pt in &child_2d {
+                    let proj = pt.dot(axis);
+                    min_p = min_p.min(proj);
+                    max_p = max_p.max(proj);
+                }
+                (max_p - min_p)
+                    .max(next_bbox.width())
+                    .max(next_bbox.height())
+            } else {
+                next_bbox.min.distance(next_bbox.max)
+            };
             if span > strip_cap_mm {
                 continue;
             }
@@ -1067,17 +1339,508 @@ fn grow_island(
             config.strategy,
             cell_of,
             strip_axis,
+            preferred_3d_tangent,
             &mut heap,
         );
     }
 
-    Some(build_island(
-        island_id,
-        mesh,
-        island_faces,
-        &island_joined_edges,
-        flat_threshold_rad,
-    ))
+    Some(RawIsland {
+        faces: island_faces,
+        joined: island_joined_edges,
+    })
+}
+
+/// Counts distinct logical flat cells (triangles or coplanar quads) in `island`.
+fn logical_cell_count(island: &RawIsland, cell_of: &[usize]) -> usize {
+    let mut cells: Vec<usize> = Vec::new();
+    for f in &island.faces {
+        let c = cell_of[f.face_id];
+        if !cells.contains(&c) {
+            cells.push(c);
+        }
+    }
+    cells.len()
+}
+
+/// Computes `(long_side, short_side)` of the minimum-area oriented bounding box of `faces`.
+fn raw_faces_aligned_extents(faces: &[UnfoldedFace]) -> (f64, f64) {
+    if faces.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut angles: Vec<f64> = vec![0.0];
+    for f in faces {
+        for slot in 0..3 {
+            let d = f.vertices_2d[(slot + 1) % 3] - f.vertices_2d[slot];
+            if d.length_sq() > 1e-10 {
+                angles.push(-d.y.atan2(d.x));
+            }
+        }
+    }
+    let mut best_area = f64::INFINITY;
+    let mut best_dims = (0.0_f64, 0.0_f64);
+    for theta in angles {
+        let (sin_t, cos_t) = theta.sin_cos();
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for f in faces {
+            for &p in &f.vertices_2d {
+                let rx = p.x * cos_t - p.y * sin_t;
+                let ry = p.x * sin_t + p.y * cos_t;
+                min_x = min_x.min(rx);
+                max_x = max_x.max(rx);
+                min_y = min_y.min(ry);
+                max_y = max_y.max(ry);
+            }
+        }
+        let w = (max_x - min_x).max(0.0);
+        let h = (max_y - min_y).max(0.0);
+        let area = w * h;
+        let (long_s, short_s) = if w >= h { (w, h) } else { (h, w) };
+        if area + 1e-4 < best_area
+            || ((area - best_area).abs() <= 1e-4 && short_s < best_dims.1)
+        {
+            best_area = area;
+            best_dims = (long_s, short_s);
+        }
+    }
+    best_dims
+}
+
+/// Computes the degree of each logical cell inside `island`'s inter-cell join tree.
+fn island_cell_degrees(
+    island: &RawIsland,
+    mesh: &Mesh,
+    cell_of: &[usize],
+) -> HashMap<usize, usize> {
+    let mut deg: HashMap<usize, usize> = HashMap::new();
+    for f in &island.faces {
+        deg.entry(cell_of[f.face_id]).or_insert(0);
+    }
+    for &eid in &island.joined {
+        let edge = &mesh.edges()[eid];
+        if let Some(fb) = edge.face_b {
+            let ca = cell_of[edge.face_a];
+            let cb = cell_of[fb];
+            if ca != cb {
+                *deg.entry(ca).or_insert(0) += 1;
+                *deg.entry(cb).or_insert(0) += 1;
+            }
+        }
+    }
+    deg
+}
+
+/// Attempts to unfold all `donor_faces` onto `host`'s 2D coordinate frame across `attach_edge_id`.
+/// Returns `(combined_faces, newly_joined_edges)` when strictly overlap-free.
+fn try_graft_faces(
+    host: &RawIsland,
+    donor_faces: &BTreeSet<usize>,
+    attach_edge_id: usize,
+    mesh: &Mesh,
+    config: &UnfoldConfig,
+    forced_cuts: &BTreeSet<usize>,
+) -> Option<(Vec<UnfoldedFace>, BTreeSet<usize>)> {
+    let edge = mesh.edges().get(attach_edge_id)?;
+    let fb = edge.face_b?;
+    let host_has_a = host.faces.iter().any(|f| f.face_id == edge.face_a);
+    let (host_face_id, first_donor) = if host_has_a && donor_faces.contains(&fb) {
+        (edge.face_a, fb)
+    } else if donor_faces.contains(&edge.face_a) && host.faces.iter().any(|f| f.face_id == fb) {
+        (fb, edge.face_a)
+    } else {
+        return None;
+    };
+
+    let scale = config.scale;
+    let eps = config.overlap_epsilon_mm;
+    let verts = mesh.vertices();
+    let mut combined = host.faces.clone();
+    let mut newly_joined = BTreeSet::new();
+    let mut placed_donors: HashMap<usize, usize> = HashMap::new();
+
+    // Queue entries: (parent_idx_in_combined, donor_face_id, edge_id)
+    let parent_idx = combined.iter().position(|f| f.face_id == host_face_id)?;
+    let mut queue: Vec<(usize, usize, usize)> = vec![(parent_idx, first_donor, attach_edge_id)];
+
+    while let Some((p_idx, d_fid, eid)) = queue.pop() {
+        if placed_donors.contains_key(&d_fid) {
+            continue;
+        }
+        let parent_fid = combined[p_idx].face_id;
+        let parent_tri = mesh.faces()[parent_fid];
+        let parent_2d = combined[p_idx].vertices_2d;
+        let (u_idx, v_idx, u2, v2) =
+            find_directed_edge_in_face(mesh, parent_fid, parent_tri, parent_2d, eid)?;
+        let w_idx = mesh.opposite_vertex(d_fid, u_idx, v_idx)?;
+        let w2 = unfold_adjacent_triangle(
+            verts[u_idx] * scale,
+            verts[v_idx] * scale,
+            verts[w_idx] * scale,
+            u2,
+            v2,
+        )?;
+        let child_tri = mesh.faces()[d_fid];
+        let mut child_2d = [Vec2::ZERO; 3];
+        for (slot, &vid) in child_tri.iter().enumerate() {
+            child_2d[slot] = if vid == u_idx {
+                u2
+            } else if vid == v_idx {
+                v2
+            } else {
+                w2
+            };
+        }
+        if combined
+            .iter()
+            .any(|existing| triangles_strictly_overlap(existing.vertices_2d, child_2d, eps))
+        {
+            return None;
+        }
+
+        let new_idx = combined.len();
+        combined.push(UnfoldedFace {
+            face_id: d_fid,
+            vertices_2d: child_2d,
+            material_id: mesh.face_material_index(d_fid),
+            uvs: mesh.face_uvs(d_fid),
+        });
+        placed_donors.insert(d_fid, new_idx);
+        newly_joined.insert(eid);
+
+        if let Some(d_edges) = mesh.face_edges(d_fid) {
+            for next_eid in d_edges {
+                if forced_cuts.contains(&next_eid) {
+                    continue;
+                }
+                if let Some(other) = mesh.edges()[next_eid].other_face(d_fid)
+                    && donor_faces.contains(&other)
+                    && !placed_donors.contains_key(&other)
+                {
+                    queue.push((new_idx, other, next_eid));
+                }
+            }
+        }
+    }
+
+    if placed_donors.len() == donor_faces.len() {
+        Some((combined, newly_joined))
+    } else {
+        None
+    }
+}
+
+/// Multi-stage orphan elimination pass for strip/ring strategies:
+/// 1. Straight tip-extension or singleton-pair merging (preserves strip straightness).
+/// 2. Zero-kink tip-steal from `>= 3`-cell neighbors (eliminates stranded cube/polar caps cleanly).
+/// 3. Safe small-tooth rescue for trapped organic singletons when `strip_max_bend_deg >= 20°`.
+#[allow(clippy::too_many_lines)]
+fn eliminate_singleton_islands(
+    raw_islands: &mut Vec<RawIsland>,
+    mesh: &Mesh,
+    config: &UnfoldConfig,
+    forced_cuts: &BTreeSet<usize>,
+    preferred_joins: &BTreeSet<usize>,
+    cell_of: &[usize],
+    joined_edges: &mut BTreeSet<usize>,
+) {
+    if raw_islands.len() <= 1 {
+        return;
+    }
+    let strip_cap_mm = strip_page_length_cap_mm(config);
+    let max_iters = raw_islands.len().saturating_mul(2).max(4);
+
+    for _ in 0..max_iters {
+        // Map every face_id -> current island index
+        let mut face_owner: Vec<usize> = vec![usize::MAX; mesh.faces().len()];
+        for (idx, isl) in raw_islands.iter().enumerate() {
+            for f in &isl.faces {
+                face_owner[f.face_id] = idx;
+            }
+        }
+
+        // Collect all 1-cell singleton islands (smallest area first)
+        let mut singletons: Vec<(usize, f64)> = raw_islands
+            .iter()
+            .enumerate()
+            .filter(|(_, isl)| logical_cell_count(isl, cell_of) == 1)
+            .map(|(idx, isl)| {
+                let area: f64 = isl.faces.iter().map(|f| face_area(mesh, f.face_id)).sum();
+                (idx, area)
+            })
+            .collect();
+        if singletons.is_empty() {
+            break;
+        }
+        singletons.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut made_progress = false;
+
+        // Stage 1: Straight tip-extension or singleton-pair merge (no kinks).
+        for &(s_idx, _) in &singletons {
+            let donor_faces: BTreeSet<usize> =
+                raw_islands[s_idx].faces.iter().map(|f| f.face_id).collect();
+            let (_, s_short) = raw_faces_aligned_extents(&raw_islands[s_idx].faces);
+
+            let mut best_attach: Option<(f64, usize, Vec<UnfoldedFace>, BTreeSet<usize>)> = None;
+
+            for &sf in &donor_faces {
+                let Some(f_edges) = mesh.face_edges(sf) else {
+                    continue;
+                };
+                for eid in f_edges {
+                    if forced_cuts.contains(&eid) {
+                        continue;
+                    }
+                    let edge = &mesh.edges()[eid];
+                    let Some(other_f) = edge.other_face(sf) else {
+                        continue;
+                    };
+                    let n_idx = face_owner[other_f];
+                    if n_idx == usize::MAX || n_idx == s_idx {
+                        continue;
+                    }
+                    let Some((combined, new_joins)) = try_graft_faces(
+                        &raw_islands[n_idx],
+                        &donor_faces,
+                        eid,
+                        mesh,
+                        config,
+                        forced_cuts,
+                    ) else {
+                        continue;
+                    };
+
+                    let n_cells = logical_cell_count(&raw_islands[n_idx], cell_of);
+                    let (_, old_short) = raw_faces_aligned_extents(&raw_islands[n_idx].faces);
+                    let (new_long, new_short) = raw_faces_aligned_extents(&combined);
+                    if new_long > strip_cap_mm {
+                        continue;
+                    }
+
+                    let base_short = old_short.max(s_short).max(1e-3);
+                    let is_straight = n_cells == 1 || new_short <= base_short * 1.12 + 0.35;
+                    if !is_straight {
+                        continue;
+                    }
+
+                    let deg_map = island_cell_degrees(&raw_islands[n_idx], mesh, cell_of);
+                    let nbr_deg = deg_map.get(&cell_of[other_f]).copied().unwrap_or(0);
+                    let tip_bonus = if nbr_deg <= 1 { 500.0 } else { 0.0 };
+                    let multi_bonus = if n_cells >= 2 { 150.0 } else { 0.0 };
+                    let width_penalty = ((new_short - base_short).max(0.0) / base_short) * 400.0;
+                    let score = tip_bonus + multi_bonus + edge.length * 2.0 - width_penalty;
+
+                    if best_attach.as_ref().is_none_or(|b| score > b.0) {
+                        best_attach = Some((score, n_idx, combined, new_joins));
+                    }
+                }
+            }
+
+            if let Some((_, n_idx, combined, new_joins)) = best_attach {
+                raw_islands[n_idx].faces = combined;
+                for eid in new_joins {
+                    raw_islands[n_idx].joined.insert(eid);
+                    joined_edges.insert(eid);
+                }
+                raw_islands.remove(s_idx);
+                made_progress = true;
+                break;
+            }
+        }
+        if made_progress {
+            continue;
+        }
+
+        // Stage 2: Zero-kink tip-steal from a >= 3-cell neighbor strip so both resulting strips
+        // have >= 2 cells and strictly fewer singletons remain.
+        for &(s_idx, _) in &singletons {
+            let s_faces: BTreeSet<usize> =
+                raw_islands[s_idx].faces.iter().map(|f| f.face_id).collect();
+            let mut stolen: Option<(usize, usize, usize, usize, RawIsland, BTreeSet<usize>)> = None;
+
+            for &sf in &s_faces {
+                let Some(f_edges) = mesh.face_edges(sf) else {
+                    continue;
+                };
+                for eid in f_edges {
+                    if forced_cuts.contains(&eid) {
+                        continue;
+                    }
+                    let Some(other_f) = mesh.edges()[eid].other_face(sf) else {
+                        continue;
+                    };
+                    let n_idx = face_owner[other_f];
+                    if n_idx == usize::MAX || n_idx == s_idx {
+                        continue;
+                    }
+                    if logical_cell_count(&raw_islands[n_idx], cell_of) < 3 {
+                        continue;
+                    }
+                    let tip_cell = cell_of[other_f];
+                    let deg_map = island_cell_degrees(&raw_islands[n_idx], mesh, cell_of);
+                    if deg_map.get(&tip_cell).copied().unwrap_or(0) != 1 {
+                        continue;
+                    }
+
+                    // Find the single inter-cell join edge connecting `tip_cell` to the rest of N.
+                    let mut cut_edge_opt: Option<usize> = None;
+                    let mut valid_leaf = true;
+                    for &je in &raw_islands[n_idx].joined {
+                        let e = &mesh.edges()[je];
+                        if let Some(fb) = e.face_b {
+                            let ca = cell_of[e.face_a];
+                            let cb = cell_of[fb];
+                            if ca != cb && (ca == tip_cell || cb == tip_cell) {
+                                if preferred_joins.contains(&je) || cut_edge_opt.is_some() {
+                                    valid_leaf = false;
+                                    break;
+                                }
+                                cut_edge_opt = Some(je);
+                            }
+                        }
+                    }
+                    let (Some(cut_eid), true) = (cut_edge_opt, valid_leaf) else {
+                        continue;
+                    };
+
+                    // Extract `tip_cell`'s faces from N and graft S onto them to form a clean 2-cell strip.
+                    let tip_faces: Vec<UnfoldedFace> = raw_islands[n_idx]
+                        .faces
+                        .iter()
+                        .copied()
+                        .filter(|f| cell_of[f.face_id] == tip_cell)
+                        .collect();
+                    let tip_joined: BTreeSet<usize> = raw_islands[n_idx]
+                        .joined
+                        .iter()
+                        .copied()
+                        .filter(|&je| {
+                            let e = &mesh.edges()[je];
+                            cell_of[e.face_a] == tip_cell
+                                && e.face_b.is_some_and(|fb| cell_of[fb] == tip_cell)
+                        })
+                        .collect();
+                    let tip_raw = RawIsland {
+                        faces: tip_faces,
+                        joined: tip_joined.clone(),
+                    };
+                    if let Some((merged_faces, new_joins)) =
+                        try_graft_faces(&tip_raw, &s_faces, eid, mesh, config, forced_cuts)
+                    {
+                        let mut merged_joined = tip_joined;
+                        merged_joined.extend(&new_joins);
+                        stolen = Some((
+                            n_idx,
+                            tip_cell,
+                            cut_eid,
+                            s_idx,
+                            RawIsland {
+                                faces: merged_faces,
+                                joined: merged_joined,
+                            },
+                            new_joins,
+                        ));
+                        break;
+                    }
+                }
+                if stolen.is_some() {
+                    break;
+                }
+            }
+
+            if let Some((n_idx, tip_cell, cut_eid, target_s_idx, new_strip, new_joins)) = stolen {
+                // Remove `tip_cell` and `cut_eid` from N.
+                raw_islands[n_idx]
+                    .faces
+                    .retain(|f| cell_of[f.face_id] != tip_cell);
+                raw_islands[n_idx].joined.remove(&cut_eid);
+                raw_islands[n_idx].joined.retain(|&je| {
+                    let e = &mesh.edges()[je];
+                    cell_of[e.face_a] != tip_cell
+                        && e.face_b.is_none_or(|fb| cell_of[fb] != tip_cell)
+                });
+                joined_edges.remove(&cut_eid);
+                for je in new_joins {
+                    joined_edges.insert(je);
+                }
+                raw_islands[target_s_idx] = new_strip;
+                made_progress = true;
+                break;
+            }
+        }
+        if made_progress {
+            continue;
+        }
+
+        // Stage 3: Safe small-tooth rescue for any remaining trapped singletons on organic meshes
+        // (only active when strip_max_bend_deg >= 20° so strict straight-strip modes stay exact).
+        if config.strip_max_bend_deg >= 20.0 {
+            for &(s_idx, _) in &singletons {
+                let donor_faces: BTreeSet<usize> =
+                    raw_islands[s_idx].faces.iter().map(|f| f.face_id).collect();
+                let (_, s_short) = raw_faces_aligned_extents(&raw_islands[s_idx].faces);
+                let mut best_rescue: Option<(f64, usize, Vec<UnfoldedFace>, BTreeSet<usize>)> =
+                    None;
+
+                for &sf in &donor_faces {
+                    let Some(f_edges) = mesh.face_edges(sf) else {
+                        continue;
+                    };
+                    for eid in f_edges {
+                        if forced_cuts.contains(&eid) {
+                            continue;
+                        }
+                        let edge = &mesh.edges()[eid];
+                        let Some(other_f) = edge.other_face(sf) else {
+                            continue;
+                        };
+                        let n_idx = face_owner[other_f];
+                        if n_idx == usize::MAX || n_idx == s_idx {
+                            continue;
+                        }
+                        let Some((combined, new_joins)) = try_graft_faces(
+                            &raw_islands[n_idx],
+                            &donor_faces,
+                            eid,
+                            mesh,
+                            config,
+                            forced_cuts,
+                        ) else {
+                            continue;
+                        };
+                        let (_, old_short) = raw_faces_aligned_extents(&raw_islands[n_idx].faces);
+                        let (new_long, new_short) = raw_faces_aligned_extents(&combined);
+                        let base_short = old_short.max(s_short).max(1e-3);
+                        if new_long > strip_cap_mm || new_short > base_short * 1.48 {
+                            continue;
+                        }
+                        let score = edge.length * 3.0
+                            - ((new_short - base_short).max(0.0) / base_short) * 150.0;
+                        if best_rescue.as_ref().is_none_or(|b| score > b.0) {
+                            best_rescue = Some((score, n_idx, combined, new_joins));
+                        }
+                    }
+                }
+
+                if let Some((_, n_idx, combined, new_joins)) = best_rescue {
+                    raw_islands[n_idx].faces = combined;
+                    for eid in new_joins {
+                        raw_islands[n_idx].joined.insert(eid);
+                        joined_edges.insert(eid);
+                    }
+                    raw_islands.remove(s_idx);
+                    made_progress = true;
+                    break;
+                }
+            }
+        }
+
+        if !made_progress {
+            break;
+        }
+    }
 }
 
 fn face_area(mesh: &Mesh, face_id: usize) -> f64 {
@@ -1097,12 +1860,14 @@ fn push_neighbor_edges(
     strategy: UnfoldStrategy,
     cell_of: &[usize],
     strip_axis: Option<Vec2>,
+    preferred_3d_tangent: Option<foldcraft_math::Vec3>,
     heap: &mut BinaryHeap<CandidateEdge>,
 ) {
     let Some(edge_ids) = mesh.face_edges(face_id) else {
         return;
     };
     let center = tri_centroid_2d(tri_2d);
+    let from_cell = cell_of[face_id];
     for (slot, edge_id) in edge_ids.into_iter().enumerate() {
         if forced_cuts.contains(&edge_id) {
             continue;
@@ -1115,6 +1880,15 @@ fn push_neighbor_edges(
             let p1 = tri_2d[(slot + 1) % 3];
             let mid = Vec2::new(f64::midpoint(p0.x, p1.x), f64::midpoint(p0.y, p1.y));
             let hint_opt = (mid - center).normalized();
+            let can_continue = strategy.is_strip_like()
+                && has_unvisited_continuation(
+                    mesh,
+                    other_face,
+                    from_cell,
+                    visited,
+                    forced_cuts,
+                    cell_of,
+                );
             heap.push(CandidateEdge {
                 priority: edge_join_priority(
                     mesh,
@@ -1127,6 +1901,8 @@ fn push_neighbor_edges(
                     cell_of,
                     hint_opt,
                     strip_axis,
+                    preferred_3d_tangent,
+                    can_continue,
                 ),
                 edge_id,
                 from_face: face_id,
@@ -1321,11 +2097,314 @@ fn build_island(
     }
 }
 
-/// Multi-page, flap-aware shelf packer.
+/// Builds a symmetric gluing-adjacency graph across islands from shared cut edges (`mesh_edge_id`),
+/// weighted by total shared cut-seam length in millimeters.
+fn build_island_adjacency(islands: &[UnfoldedIsland]) -> Vec<BTreeMap<usize, f64>> {
+    let n = islands.len();
+    let mut adj: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); n];
+    let mut cut_occs: HashMap<usize, Vec<(usize, f64)>> = HashMap::new();
+
+    for (idx, island) in islands.iter().enumerate() {
+        for edge in &island.edges {
+            if edge.kind == PatternEdgeKind::Cut {
+                let len = edge.p0.distance(edge.p1);
+                cut_occs.entry(edge.mesh_edge_id).or_default().push((idx, len));
+            }
+        }
+    }
+
+    for occs in cut_occs.values() {
+        if occs.len() == 2 {
+            let (a, len_a) = occs[0];
+            let (b, len_b) = occs[1];
+            if a != b {
+                let w = f64::midpoint(len_a, len_b).max(1e-3);
+                *adj[a].entry(b).or_insert(0.0) += w;
+                *adj[b].entry(a).or_insert(0.0) += w;
+            }
+        }
+    }
+    adj
+}
+
+/// Orders islands into a gluing-locality sequence so strips that glue together are visited
+/// consecutively (monotonically sweeping ribbon chains from one end to the other).
+#[allow(clippy::too_many_lines)]
+fn compute_adjacency_order(
+    islands: &[UnfoldedIsland],
+    adj: &[BTreeMap<usize, f64>],
+) -> Vec<usize> {
+    let n = islands.len();
+    if n <= 1 {
+        return (0..n).collect();
+    }
+
+    let areas: Vec<f64> = islands
+        .iter()
+        .map(|isl| isl.local_bbox.width().max(1.0) * isl.local_bbox.height().max(1.0))
+        .collect();
+    let spans: Vec<f64> = islands
+        .iter()
+        .map(|isl| isl.local_bbox.width().max(isl.local_bbox.height()))
+        .collect();
+
+    // Find connected components in the gluing graph, ordered by total area descending.
+    let mut comp_seen = vec![false; n];
+    let mut components: Vec<(f64, Vec<usize>)> = Vec::new();
+    for start in 0..n {
+        if comp_seen[start] {
+            continue;
+        }
+        let mut stack = vec![start];
+        let mut nodes = Vec::new();
+        let mut total_area = 0.0;
+        comp_seen[start] = true;
+        while let Some(u) = stack.pop() {
+            nodes.push(u);
+            total_area += areas[u];
+            for &v in adj[u].keys() {
+                if !comp_seen[v] {
+                    comp_seen[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        components.push((total_area, nodes));
+    }
+    components.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut placed = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+
+    for (_, comp) in components {
+        if comp.len() == 1 {
+            placed[comp[0]] = true;
+            order.push(comp[0]);
+            continue;
+        }
+
+        // Start from an extremal boundary strip (minimum adjacency degree, tie-break by longest span)
+        // so parallel ribbon groups sweep monotonically 1 -> 2 -> 3 -> 4 rather than jumping out from the middle.
+        let mut seed = comp[0];
+        for &u in &comp[1..] {
+            let deg_u = adj[u].len();
+            let deg_s = adj[seed].len();
+            if deg_u < deg_s
+                || (deg_u == deg_s && spans[u] > spans[seed] + 1e-3)
+                || (deg_u == deg_s && (spans[u] - spans[seed]).abs() <= 1e-3 && u < seed)
+            {
+                seed = u;
+            }
+        }
+
+        placed[seed] = true;
+        order.push(seed);
+        let mut recent: Vec<usize> = vec![seed];
+        let mut remaining = comp.len() - 1;
+
+        while remaining > 0 {
+            let last = *recent.last().unwrap_or(&seed);
+            let mut best: Option<(f64, usize)> = None;
+
+            for &cand in &comp {
+                if placed[cand] {
+                    continue;
+                }
+                let direct_last = adj[last].get(&cand).copied().unwrap_or(0.0);
+                let recent_sum: f64 = recent
+                    .iter()
+                    .rev()
+                    .take(5)
+                    .enumerate()
+                    .map(|(k, &prev)| adj[prev].get(&cand).copied().unwrap_or(0.0) / (k as f64 + 1.0))
+                    .sum();
+                let placed_sum: f64 = adj[cand]
+                    .iter()
+                    .filter(|&(&nbr, _)| placed[nbr])
+                    .map(|(_, &w)| w)
+                    .sum();
+                if placed_sum <= 0.0 {
+                    continue;
+                }
+                let leaf_bonus = if adj[cand].len() <= 2 { 1.12 } else { 1.0 };
+                let score = (direct_last * 4.0 + recent_sum * 2.0 + placed_sum) * leaf_bonus;
+                if best.is_none_or(|(bs, bi)| {
+                    score > bs + 1e-6 || ((score - bs).abs() <= 1e-6 && spans[cand] > spans[bi])
+                }) {
+                    best = Some((score, cand));
+                }
+            }
+
+            let next = best
+                .map(|(_, idx)| idx)
+                .or_else(|| comp.iter().copied().find(|&u| !placed[u]));
+            let Some(chosen) = next else {
+                break;
+            };
+            placed[chosen] = true;
+            order.push(chosen);
+            recent.push(chosen);
+            remaining -= 1;
+        }
+    }
+
+    order
+}
+
+struct MaxRectsPage {
+    free_rects: Vec<BBox2>,
+    /// Placed items on this page: `(island_idx, page_local_bbox, rotated_90)`.
+    placed: Vec<(usize, BBox2, bool)>,
+}
+
+impl MaxRectsPage {
+    fn new(margin: f64, usable_w: f64, usable_h: f64) -> Self {
+        Self {
+            free_rects: vec![BBox2 {
+                min: Vec2::new(margin, margin),
+                max: Vec2::new(margin + usable_w, margin + usable_h),
+            }],
+            placed: Vec::new(),
+        }
+    }
+
+    /// Finds the best placement `(min_pt, w, h, rot_90, score)` inside this page's free rects,
+    /// pulling gluing partners close together and aligning parallel strip orientations.
+    #[allow(clippy::too_many_arguments)]
+    fn find_best_slot(
+        &self,
+        raw_w: f64,
+        raw_h: f64,
+        neighbor_target: Option<Vec2>,
+        preferred_rot_90: Option<bool>,
+    ) -> Option<(Vec2, f64, f64, bool, f64)> {
+        let mut best: Option<(Vec2, f64, f64, bool, f64)> = None;
+        let orientations = [(false, raw_w, raw_h), (true, raw_h, raw_w)];
+
+        for &fr in &self.free_rects {
+            let fw = fr.width();
+            let fh = fr.height();
+            for (rot_90, w, h) in orientations {
+                if w > fw + 1e-3 || h > fh + 1e-3 {
+                    continue;
+                }
+                let max_x = (fr.max.x - w).max(fr.min.x);
+                let max_y = (fr.max.y - h).max(fr.min.y);
+
+                let mut candidates: Vec<Vec2> = vec![Vec2::new(fr.min.x, fr.min.y)];
+                if let Some(target) = neighbor_target {
+                    let cx = (target.x - w * 0.5).clamp(fr.min.x, max_x);
+                    let cy = (target.y - h * 0.5).clamp(fr.min.y, max_y);
+                    candidates.push(Vec2::new(max_x, fr.min.y));
+                    candidates.push(Vec2::new(fr.min.x, max_y));
+                    candidates.push(Vec2::new(max_x, max_y));
+                    candidates.push(Vec2::new(cx, fr.min.y));
+                    candidates.push(Vec2::new(fr.min.x, cy));
+                }
+
+                let rot_penalty = match preferred_rot_90 {
+                    Some(pref) if pref != rot_90 => 28.0,
+                    None if rot_90 => 10.0, // default upright (0°) when no vertical neighbor dictates 90°
+                    _ => 0.0,
+                };
+                let short_side_fit = (fw - w).min(fh - h).max(0.0);
+
+                for pos in candidates {
+                    let center = Vec2::new(pos.x + w * 0.5, pos.y + h * 0.5);
+                    let dist_cost = neighbor_target.map_or(0.0, |t| center.distance(t) * 3.0);
+                    let score =
+                        dist_cost + rot_penalty + short_side_fit * 0.35 + pos.y * 0.12 + pos.x * 0.04;
+                    if best.is_none_or(|b| score < b.4 - 1e-6) {
+                        best = Some((pos, w, h, rot_90, score));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Commits a placed rectangle and updates the MaxRects free-space list with `spacing` clearance.
+    fn commit_placement(&mut self, island_idx: usize, placed_box: BBox2, rot_90: bool, spacing: f64) {
+        self.placed.push((island_idx, placed_box, rot_90));
+        let excl = BBox2 {
+            min: Vec2::new(placed_box.min.x - spacing, placed_box.min.y - spacing),
+            max: Vec2::new(placed_box.max.x + spacing, placed_box.max.y + spacing),
+        };
+
+        let mut next_free: Vec<BBox2> = Vec::with_capacity(self.free_rects.len() + 4);
+        for fr in &self.free_rects {
+            if fr.max.x <= excl.min.x + 1e-6
+                || fr.min.x >= excl.max.x - 1e-6
+                || fr.max.y <= excl.min.y + 1e-6
+                || fr.min.y >= excl.max.y - 1e-6
+            {
+                next_free.push(*fr);
+                continue;
+            }
+            if excl.min.x > fr.min.x + 1e-2 {
+                next_free.push(BBox2 {
+                    min: fr.min,
+                    max: Vec2::new(excl.min.x, fr.max.y),
+                });
+            }
+            if excl.max.x < fr.max.x - 1e-2 {
+                next_free.push(BBox2 {
+                    min: Vec2::new(excl.max.x, fr.min.y),
+                    max: fr.max,
+                });
+            }
+            if excl.min.y > fr.min.y + 1e-2 {
+                next_free.push(BBox2 {
+                    min: fr.min,
+                    max: Vec2::new(fr.max.x, excl.min.y),
+                });
+            }
+            if excl.max.y < fr.max.y - 1e-2 {
+                next_free.push(BBox2 {
+                    min: Vec2::new(fr.min.x, excl.max.y),
+                    max: fr.max,
+                });
+            }
+        }
+
+        // Prune free rectangles strictly contained inside another free rectangle.
+        let mut pruned: Vec<BBox2> = Vec::with_capacity(next_free.len());
+        for (i, a) in next_free.iter().enumerate() {
+            let contained = next_free.iter().enumerate().any(|(j, b)| {
+                i != j
+                    && a.min.x >= b.min.x - 1e-4
+                    && a.min.y >= b.min.y - 1e-4
+                    && a.max.x <= b.max.x + 1e-4
+                    && a.max.y <= b.max.y + 1e-4
+            });
+            if !contained {
+                pruned.push(*a);
+            }
+        }
+        if pruned.len() > 128 {
+            pruned.sort_by(|a, b| {
+                (b.width() * b.height()).total_cmp(&(a.width() * a.height()))
+            });
+            pruned.truncate(128);
+        }
+        self.free_rects = pruned;
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PageAffinity {
+    total_w: f64,
+    weighted_center: Vec2,
+    strongest_seam: f64,
+    strongest_rot: Option<bool>,
+}
+
+/// Adjacency-clustered, multi-page, flap-aware 2D MaxRects packer.
 ///
-/// Places islands cleanly inside printable page areas (`page_margin_mm` inset) and
-/// automatically advances to the next page column when the vertical page space fills up,
-/// optionally rotating an island by 90° if that makes it fit inside a single page.
+/// Groups islands that glue together onto the same page and places them physically adjacent
+/// with consistent parallel orientation (rotating 90° when beneficial or needed to fit a page),
+/// while strictly guaranteeing `island_spacing_mm` clearance and printable page margins.
+#[allow(clippy::too_many_lines)]
 pub fn pack_islands_shelf(islands: &mut [UnfoldedIsland], config: &UnfoldConfig) {
     let pw = config.page_width_mm.max(40.0);
     let ph = config.page_height_mm.max(40.0);
@@ -1337,69 +2416,122 @@ pub fn pack_islands_shelf(islands: &mut [UnfoldedIsland], config: &UnfoldConfig)
     for island in islands.iter_mut() {
         island.recompute_local_bbox();
     }
+    if islands.is_empty() {
+        return;
+    }
 
-    // Sort indices by descending bounding-box height (then width) for compact shelves.
-    let mut order: Vec<usize> = (0..islands.len()).collect();
-    order.sort_by(|&a, &b| {
-        islands[b]
-            .local_bbox
-            .height()
-            .total_cmp(&islands[a].local_bbox.height())
-            .then_with(|| {
-                islands[b]
-                    .local_bbox
-                    .width()
-                    .total_cmp(&islands[a].local_bbox.width())
-            })
-    });
+    let adj = build_island_adjacency(islands);
+    let has_any_seam = adj.iter().any(|m| !m.is_empty());
+    let order = if has_any_seam {
+        compute_adjacency_order(islands, &adj)
+    } else {
+        let mut fallback: Vec<usize> = (0..islands.len()).collect();
+        fallback.sort_by(|&a, &b| {
+            islands[b]
+                .local_bbox
+                .height()
+                .total_cmp(&islands[a].local_bbox.height())
+                .then_with(|| {
+                    islands[b]
+                        .local_bbox
+                        .width()
+                        .total_cmp(&islands[a].local_bbox.width())
+                })
+        });
+        fallback
+    };
 
-    let mut page_col: usize = 0;
-    let mut cursor_x = margin;
-    let mut cursor_y = margin;
-    let mut row_height = 0.0_f64;
+    let mut pages: Vec<MaxRectsPage> = vec![MaxRectsPage::new(margin, usable_w, usable_h)];
+    let mut island_page: Vec<Option<(usize, BBox2, bool)>> = vec![None; islands.len()];
 
     for idx in order {
         let raw_w = islands[idx].local_bbox.width();
         let raw_h = islands[idx].local_bbox.height();
 
-        // Try 90° rotation if upright overflows the page but rotated fits cleanly!
-        let fits_upright = raw_w <= usable_w + 1e-3 && raw_h <= usable_h + 1e-3;
-        let fits_rotated = raw_h <= usable_w + 1e-3 && raw_w <= usable_h + 1e-3;
-        let rotate_90 = !fits_upright && fits_rotated;
+        // Rank existing pages by shared gluing-seam length with `idx` so partners stay on the same sheet.
+        let mut page_affinity: BTreeMap<usize, PageAffinity> = BTreeMap::new();
+        for (&nbr, &seam_w) in &adj[idx] {
+            if let Some((p_idx, nbr_box, nbr_rot)) = island_page[nbr] {
+                let entry = page_affinity.entry(p_idx).or_default();
+                entry.total_w += seam_w;
+                entry.weighted_center += nbr_box.center() * seam_w;
+                if seam_w > entry.strongest_seam {
+                    entry.strongest_seam = seam_w;
+                    entry.strongest_rot = Some(nbr_rot);
+                }
+            }
+        }
 
-        let (w, h) = if rotate_90 {
-            (raw_h, raw_w)
+        let mut candidate_pages: Vec<usize> = page_affinity.keys().copied().collect();
+        candidate_pages.sort_by(|&a, &b| {
+            let wa = page_affinity.get(&a).map_or(0.0, |v| v.total_w);
+            let wb = page_affinity.get(&b).map_or(0.0, |v| v.total_w);
+            wb.total_cmp(&wa).then_with(|| b.cmp(&a))
+        });
+        let last_page = pages.len() - 1;
+        if !candidate_pages.contains(&last_page) {
+            candidate_pages.push(last_page);
+        }
+
+        let mut chosen: Option<(usize, Vec2, f64, f64, bool)> = None;
+        for &p_idx in &candidate_pages {
+            let (target, pref_rot) = match page_affinity.get(&p_idx) {
+                Some(aff) if aff.total_w > 0.0 => (
+                    Some(aff.weighted_center * (1.0 / aff.total_w)),
+                    aff.strongest_rot,
+                ),
+                _ => (None, None),
+            };
+            if let Some((pos, w, h, rot_90, _)) =
+                pages[p_idx].find_best_slot(raw_w, raw_h, target, pref_rot)
+            {
+                chosen = Some((p_idx, pos, w, h, rot_90));
+                break;
+            }
+        }
+
+        let (page_col, local_min, w, h, rot_90) = if let Some(hit) = chosen {
+            hit
         } else {
-            (raw_w, raw_h)
+            // Open a new page if no existing candidate page has room.
+            let new_page_idx = if pages[last_page].placed.is_empty() {
+                last_page
+            } else {
+                pages.push(MaxRectsPage::new(margin, usable_w, usable_h));
+                pages.len() - 1
+            };
+            let fits_upright = raw_w <= usable_w + 1e-3 && raw_h <= usable_h + 1e-3;
+            let fits_rotated = raw_h <= usable_w + 1e-3 && raw_w <= usable_h + 1e-3;
+            let rotate = if fits_upright {
+                false
+            } else if fits_rotated {
+                true
+            } else {
+                (raw_w > raw_h) == (usable_h > usable_w)
+            };
+            let (box_w, box_h) = if rotate {
+                (raw_h, raw_w)
+            } else {
+                (raw_w, raw_h)
+            };
+            (new_page_idx, Vec2::new(margin, margin), box_w, box_h, rotate)
         };
 
-        // Wrap to next row within current page if needed
-        if cursor_x > margin + 1e-3 && cursor_x + w > margin + usable_w + 1e-3 {
-            cursor_x = margin;
-            cursor_y += row_height + spacing;
-            row_height = 0.0;
-        }
+        let placed_box = BBox2 {
+            min: local_min,
+            max: Vec2::new(local_min.x + w, local_min.y + h),
+        };
+        pages[page_col].commit_placement(idx, placed_box, rot_90, spacing);
+        island_page[idx] = Some((page_col, placed_box, rot_90));
 
-        // Advance to next page column if current page runs out of vertical room
-        if cursor_y > margin + 1e-3 && cursor_y + h > margin + usable_h + 1e-3 {
-            page_col += 1;
-            cursor_x = margin;
-            cursor_y = margin;
-            row_height = 0.0;
-        }
-
-        let target_min = Vec2::new(page_col as f64 * pw + cursor_x, cursor_y);
-        let rot = if rotate_90 {
+        let target_min = Vec2::new(page_col as f64 * pw + local_min.x, local_min.y);
+        let rot = if rot_90 {
             std::f64::consts::FRAC_PI_2
         } else {
             0.0
         };
-        // Set rotation first, then align sheet_bbox.min exactly to target_min.
         islands[idx].transform = Transform2D::new(Vec2::ZERO, rot);
         let current_min = islands[idx].sheet_bbox().min;
         islands[idx].transform.translation = target_min - current_min;
-
-        cursor_x += w + spacing;
-        row_height = row_height.max(h);
     }
 }
