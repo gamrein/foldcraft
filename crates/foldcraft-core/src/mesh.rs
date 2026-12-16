@@ -160,12 +160,41 @@ impl Mesh {
         }
 
         let bbox = BBox3::from_points(vertices.iter().copied()).ok_or(CoreError::EmptyMesh)?;
-        let (edges, face_edges) = build_edge_adjacency(
+        let (mut edges, mut face_edges) = build_edge_adjacency(
             &vertices,
             &faces,
             &face_normals,
             Self::DEFAULT_FLAT_THRESHOLD_DEG.to_radians(),
         );
+
+        // If the mesh is a closed watertight shell with negative signed volume (inward-pointing
+        // normals, common in some exported STL/OBJ files), flip triangle winding so outward
+        // faces render properly under backface culling and mountain/valley folds have the right sign.
+        if edges.iter().all(|e| !e.is_boundary()) {
+            let signed_vol6: f64 = faces
+                .iter()
+                .map(|&[i0, i1, i2]| vertices[i0].dot(vertices[i1].cross(vertices[i2])))
+                .sum();
+            if signed_vol6 < -1e-9 {
+                for tri in &mut faces {
+                    tri.swap(1, 2);
+                }
+                for normal in &mut face_normals {
+                    *normal = -*normal;
+                }
+                for uv in face_uvs.iter_mut().flatten() {
+                    uv.swap(1, 2);
+                }
+                let rebuilt = build_edge_adjacency(
+                    &vertices,
+                    &faces,
+                    &face_normals,
+                    Self::DEFAULT_FLAT_THRESHOLD_DEG.to_radians(),
+                );
+                edges = rebuilt.0;
+                face_edges = rebuilt.1;
+            }
+        }
 
         Ok(Self {
             vertices,

@@ -153,6 +153,7 @@ fn project_mesh(
 
     let face_count = mesh.faces().len();
     let mut face_visible = vec![false; face_count];
+    let mut occluders: Vec<OccludingTri> = Vec::with_capacity(face_count);
 
     for (face_id, tri) in mesh.faces().iter().enumerate() {
         let (Some(p0), Some(p1), Some(p2)) =
@@ -221,22 +222,50 @@ fn project_mesh(
             };
 
             let avg_depth = (p0.depth + p1.depth + p2.depth) / 3.0;
-            scene.triangles.push(DrawTriangle {
-                points: [p0.screen, p1.screen, p2.screen],
-                fill,
-                material_id: is_textured.then_some(mat_idx).flatten(),
-                uvs: gpu_uvs,
-                texture_tint,
-                depth: avg_depth,
-                face_id,
-            });
+            if screen_area2.abs() > 1e-6 {
+                occluders.push(OccludingTri::new(
+                    face_id,
+                    p0,
+                    p1,
+                    p2,
+                    screen_area2,
+                    avg_depth,
+                ));
+                scene.triangles.push(DrawTriangle {
+                    points: [p0.screen, p1.screen, p2.screen],
+                    fill,
+                    material_id: is_textured.then_some(mat_idx).flatten(),
+                    uvs: gpu_uvs,
+                    texture_tint,
+                    depth: avg_depth,
+                    face_id,
+                });
+            }
         }
     }
 
-    scene
-        .triangles
-        .sort_by(|a, b| b.depth.total_cmp(&a.depth));
+    // Build fast 32x32 screen-space depth grid for exact overlap-aware triangle sorting
+    // and perspective-correct Z-occlusion clipping of 3D edges when opaque (0% transparency).
+    let tri_grid = if occluders.is_empty() {
+        None
+    } else {
+        Some(ScreenTriGrid::build(viewport, occluders))
+    };
 
+    if let Some(grid) = tri_grid.as_ref()
+        && grid.tris.len() == scene.triangles.len()
+        && scene.triangles.len() <= 4000
+    {
+        let order = refine_triangle_order(grid);
+        let original = std::mem::take(&mut scene.triangles);
+        scene.triangles = order.into_iter().map(|idx| original[idx]).collect();
+    } else {
+        scene
+            .triangles
+            .sort_by(|a, b| b.depth.total_cmp(&a.depth));
+    }
+
+    let enable_edge_occlusion = options.show_shaded && !is_transparent && tri_grid.is_some();
     project_mesh_edges(
         scene,
         mesh,
@@ -245,9 +274,15 @@ fn project_mesh(
         &face_visible,
         options,
         interaction,
+        if enable_edge_occlusion {
+            tri_grid.as_ref()
+        } else {
+            None
+        },
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_mesh_edges(
     scene: &mut Scene3D,
     mesh: &Mesh,
@@ -256,6 +291,7 @@ fn project_mesh_edges(
     face_visible: &[bool],
     options: View3DOptions,
     interaction: InteractionState,
+    occluder_grid: Option<&ScreenTriGrid>,
 ) {
     let effective_cull = options.backface_culling && options.opacity >= 0.995;
     for edge in mesh.edges() {
@@ -292,14 +328,8 @@ fn project_mesh_edges(
             continue;
         }
 
-        if is_cut && options.highlight_cut_seams {
-            scene.edge_lines.push(DrawLine {
-                p0: p0.screen,
-                p1: p1.screen,
-                color: palette::CUT_LINE_3D,
-                width_px: 2.3,
-                style: LineStyle::Solid,
-            });
+        let styled = if is_cut && options.highlight_cut_seams {
+            Some((palette::CUT_LINE_3D, LineStyle::Solid, 2.3))
         } else if options.show_fold_colors && edge.fold_kind != FoldKind::Flat {
             let (color, style, width) = match edge.fold_kind {
                 FoldKind::Mountain => (palette::MOUNTAIN_FOLD, LineStyle::Solid, 1.35),
@@ -307,22 +337,433 @@ fn project_mesh_edges(
                 FoldKind::Boundary => (palette::CUT_LINE_3D, LineStyle::Solid, 2.0),
                 FoldKind::Flat => (palette::WIREFRAME_3D, LineStyle::Solid, 0.8),
             };
-            scene.edge_lines.push(DrawLine {
-                p0: p0.screen,
-                p1: p1.screen,
-                color,
-                width_px: width,
-                style,
-            });
+            Some((color, style, width))
         } else if options.show_wireframe {
-            scene.edge_lines.push(DrawLine {
-                p0: p0.screen,
-                p1: p1.screen,
-                color: palette::WIREFRAME_3D,
-                width_px: 0.9,
-                style: LineStyle::Solid,
+            Some((palette::WIREFRAME_3D, LineStyle::Solid, 0.9))
+        } else {
+            None
+        };
+
+        if let Some((color, style, width_px)) = styled {
+            emit_occluded_edge(
+                &mut scene.edge_lines,
+                p0,
+                p1,
+                edge.face_a,
+                edge.face_b,
+                color,
+                width_px,
+                style,
+                occluder_grid,
+            );
+        }
+    }
+}
+
+/// Emits visible sub-segments of a 3D edge, clipping away portions hidden behind nearer opaque faces.
+#[allow(clippy::too_many_arguments)]
+fn emit_occluded_edge(
+    out: &mut Vec<DrawLine>,
+    p0: crate::ProjectedPoint,
+    p1: crate::ProjectedPoint,
+    face_a: usize,
+    face_b: Option<usize>,
+    color: Color,
+    width_px: f64,
+    style: LineStyle,
+    occluder_grid: Option<&ScreenTriGrid>,
+) {
+    let Some(grid) = occluder_grid else {
+        out.push(DrawLine {
+            p0: p0.screen,
+            p1: p1.screen,
+            color,
+            width_px,
+            style,
+        });
+        return;
+    };
+
+    let delta = p1.screen - p0.screen;
+    let len_px = delta.length();
+    if len_px < 0.25 {
+        return;
+    }
+
+    let steps = ((len_px / 5.0).ceil() as usize).clamp(2, 32);
+    let inv_d0 = 1.0 / p0.depth;
+    let inv_d1 = 1.0 / p1.depth;
+    let inv_steps = 1.0 / (steps as f64);
+
+    let mut run_start: Option<usize> = None;
+    for k in 0..steps {
+        let t_mid = (k as f64 + 0.5) * inv_steps;
+        let q = p0.screen + delta * t_mid;
+        let inv_z = inv_d0 + (inv_d1 - inv_d0) * t_mid;
+        let z_edge = if inv_z > 1e-12 {
+            1.0 / inv_z
+        } else {
+            f64::midpoint(p0.depth, p1.depth)
+        };
+        let bias = (z_edge * 0.0025).max(1e-3);
+        let occluded = grid.is_point_occluded(q, z_edge, face_a, face_b, bias);
+        if occluded {
+            if let Some(start_k) = run_start.take() {
+                let a = p0.screen + delta * (start_k as f64 * inv_steps);
+                let b = p0.screen + delta * (k as f64 * inv_steps);
+                out.push(DrawLine {
+                    p0: a,
+                    p1: b,
+                    color,
+                    width_px,
+                    style,
+                });
+            }
+        } else if run_start.is_none() {
+            run_start = Some(k);
+        }
+    }
+
+    if let Some(start_k) = run_start {
+        let a = if start_k == 0 {
+            p0.screen
+        } else {
+            p0.screen + delta * (start_k as f64 * inv_steps)
+        };
+        out.push(DrawLine {
+            p0: a,
+            p1: p1.screen,
+            color,
+            width_px,
+            style,
+        });
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OccludingTri {
+    face_id: usize,
+    s0: Vec2,
+    s1: Vec2,
+    s2: Vec2,
+    inv_d0: f64,
+    inv_d1: f64,
+    inv_d2: f64,
+    inv_area2: f64,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    min_depth: f64,
+    avg_depth: f64,
+}
+
+impl OccludingTri {
+    fn new(
+        face_id: usize,
+        p0: crate::ProjectedPoint,
+        p1: crate::ProjectedPoint,
+        p2: crate::ProjectedPoint,
+        screen_area2: f64,
+        avg_depth: f64,
+    ) -> Self {
+        Self {
+            face_id,
+            s0: p0.screen,
+            s1: p1.screen,
+            s2: p2.screen,
+            inv_d0: 1.0 / p0.depth,
+            inv_d1: 1.0 / p1.depth,
+            inv_d2: 1.0 / p2.depth,
+            inv_area2: 1.0 / screen_area2,
+            min_x: p0.screen.x.min(p1.screen.x).min(p2.screen.x),
+            max_x: p0.screen.x.max(p1.screen.x).max(p2.screen.x),
+            min_y: p0.screen.y.min(p1.screen.y).min(p2.screen.y),
+            max_y: p0.screen.y.max(p1.screen.y).max(p2.screen.y),
+            min_depth: p0.depth.min(p1.depth).min(p2.depth),
+            avg_depth,
+        }
+    }
+
+    fn depth_at(&self, q: Vec2) -> Option<f64> {
+        if q.x < self.min_x - 1e-4
+            || q.x > self.max_x + 1e-4
+            || q.y < self.min_y - 1e-4
+            || q.y > self.max_y + 1e-4
+        {
+            return None;
+        }
+        let w0 = (self.s1 - q).perp_dot(self.s2 - q) * self.inv_area2;
+        if w0 < -1e-5 {
+            return None;
+        }
+        let w1 = (self.s2 - q).perp_dot(self.s0 - q) * self.inv_area2;
+        if w1 < -1e-5 {
+            return None;
+        }
+        let w2 = 1.0 - w0 - w1;
+        if w2 < -1e-5 {
+            return None;
+        }
+        let inv_z = w0 * self.inv_d0 + w1 * self.inv_d1 + w2 * self.inv_d2;
+        (inv_z > 1e-12).then(|| 1.0 / inv_z)
+    }
+
+    fn aabb_overlaps(&self, other: &Self) -> bool {
+        self.min_x <= other.max_x + 1e-4
+            && self.max_x >= other.min_x - 1e-4
+            && self.min_y <= other.max_y + 1e-4
+            && self.max_y >= other.min_y - 1e-4
+    }
+}
+
+struct ScreenTriGrid {
+    viewport: Rect2,
+    tris: Vec<OccludingTri>,
+    cells: Vec<Vec<usize>>,
+}
+
+impl ScreenTriGrid {
+    const N: usize = 32;
+    const MAX_CELL: isize = 31;
+
+    fn build(viewport: Rect2, tris: Vec<OccludingTri>) -> Self {
+        let mut cells = vec![Vec::new(); Self::N * Self::N];
+        let inv_w = Self::N as f64 / viewport.width.max(1.0);
+        let inv_h = Self::N as f64 / viewport.height.max(1.0);
+
+        for (idx, t) in tris.iter().enumerate() {
+            let x0 = (((t.min_x - viewport.x) * inv_w).floor() as isize)
+                .clamp(0, Self::MAX_CELL) as usize;
+            let x1 = (((t.max_x - viewport.x) * inv_w).floor() as isize)
+                .clamp(0, Self::MAX_CELL) as usize;
+            let y0 = (((t.min_y - viewport.y) * inv_h).floor() as isize)
+                .clamp(0, Self::MAX_CELL) as usize;
+            let y1 = (((t.max_y - viewport.y) * inv_h).floor() as isize)
+                .clamp(0, Self::MAX_CELL) as usize;
+            for cy in y0..=y1 {
+                let row = cy * Self::N;
+                for cx in x0..=x1 {
+                    cells[row + cx].push(idx);
+                }
+            }
+        }
+
+        Self {
+            viewport,
+            tris,
+            cells,
+        }
+    }
+
+    fn cell_index(&self, q: Vec2) -> usize {
+        let cx = (((q.x - self.viewport.x) / self.viewport.width.max(1.0)) * Self::N as f64)
+            .floor() as isize;
+        let cy = (((q.y - self.viewport.y) / self.viewport.height.max(1.0)) * Self::N as f64)
+            .floor() as isize;
+        let cx = cx.clamp(0, Self::MAX_CELL) as usize;
+        let cy = cy.clamp(0, Self::MAX_CELL) as usize;
+        cy * Self::N + cx
+    }
+
+    fn is_point_occluded(
+        &self,
+        q: Vec2,
+        z_query: f64,
+        ignore_a: usize,
+        ignore_b: Option<usize>,
+        depth_bias: f64,
+    ) -> bool {
+        let cell = &self.cells[self.cell_index(q)];
+        let threshold = z_query - depth_bias;
+        for &ti in cell {
+            let tri = &self.tris[ti];
+            if tri.face_id == ignore_a || Some(tri.face_id) == ignore_b {
+                continue;
+            }
+            if tri.min_depth >= threshold {
+                continue;
+            }
+            if let Some(z_tri) = tri.depth_at(q)
+                && z_tri < threshold
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Computes a perspective-accurate back-to-front drawing order using exact depth comparisons
+/// at 2D overlap points (fixing Painter's Algorithm glitches between large/small triangles).
+#[allow(clippy::too_many_lines)]
+fn refine_triangle_order(grid: &ScreenTriGrid) -> Vec<usize> {
+    use std::cmp::Ordering;
+    use std::collections::BinaryHeap;
+
+    #[derive(Clone, Copy)]
+    struct DepthNode {
+        idx: usize,
+        avg_depth: f64,
+    }
+    impl PartialEq for DepthNode {
+        fn eq(&self, other: &Self) -> bool {
+            self.idx == other.idx
+        }
+    }
+    impl Eq for DepthNode {}
+    impl PartialOrd for DepthNode {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for DepthNode {
+        fn cmp(&self, other: &Self) -> Ordering {
+            self.avg_depth
+                .total_cmp(&other.avg_depth)
+                .then_with(|| other.idx.cmp(&self.idx))
+        }
+    }
+
+    let n = grid.tris.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_degree: Vec<usize> = vec![0; n];
+    let mut seen_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+
+    for cell in &grid.cells {
+        if cell.len() < 2 || cell.len() > 64 {
+            continue;
+        }
+        for a_pos in 0..cell.len() {
+            let i = cell[a_pos];
+            let ta = &grid.tris[i];
+            for &j in &cell[(a_pos + 1)..] {
+                let pair = if i < j { (i, j) } else { (j, i) };
+                if !seen_pairs.insert(pair) {
+                    continue;
+                }
+                let tb = &grid.tris[j];
+                if !ta.aabb_overlaps(tb) {
+                    continue;
+                }
+                if let Some((za, zb)) = compare_overlapping_tri_depths(ta, tb) {
+                    if za > zb + 1e-4 {
+                        // `i` is strictly farther than `j` at their overlap -> draw `i` before `j`.
+                        adj[i].push(j);
+                        in_degree[j] += 1;
+                    } else if zb > za + 1e-4 {
+                        adj[j].push(i);
+                        in_degree[i] += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut heap: BinaryHeap<DepthNode> = BinaryHeap::with_capacity(n);
+    for (idx, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            heap.push(DepthNode {
+                idx,
+                avg_depth: grid.tris[idx].avg_depth,
             });
         }
+    }
+
+    let mut order = Vec::with_capacity(n);
+    let mut emitted = vec![false; n];
+
+    while let Some(node) = heap.pop() {
+        if emitted[node.idx] {
+            continue;
+        }
+        emitted[node.idx] = true;
+        order.push(node.idx);
+        for &next in &adj[node.idx] {
+            in_degree[next] = in_degree[next].saturating_sub(1);
+            if in_degree[next] == 0 && !emitted[next] {
+                heap.push(DepthNode {
+                    idx: next,
+                    avg_depth: grid.tris[next].avg_depth,
+                });
+            }
+        }
+    }
+
+    // Fallback for any rare 3-way cyclic overlap: append remaining triangles farthest-first.
+    if order.len() < n {
+        let mut remaining: Vec<usize> = (0..n).filter(|&i| !emitted[i]).collect();
+        remaining.sort_by(|&a, &b| grid.tris[b].avg_depth.total_cmp(&grid.tris[a].avg_depth));
+        order.extend(remaining);
+    }
+
+    order
+}
+
+/// Samples strictly interior overlap points between two 2D triangles and returns `(depth_a, depth_b)`.
+fn compare_overlapping_tri_depths(a: &OccludingTri, b: &OccludingTri) -> Option<(f64, f64)> {
+    let a_pts = [a.s0, a.s1, a.s2];
+    let b_pts = [b.s0, b.s1, b.s2];
+    let a_center = (a.s0 + a.s1 + a.s2) * (1.0 / 3.0);
+    let b_center = (b.s0 + b.s1 + b.s2) * (1.0 / 3.0);
+
+    let mut total_first = 0.0;
+    let mut total_second = 0.0;
+    let mut count = 0usize;
+
+    let mut test_pt = |p: Vec2| {
+        if let (Some(za), Some(zb)) = (a.depth_at(p), b.depth_at(p))
+            && (za - zb).abs() > 1e-4
+        {
+            total_first += za;
+            total_second += zb;
+            count += 1;
+        }
+    };
+
+    test_pt(a_center);
+    test_pt(b_center);
+    for &p in &a_pts {
+        test_pt(p);
+    }
+    for &p in &b_pts {
+        test_pt(p);
+    }
+
+    for ea in 0..3 {
+        let a0 = a_pts[ea];
+        let a1 = a_pts[(ea + 1) % 3];
+        for eb in 0..3 {
+            let b0 = b_pts[eb];
+            let b1 = b_pts[(eb + 1) % 3];
+            if let Some(hit) = segment_intersection_2d(a0, a1, b0, b1) {
+                test_pt(hit);
+            }
+        }
+    }
+
+    if count > 0 {
+        let inv = 1.0 / (count as f64);
+        Some((total_first * inv, total_second * inv))
+    } else {
+        None
+    }
+}
+
+fn segment_intersection_2d(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> Option<Vec2> {
+    let r = a1 - a0;
+    let s = b1 - b0;
+    let denom = r.perp_dot(s);
+    if denom.abs() <= 1e-9 {
+        return None;
+    }
+    let qp = b0 - a0;
+    let t = qp.perp_dot(s) / denom;
+    let u = qp.perp_dot(r) / denom;
+    if (0.02..=0.98).contains(&t) && (0.02..=0.98).contains(&u) {
+        Some(a0 + r * t)
+    } else {
+        None
     }
 }
 
@@ -425,5 +866,93 @@ fn build_axis_gizmo(
             size_px: 11.0,
             centered: true,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opaque_3d_renderer_clips_occluded_back_edges_while_transparent_shows_them() {
+        // Two parallel front-facing quads along X: a large front wall at x=+10 completely
+        // hiding a smaller rear quad at x=-10 when viewed from +X toward the origin.
+        let vertices = vec![
+            // Front wall (x = +10, y in [-20, 20], z in [-20, 20]), normal +X
+            Vec3::new(10.0, -20.0, -20.0),
+            Vec3::new(10.0, 20.0, -20.0),
+            Vec3::new(10.0, 20.0, 20.0),
+            Vec3::new(10.0, -20.0, 20.0),
+            // Rear quad (x = -10, y in [-5, 5], z in [-5, 5]), normal +X (completely behind front wall)
+            Vec3::new(-10.0, -5.0, -5.0),
+            Vec3::new(-10.0, 5.0, -5.0),
+            Vec3::new(-10.0, 5.0, 5.0),
+            Vec3::new(-10.0, -5.0, 5.0),
+        ];
+        let faces = vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
+        let mesh = Mesh::from_indexed(vertices, faces).expect("valid two-quad mesh");
+
+        let camera = OrbitCamera3D {
+            target: Vec3::ZERO,
+            yaw_rad: 0.0, // eye at (+distance, 0, 0) looking down -X
+            pitch_rad: 0.0,
+            distance: 100.0,
+            fov_y_rad: 42.0_f64.to_radians(),
+        };
+        let vp = Rect2::new(0.0, 0.0, 600.0, 600.0);
+
+        let opaque_opts = View3DOptions {
+            show_wireframe: true,
+            opacity: 1.0,
+            ..View3DOptions::default()
+        };
+        let opaque_scene = build_scene_3d(Some(&mesh), None, &camera, vp, &opaque_opts);
+        // Front quad has 4 boundary edges + 1 diagonal = 5 visible lines; rear quad's 5 edges must all be occluded!
+        assert_eq!(
+            opaque_scene.edge_lines.len(),
+            5,
+            "all 5 edges of the hidden rear quad must be clipped at 0% transparency"
+        );
+        // Front wall triangles (face 0, 1) must draw AFTER rear quad triangles (face 2, 3).
+        let rear_max_pos = opaque_scene
+            .triangles
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.face_id >= 2)
+            .map(|(i, _)| i)
+            .max()
+            .expect("rear tris");
+        let front_min_pos = opaque_scene
+            .triangles
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.face_id < 2)
+            .map(|(i, _)| i)
+            .min()
+            .expect("front tris");
+        assert!(rear_max_pos < front_min_pos);
+
+        // At 50% transparency (X-Ray mode), rear edges become visible too (all 10 edges drawn).
+        let xray_opts = View3DOptions {
+            show_wireframe: true,
+            opacity: 0.5,
+            ..View3DOptions::default()
+        };
+        let xray_scene = build_scene_3d(Some(&mesh), None, &camera, vp, &xray_opts);
+        assert_eq!(xray_scene.edge_lines.len(), 10);
+    }
+
+    #[test]
+    fn inverted_closed_cube_is_auto_oriented_outward() {
+        let cube = foldcraft_core::primitives::cube(20.0).expect("cube");
+        let inverted_faces: Vec<[usize; 3]> = cube
+            .faces()
+            .iter()
+            .map(|&[a, b, c]| [a, c, b])
+            .collect();
+        let fixed = Mesh::from_indexed(cube.vertices().to_vec(), inverted_faces)
+            .expect("auto-oriented cube");
+        assert_eq!(fixed.stats().valley_edge_count, 0);
+        assert_eq!(fixed.stats().mountain_edge_count, 12);
     }
 }

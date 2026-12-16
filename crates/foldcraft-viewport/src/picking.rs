@@ -28,7 +28,8 @@ pub fn point_in_triangle(p: Vec2, tri: [Vec2; 3]) -> bool {
     !(has_neg && has_pos)
 }
 
-/// Picks the closest visible 3D mesh edge within `max_dist_px` of `cursor_px`.
+/// Picks the closest visible (and unoccluded when `backface_culling` is enabled) 3D mesh edge
+/// within `max_dist_px` of `cursor_px`.
 pub fn pick_3d_edge(
     mesh: &Mesh,
     camera: &OrbitCamera3D,
@@ -48,6 +49,7 @@ pub fn pick_3d_edge(
         .collect();
 
     let mut face_visible = vec![false; mesh.faces().len()];
+    let mut front_tris: Vec<(usize, [crate::ProjectedPoint; 3], f64)> = Vec::new();
     for (fid, tri) in mesh.faces().iter().enumerate() {
         let (Some(p0), Some(p1), Some(p2)) =
             (projected[tri[0]], projected[tri[1]], projected[tri[2]])
@@ -57,6 +59,9 @@ pub fn pick_3d_edge(
         let screen_area2 = (p1.screen - p0.screen).perp_dot(p2.screen - p0.screen);
         if !backface_culling || screen_area2 < 0.0 {
             face_visible[fid] = true;
+            if backface_culling && screen_area2.abs() > 1e-6 {
+                front_tris.push((fid, [p0, p1, p2], 1.0 / screen_area2));
+            }
         }
     }
 
@@ -74,23 +79,86 @@ pub fn pick_3d_edge(
         if dist > max_dist_px {
             continue;
         }
-        let avg_depth = f64::midpoint(p0.depth, p1.depth);
+
+        // Compute exact closest point and perspective-correct depth along the edge.
+        let ab = p1.screen - p0.screen;
+        let len_sq = ab.length_sq();
+        let t = if len_sq > 1e-12 {
+            ((cursor_px - p0.screen).dot(ab) / len_sq).clamp(0.05, 0.95)
+        } else {
+            0.5
+        };
+        let sample_pt = p0.screen + ab * t;
+        let inv_z = (1.0 / p0.depth) * (1.0 - t) + (1.0 / p1.depth) * t;
+        let edge_depth = if inv_z > 1e-12 {
+            1.0 / inv_z
+        } else {
+            f64::midpoint(p0.depth, p1.depth)
+        };
+
+        if backface_culling
+            && is_edge_sample_occluded(
+                sample_pt,
+                edge_depth,
+                edge.face_a,
+                edge.face_b,
+                &front_tris,
+            )
+        {
+            continue;
+        }
+
         let better = match best {
             None => true,
             Some((_, best_dist, best_depth)) => {
                 // Prefer closer edge on screen; if nearly tied, prefer nearer to camera.
                 if (dist - best_dist).abs() < 2.0 {
-                    avg_depth < best_depth
+                    edge_depth < best_depth
                 } else {
                     dist < best_dist
                 }
             }
         };
         if better {
-            best = Some((edge.id, dist, avg_depth));
+            best = Some((edge.id, dist, edge_depth));
         }
     }
     best.map(|(eid, _, _)| eid)
+}
+
+fn is_edge_sample_occluded(
+    q: Vec2,
+    edge_depth: f64,
+    face_a: usize,
+    face_b: Option<usize>,
+    front_tris: &[(usize, [crate::ProjectedPoint; 3], f64)],
+) -> bool {
+    let threshold = edge_depth - (edge_depth * 0.0025).max(1e-3);
+    for &(fid, [p0, p1, p2], inv_area2) in front_tris {
+        if fid == face_a || Some(fid) == face_b {
+            continue;
+        }
+        if p0.depth.min(p1.depth).min(p2.depth) >= threshold {
+            continue;
+        }
+        let w0 = (p1.screen - q).perp_dot(p2.screen - q) * inv_area2;
+        if w0 < -1e-5 {
+            continue;
+        }
+        let w1 = (p2.screen - q).perp_dot(p0.screen - q) * inv_area2;
+        if w1 < -1e-5 {
+            continue;
+        }
+        let w2 = 1.0 - w0 - w1;
+        if w2 < -1e-5 {
+            continue;
+        }
+        let inv_z = w0 / p0.depth + w1 / p1.depth + w2 / p2.depth;
+        if inv_z > 1e-12 && (1.0 / inv_z) < threshold {
+            return true;
+        }
+    }
+    false
 }
 
 /// Picks the front-most rendered 3D face under `cursor_px`.
