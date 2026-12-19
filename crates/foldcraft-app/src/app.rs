@@ -890,7 +890,7 @@ impl FoldCraftApp {
                     });
                 } else {
                     ui.small(
-                        "Tipp: Grüner Pfeil zeigt die Laschen-Insel. Ctrl+Klick (3D/2D) oder 2D-Rahmen ziehen für Mehrfachauswahl.",
+                        "Tipp: Der Pfeil in 2D zeigt von der Partnerkante zur Laschen-Kante. Ctrl+Klick (3D/2D) oder 2D-Rahmen für Mehrfachauswahl.",
                     );
                 }
             }

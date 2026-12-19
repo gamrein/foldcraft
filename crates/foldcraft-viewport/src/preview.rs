@@ -280,8 +280,8 @@ mod tests {
         assert_eq!(scene_3d.highlight_lines.len(), 1, "3D edge must highlight");
         assert_eq!(
             scene_2d.highlight_lines.len(),
-            2,
-            "both matching partner cut edges in 2D must highlight simultaneously"
+            5,
+            "2D CutJoin hover must highlight both partner cut edges (2) + green edge-to-edge arrow (3)"
         );
 
         // Clicking that cut edge in CutJoin mode joins it!
@@ -487,25 +487,21 @@ mod tests {
         assert_eq!(ctrl.interaction.hovered_edge, Some(flap_eid));
 
         let (scene_3d, scene_2d) = ctrl.build_scenes(vp_3d, vp_2d);
-        // 3D highlight_lines must include the hovered edge (1) + 3-segment directional arrow (3) = 4 lines
-        assert!(
-            scene_3d
-                .highlight_lines
-                .iter()
-                .filter(|l| l.color == crate::palette::FLAP_ARROW_ACTIVE)
-                .count()
-                >= 4,
-            "3D EditFlaps hover must render edge highlight + 3-segment Pepakura arrow"
+        // 3D must show ONLY the hovered seam line (no 3D flap arrows — arrows are 2D-only!)
+        assert_eq!(
+            scene_3d.highlight_lines.len(),
+            1,
+            "3D EditFlaps hover must highlight only the seam without 3D arrows"
         );
-        // 2D highlight_lines must include the active directional arrow on the hovered flap
-        assert!(
+        // 2D highlight_lines must include both partner cut edges (2) + red edge-to-edge arrow (3) = 5
+        assert_eq!(
             scene_2d
                 .highlight_lines
                 .iter()
-                .filter(|l| l.color == crate::palette::FLAP_ARROW_ACTIVE)
-                .count()
-                >= 3,
-            "2D EditFlaps hover must render directional flap arrow"
+                .filter(|l| l.color == crate::palette::ACTION_CUT_PREVIEW)
+                .count(),
+            5,
+            "2D EditFlaps hover must render both partner edges + edge-to-edge connector arrow"
         );
 
         // 2. Dragging a 2D marquee box across the entire 2D viewport multi-selects multiple flaps
