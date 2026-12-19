@@ -36,7 +36,9 @@ impl ToolMode {
 
     pub const fn hint(self) -> &'static str {
         match self {
-            Self::Navigate => "3D: Links=Orbit · Rechts=Pan · Rad=Zoom | 2D: Ziehen=Pan · Rad=Zoom",
+            Self::Navigate => {
+                "3D: Klick=Teil auswählen · Links=Orbit · Rechts=Pan | 2D: Klick=Auswählen · Links-Drag auf Teil=Verschieben (Shift=Drehen) · Hintergrund=Pan"
+            }
             Self::CutJoin => "Klick: Kante trennen/verbinden · Shift+Klick: ganze Kanten-Schleife (Loop) · Rechts-Drag: Kamera",
             Self::MoveRotateIsland => "2D: Links-Drag auf Insel = Verschieben · Shift+Drag / Rechts-Drag = Drehen · Q/E = ±15°",
             Self::EditFlaps => "Klick: Lasche umschalten · Shift+Klick: ganze Naht-Kette umschalten",

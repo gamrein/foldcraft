@@ -1,8 +1,6 @@
 //! Builds a depth-sorted, lit 3D draw list (triangles, cut seams, fold lines,
 //! bidirectional hover/selection highlights, ground grid, and orientation triad).
 
-use std::collections::BTreeSet;
-
 use foldcraft_core::{FoldKind, Mesh, UnfoldedPattern};
 use foldcraft_math::{Vec2, Vec3};
 
@@ -383,16 +381,18 @@ fn project_mesh(
         ProjectedMeshVerts::Shared(unsplit)
     };
 
-    // Collect 3D face IDs belonging to the currently selected 2D island for synchronized highlighting.
-    let selected_faces: BTreeSet<usize> = pattern
-        .and_then(|pat| {
-            let sel = interaction.selected_island?;
-            pat.islands
-                .iter()
-                .find(|i| i.id == sel)
-                .map(|island| island.faces.iter().map(|f| f.face_id).collect())
-        })
-        .unwrap_or_default();
+    // Collect 3D face IDs belonging to the currently selected island for synchronized 3D↔2D highlighting.
+    let face_count = mesh.faces().len();
+    let mut selected_face_mask = vec![false; face_count];
+    if let (Some(pat), Some(sel)) = (pattern, interaction.selected_island)
+        && let Some(island) = pat.islands.iter().find(|i| i.id == sel)
+    {
+        for f in &island.faces {
+            if f.face_id < face_count {
+                selected_face_mask[f.face_id] = true;
+            }
+        }
+    }
 
     let key_light = Vec3::new(0.55, 0.45, 0.70)
         .normalized()
@@ -407,7 +407,6 @@ fn project_mesh(
     let back_alpha = (opacity * 190.0).round() as u8;
     let effective_cull = options.backface_culling && !is_transparent;
 
-    let face_count = mesh.faces().len();
     let mut face_visible = vec![false; face_count];
     let mut occluders: Vec<OccludingTri> = Vec::with_capacity(face_count);
 
@@ -453,9 +452,9 @@ fn project_mesh(
             let tex_mod_rgb = mat.map_or([255u8, 255, 255], |m| m.diffuse_color);
             let mut texture_tint = shade_rgb(tex_mod_rgb, lum.max(0.45));
 
-            if selected_faces.contains(&face_id) {
-                fill = fill.blend(palette::ISLAND_SELECT_TINT_3D, 0.24);
-                texture_tint = texture_tint.blend(palette::ISLAND_SELECT_TINT_3D, 0.24);
+            if selected_face_mask[face_id] {
+                fill = fill.blend(palette::ISLAND_SELECT_TINT_3D, 0.46);
+                texture_tint = texture_tint.blend(palette::ISLAND_SELECT_TINT_3D, 0.46);
             }
             if interaction.hovered_face == Some(face_id) {
                 fill = fill.blend(palette::FACE_HOVER_TINT_3D, 0.42);
@@ -527,6 +526,7 @@ fn project_mesh(
         pattern,
         &projected,
         &face_visible,
+        &selected_face_mask,
         options,
         interaction,
         if enable_edge_occlusion {
@@ -544,6 +544,7 @@ fn project_mesh_edges(
     pattern: Option<&UnfoldedPattern>,
     projected: &ProjectedMeshVerts,
     face_visible: &[bool],
+    selected_face_mask: &[bool],
     options: View3DOptions,
     interaction: InteractionState,
     occluder_grid: Option<&ScreenTriGrid>,
@@ -569,6 +570,9 @@ fn project_mesh_edges(
 
         let is_cut = is_cut_vec[edge.id];
         let is_open_cut = is_cut || edge.is_boundary();
+        let sel_a = selected_face_mask[edge.face_a];
+        let sel_b = edge.face_b.is_some_and(|fb| selected_face_mask[fb]);
+        let is_selected_border = is_open_cut && (sel_a || sel_b);
 
         if is_hovered {
             let hover_pts = if is_open_cut {
@@ -603,6 +607,8 @@ fn project_mesh_edges(
         let styled = if is_open_cut && options.highlight_cut_seams {
             let width = if is_cut { 2.0 } else { 1.8 };
             Some((palette::CUT_LINE_3D, LineStyle::Solid, width))
+        } else if is_selected_border {
+            Some((palette::ISLAND_SELECT_TINT_3D, LineStyle::Solid, 2.8))
         } else if options.show_fold_colors && edge.fold_kind != FoldKind::Flat {
             let (color, style, width) = match edge.fold_kind {
                 FoldKind::Mountain => (palette::MOUNTAIN_FOLD, LineStyle::Solid, 1.35),
@@ -623,18 +629,24 @@ fn project_mesh_edges(
 
         if projected.is_split() && is_open_cut {
             // Outline both separated cut edges independently so the gap is crisply framed.
+            // Selected island side gets a bright sky-blue highlight outline.
             if (!effective_cull || vis_a)
                 && let Some((pa0, pa1)) =
                     projected.edge_on_face(edge.face_a, faces[edge.face_a], edge.v0, edge.v1)
             {
+                let (c_a, w_a) = if sel_a {
+                    (palette::ISLAND_SELECT_TINT_3D, 2.8)
+                } else {
+                    (color, width_px)
+                };
                 emit_occluded_edge(
                     &mut scene.edge_lines,
                     pa0,
                     pa1,
                     edge.face_a,
                     None,
-                    color,
-                    width_px,
+                    c_a,
+                    w_a,
                     style,
                     occluder_grid,
                 );
@@ -643,14 +655,19 @@ fn project_mesh_edges(
                 && (!effective_cull || vis_b)
                 && let Some((pb0, pb1)) = projected.edge_on_face(fb, faces[fb], edge.v0, edge.v1)
             {
+                let (c_b, w_b) = if sel_b {
+                    (palette::ISLAND_SELECT_TINT_3D, 2.8)
+                } else {
+                    (color, width_px)
+                };
                 emit_occluded_edge(
                     &mut scene.edge_lines,
                     pb0,
                     pb1,
                     fb,
                     None,
-                    color,
-                    width_px,
+                    c_b,
+                    w_b,
                     style,
                     occluder_grid,
                 );
@@ -659,14 +676,19 @@ fn project_mesh_edges(
             .edge_on_face(edge.face_a, faces[edge.face_a], edge.v0, edge.v1)
             .or_else(|| projected.unsplit_edge(edge.v0, edge.v1))
         {
+            let (c_e, w_e) = if is_selected_border {
+                (palette::ISLAND_SELECT_TINT_3D, 2.8)
+            } else {
+                (color, width_px)
+            };
             emit_occluded_edge(
                 &mut scene.edge_lines,
                 p0,
                 p1,
                 edge.face_a,
                 edge.face_b,
-                color,
-                width_px,
+                c_e,
+                w_e,
                 style,
                 occluder_grid,
             );
@@ -1503,6 +1525,8 @@ fn build_axis_gizmo(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use foldcraft_core::{UnfoldConfig, unfold_mesh};
 

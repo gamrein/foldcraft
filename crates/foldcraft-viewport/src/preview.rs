@@ -324,4 +324,135 @@ mod tests {
         ctrl.commit_island_drag();
         assert_eq!(ctrl.engine.undo_labels().len(), undo_before + 1);
     }
+
+    #[test]
+    fn navigate_mode_bidirectional_3d_2d_island_selection_highlights_connected_faces() {
+        let mut ctrl = AppController::default();
+        ctrl.load_sample(SampleModel::Icosahedron);
+        ctrl.set_unfold_strategy(foldcraft_core::UnfoldStrategy::Strips);
+        assert_eq!(ctrl.interaction.tool, crate::ToolMode::Navigate);
+
+        let vp_3d = Rect2::new(0.0, 0.0, 600.0, 600.0);
+        let vp_2d = Rect2::new(600.0, 0.0, 600.0, 600.0);
+        ctrl.fit_2d_camera(vp_2d);
+
+        let island_count = ctrl
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pattern")
+            .islands
+            .len();
+        assert!(
+            island_count >= 2,
+            "strips unfold should produce multiple islands for selection test"
+        );
+
+        // 1. Click a visible 3D triangle -> selects its entire connected island in 3D & 2D
+        let scene_3d_initial = ctrl.build_scene_3d_for_viewport(vp_3d);
+        let front_tri = scene_3d_initial
+            .triangles
+            .last()
+            .expect("front-most projected 3D triangle");
+        let tri_center_3d =
+            (front_tri.points[0] + front_tri.points[1] + front_tri.points[2]) * (1.0 / 3.0);
+
+        ctrl.click_3d(tri_center_3d, vp_3d, &scene_3d_initial);
+        let selected_from_3d = ctrl
+            .interaction
+            .selected_island
+            .expect("clicking 3D face in Navigate must select its connected island");
+
+        let (scene_3d_sel, scene_2d_sel) = ctrl.build_scenes(vp_3d, vp_2d);
+        assert!(
+            scene_3d_sel
+                .edge_lines
+                .iter()
+                .any(|l| l.color == crate::palette::ISLAND_SELECT_TINT_3D),
+            "selected island in 3D must render a sky-blue border outline"
+        );
+        assert!(
+            scene_2d_sel
+                .lines
+                .iter()
+                .any(|l| l.color == crate::palette::SELECTION_BORDER),
+            "selected island in 2D must render a sky-blue contour outline"
+        );
+
+        // 2. Click a different island in 2D -> switches selection & highlights it in 3D too
+        let other_island_id = ctrl
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pattern")
+            .islands
+            .iter()
+            .find(|i| i.id != selected_from_3d)
+            .expect("second island")
+            .id;
+        let other_center_2d = {
+            let pat = ctrl.document().pattern.as_ref().expect("pattern");
+            let island = pat
+                .islands
+                .iter()
+                .find(|i| i.id == other_island_id)
+                .expect("island");
+            let tri = island.face_sheet_vertices(&island.faces[0]);
+            let center_mm = (tri[0] + tri[1] + tri[2]) * (1.0 / 3.0);
+            ctrl.camera_2d.mm_to_screen(center_mm, vp_2d)
+        };
+
+        ctrl.click_2d(other_center_2d, vp_2d);
+        assert_eq!(ctrl.interaction.selected_island, Some(other_island_id));
+
+        // 3. Clicking empty background clears selection
+        ctrl.click_2d(foldcraft_math::Vec2::new(602.0, 2.0), vp_2d);
+        assert_eq!(ctrl.interaction.selected_island, None);
+    }
+
+    #[test]
+    fn navigate_mode_direct_2d_piece_drag_moves_island_and_falls_back_on_background() {
+        let mut ctrl = AppController::default();
+        ctrl.load_sample(SampleModel::Cube);
+        assert_eq!(ctrl.interaction.tool, crate::ToolMode::Navigate);
+
+        let vp_2d = Rect2::new(0.0, 0.0, 600.0, 600.0);
+        ctrl.fit_2d_camera(vp_2d);
+
+        // Dragging empty background returns false so 2D camera pan can handle it
+        assert!(!ctrl.begin_island_drag(foldcraft_math::Vec2::new(2.0, 2.0), vp_2d, false));
+
+        // Dragging directly on an island in Navigate mode grabs, moves, and commits 1 Undo step
+        let (start_px, initial_tx) = {
+            let pat = ctrl.document().pattern.as_ref().expect("pattern");
+            let island = &pat.islands[0];
+            let tri = island.face_sheet_vertices(&island.faces[0]);
+            let center_mm = (tri[0] + tri[1] + tri[2]) * (1.0 / 3.0);
+            (ctrl.camera_2d.mm_to_screen(center_mm, vp_2d), island.transform.translation)
+        };
+
+        let undo_before = ctrl.engine.undo_labels().len();
+        assert!(ctrl.begin_island_drag(start_px, vp_2d, false));
+        assert_eq!(ctrl.interaction.selected_island, Some(0));
+
+        let end_px = start_px + foldcraft_math::Vec2::new(40.0, 25.0);
+        ctrl.update_island_drag(end_px, vp_2d);
+        let live_scene_2d = ctrl.build_scene_2d_for_viewport(vp_2d);
+        assert!(live_scene_2d.triangles.len() >= 12);
+
+        ctrl.commit_island_drag();
+        assert_eq!(ctrl.engine.undo_labels().len(), undo_before + 1);
+        let final_tx = ctrl
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pattern")
+            .islands[0]
+            .transform
+            .translation;
+        assert!(
+            final_tx.distance(initial_tx) > 1.0,
+            "island should have moved on the 2D sheet"
+        );
+    }
 }

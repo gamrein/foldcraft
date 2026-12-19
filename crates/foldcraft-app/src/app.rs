@@ -226,8 +226,10 @@ impl FoldCraftApp {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 if self.ctrl.is_dragging_island() {
                     self.ctrl.cancel_island_drag();
-                } else {
+                } else if self.ctrl.interaction.tool != ToolMode::Navigate {
                     self.ctrl.set_tool(ToolMode::Navigate);
+                } else {
+                    self.ctrl.clear_selection();
                 }
             }
         }
@@ -1178,11 +1180,13 @@ impl FoldCraftApp {
                 let prev = (
                     self.ctrl.interaction.hovered_edge,
                     self.ctrl.interaction.hovered_face,
+                    self.ctrl.interaction.hovered_island,
                 );
                 self.ctrl.hover_3d(cursor, vp, &scene_3d);
                 if (
                     self.ctrl.interaction.hovered_edge,
                     self.ctrl.interaction.hovered_face,
+                    self.ctrl.interaction.hovered_island,
                 ) != prev
                 {
                     scene_3d = self.ctrl.build_scene_3d_for_viewport(vp);
@@ -1226,22 +1230,40 @@ impl FoldCraftApp {
             to_color32(self.ctrl.theme.viewport_2d_bg()),
         );
 
+        let prev_sync = (
+            self.ctrl.interaction.selected_island,
+            self.ctrl.interaction.hovered_island,
+            self.ctrl.interaction.hovered_edge,
+            self.ctrl.interaction.hovered_face,
+        );
+
         let shift_held = ui.ctx().input(|i| i.modifiers.shift);
         let pointer_pos = response
             .interact_pointer_pos()
             .or_else(|| response.hover_pos())
             .map(|p| Vec2::new(f64::from(p.x), f64::from(p.y)));
+        let press_origin = ui
+            .ctx()
+            .input(|i| i.pointer.press_origin())
+            .map(|p| Vec2::new(f64::from(p.x), f64::from(p.y)))
+            .or(pointer_pos);
 
-        // Handle 2D island move/rotate dragging OR camera panning
-        if self.ctrl.interaction.tool == ToolMode::MoveRotateIsland {
+        // Handle direct 2D island move/rotate dragging (in both Navigate & MoveRotateIsland)
+        // OR 2D camera panning when dragging empty background / using right or middle mouse button.
+        let allow_island_drag = matches!(
+            self.ctrl.interaction.tool,
+            ToolMode::Navigate | ToolMode::MoveRotateIsland
+        );
+        if allow_island_drag {
             if response.drag_started_by(PointerButton::Primary)
-                && let Some(cursor) = pointer_pos
+                && let Some(start_cursor) = press_origin
             {
-                let _ = self.ctrl.begin_island_drag(cursor, vp, shift_held);
-            } else if response.drag_started_by(PointerButton::Secondary)
-                && let Some(cursor) = pointer_pos
+                let _ = self.ctrl.begin_island_drag(start_cursor, vp, shift_held);
+            } else if self.ctrl.interaction.tool == ToolMode::MoveRotateIsland
+                && response.drag_started_by(PointerButton::Secondary)
+                && let Some(start_cursor) = press_origin
             {
-                let _ = self.ctrl.begin_island_drag(cursor, vp, true);
+                let _ = self.ctrl.begin_island_drag(start_cursor, vp, true);
             }
 
             if self.ctrl.is_dragging_island() {
@@ -1291,11 +1313,36 @@ impl FoldCraftApp {
             self.ctrl.click_2d_ex(cursor, vp, shift_held);
         }
 
-        if response.double_clicked() && self.ctrl.interaction.tool == ToolMode::Navigate {
+        if response.double_clicked()
+            && self.ctrl.interaction.tool == ToolMode::Navigate
+            && self.ctrl.interaction.hovered_island.is_none()
+        {
             self.ctrl.fit_2d_camera(vp);
         }
 
-        let (_, scene_2d) = self.ctrl.build_scenes(Rect2::new(0.0, 0.0, 1.0, 1.0), vp);
+        if allow_island_drag {
+            if self.ctrl.is_dragging_island() {
+                ui.ctx()
+                    .output_mut(|o| o.cursor_icon = egui::CursorIcon::Grabbing);
+            } else if response.hovered() && self.ctrl.interaction.hovered_island.is_some() {
+                ui.ctx()
+                    .output_mut(|o| o.cursor_icon = egui::CursorIcon::Grab);
+            }
+        }
+
+        // Request an immediate repaint so the 3D viewport (painted earlier in this frame)
+        // updates its synchronized highlight/selection without waiting for another mouse event.
+        if (
+            self.ctrl.interaction.selected_island,
+            self.ctrl.interaction.hovered_island,
+            self.ctrl.interaction.hovered_edge,
+            self.ctrl.interaction.hovered_face,
+        ) != prev_sync
+        {
+            ui.ctx().request_repaint();
+        }
+
+        let scene_2d = self.ctrl.build_scene_2d_for_viewport(vp);
         self.last_overlap_count = scene_2d.overlapping_islands.len();
         self.last_margin_warn_count = scene_2d.out_of_margin_islands.len();
 

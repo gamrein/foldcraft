@@ -829,7 +829,9 @@ impl AppController {
             edge_tol,
         );
         let hovered_face = pick_3d_face(scene_3d, cursor_px);
-        let hovered_island = hovered_face.and_then(|fid| {
+        let fallback_face = hovered_face
+            .or_else(|| hovered_edge.and_then(|eid| mesh.edges().get(eid).map(|e| e.face_a)));
+        let hovered_island = fallback_face.and_then(|fid| {
             self.engine.document().pattern.as_ref().and_then(|pat| {
                 pat.islands
                     .iter()
@@ -877,6 +879,29 @@ impl AppController {
             .or_else(|| picked_edge.map(|(iid, _)| iid));
     }
 
+    /// Clears the current connected-island selection.
+    pub fn clear_selection(&mut self) {
+        if self.interaction.selected_island.take().is_some() {
+            self.status_message = "Auswahl aufgehoben".to_string();
+        }
+    }
+
+    fn select_island_from_hover(&mut self) {
+        self.interaction.selected_island = self.interaction.hovered_island;
+        if let Some(iid) = self.interaction.selected_island {
+            let face_count = self
+                .engine
+                .document()
+                .pattern
+                .as_ref()
+                .and_then(|p| p.islands.iter().find(|i| i.id == iid))
+                .map_or(0, |i| i.faces.len());
+            self.status_message = format!("Teil #{} ausgewählt ({face_count} Flächen)", iid + 1);
+        } else {
+            self.status_message = "Auswahl aufgehoben".to_string();
+        }
+    }
+
     /// Handles a primary click inside the 3D viewport according to the active tool.
     pub fn click_3d(&mut self, cursor_px: Vec2, vp_3d: Rect2, scene_3d: &Scene3D) {
         self.click_3d_ex(cursor_px, vp_3d, scene_3d, false);
@@ -912,10 +937,7 @@ impl AppController {
                 }
             }
             ToolMode::Navigate | ToolMode::MoveRotateIsland => {
-                self.interaction.selected_island = self.interaction.hovered_island;
-                if let Some(iid) = self.interaction.selected_island {
-                    self.status_message = format!("Insel #{} ausgewählt", iid + 1);
-                }
+                self.select_island_from_hover();
             }
         }
     }
@@ -948,10 +970,7 @@ impl AppController {
                 }
             }
             ToolMode::Navigate | ToolMode::MoveRotateIsland => {
-                self.interaction.selected_island = self.interaction.hovered_island;
-                if let Some(iid) = self.interaction.selected_island {
-                    self.status_message = format!("Insel #{} ausgewählt", iid + 1);
-                }
+                self.select_island_from_hover();
             }
         }
     }
@@ -969,7 +988,11 @@ impl AppController {
             return false;
         };
         let picked = pick_2d_face_and_island(pat, &self.camera_2d, vp_2d, cursor_px, None)
-            .map(|(iid, _)| iid);
+            .map(|(iid, _)| iid)
+            .or_else(|| {
+                pick_2d_edge(pat, &self.camera_2d, vp_2d, cursor_px, 6.0, None)
+                    .map(|(iid, _)| iid)
+            });
         let Some(island_id) = picked else {
             return false;
         };
@@ -1123,18 +1146,17 @@ impl AppController {
         )
     }
 
-    /// Builds both viewport scenes with synchronized hover/selection highlights and warnings.
-    pub fn build_scenes(&mut self, vp_3d: Rect2, vp_2d: Rect2) -> (Scene3D, Scene2D) {
+    /// Builds only the 2D pattern sheet scene (fitting camera if needed) without rebuilding 3D.
+    pub fn build_scene_2d_for_viewport(&mut self, vp_2d: Rect2) -> Scene2D {
         if self.needs_fit_2d && vp_2d.width > 10.0 && vp_2d.height > 10.0 {
             self.fit_2d_camera(vp_2d);
         }
-        let scene_3d = self.build_scene_3d_for_viewport(vp_3d);
         let doc = self.engine.document();
         let materials = doc
             .mesh
             .as_ref()
             .map_or(&[][..], foldcraft_core::Mesh::materials);
-        let scene_2d = build_scene_2d_full(
+        build_scene_2d_full(
             doc.pattern.as_ref(),
             materials,
             &doc.config,
@@ -1142,7 +1164,13 @@ impl AppController {
             vp_2d,
             &self.view_2d,
             &self.interaction,
-        );
+        )
+    }
+
+    /// Builds both viewport scenes with synchronized hover/selection highlights and warnings.
+    pub fn build_scenes(&mut self, vp_3d: Rect2, vp_2d: Rect2) -> (Scene3D, Scene2D) {
+        let scene_3d = self.build_scene_3d_for_viewport(vp_3d);
+        let scene_2d = self.build_scene_2d_for_viewport(vp_2d);
         (scene_3d, scene_2d)
     }
 

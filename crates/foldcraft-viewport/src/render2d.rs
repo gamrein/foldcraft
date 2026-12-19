@@ -318,9 +318,11 @@ fn push_island_fills(
                 } else if is_margin_warn {
                     c = c.blend(palette::MARGIN_WARNING, 0.25);
                 } else if is_selected {
-                    c = c.blend(palette::SELECTION_BORDER, 0.16);
+                    c = c.blend(palette::ISLAND_SELECT_TINT_3D, 0.38);
                 }
                 c
+            } else if is_selected {
+                state_fill.blend(palette::ISLAND_SELECT_TINT_3D, 0.25)
             } else {
                 state_fill
             };
@@ -333,7 +335,7 @@ fn push_island_fills(
             } else if is_margin_warn {
                 texture_tint = texture_tint.blend(palette::MARGIN_WARNING, 0.22);
             } else if is_selected {
-                texture_tint = texture_tint.blend(palette::SELECTION_BORDER, 0.14);
+                texture_tint = texture_tint.blend(palette::ISLAND_SELECT_TINT_3D, 0.38);
             }
             if interaction.hovered_face == Some(face.face_id) {
                 fill = if mat.is_some() && options.show_textures {
@@ -463,6 +465,68 @@ fn edge_style(kind: PatternEdgeKind) -> (crate::Color, f64, LineStyle) {
     }
 }
 
+fn push_hovered_edge_highlights(
+    scene: &mut Scene2D,
+    pattern: &UnfoldedPattern,
+    camera: &SheetCamera2D,
+    viewport: Rect2,
+    interaction: InteractionState,
+) {
+    let Some(hovered_eid) = interaction.hovered_edge else {
+        return;
+    };
+    for island in &pattern.islands {
+        let transform =
+            effective_transform(island.id, island.transform, interaction.live_island_override);
+        for edge in &island.edges {
+            if edge.mesh_edge_id != hovered_eid {
+                continue;
+            }
+            let color = match interaction.tool {
+                ToolMode::CutJoin => {
+                    if edge.kind == PatternEdgeKind::Cut {
+                        palette::ACTION_JOIN_PREVIEW
+                    } else {
+                        palette::ACTION_CUT_PREVIEW
+                    }
+                }
+                ToolMode::EditFlaps => palette::ACTION_JOIN_PREVIEW,
+                ToolMode::Navigate | ToolMode::MoveRotateIsland => palette::HOVER_EDGE,
+            };
+            let p0 = camera.mm_to_screen(transform.apply(edge.p0), viewport);
+            let p1 = camera.mm_to_screen(transform.apply(edge.p1), viewport);
+            scene.highlight_lines.push(DrawLine {
+                p0,
+                p1,
+                color,
+                width_px: 3.4,
+                style: LineStyle::Solid,
+            });
+        }
+    }
+}
+
+fn transformed_island_bboxes(
+    island: &foldcraft_core::UnfoldedIsland,
+    transform: foldcraft_math::Transform2D,
+) -> (BBox2, BBox2) {
+    let mut bbox = BBox2::empty();
+    let mut faces_bbox = BBox2::empty();
+    for f in &island.faces {
+        for &p in &f.vertices_2d {
+            let sp = transform.apply(p);
+            bbox.expand_point(sp);
+            faces_bbox.expand_point(sp);
+        }
+    }
+    for flap in &island.flaps {
+        for &p in &flap.polygon {
+            bbox.expand_point(transform.apply(p));
+        }
+    }
+    (bbox, faces_bbox)
+}
+
 fn push_pattern_overlays(
     scene: &mut Scene2D,
     pattern: &UnfoldedPattern,
@@ -471,40 +535,12 @@ fn push_pattern_overlays(
     options: View2DOptions,
     interaction: InteractionState,
 ) {
-    if let Some(hovered_eid) = interaction.hovered_edge {
-        for island in &pattern.islands {
-            let transform =
-                effective_transform(island.id, island.transform, interaction.live_island_override);
-            for edge in &island.edges {
-                if edge.mesh_edge_id != hovered_eid {
-                    continue;
-                }
-                let color = match interaction.tool {
-                    ToolMode::CutJoin => {
-                        if edge.kind == PatternEdgeKind::Cut {
-                            palette::ACTION_JOIN_PREVIEW
-                        } else {
-                            palette::ACTION_CUT_PREVIEW
-                        }
-                    }
-                    ToolMode::EditFlaps => palette::ACTION_JOIN_PREVIEW,
-                    ToolMode::Navigate | ToolMode::MoveRotateIsland => palette::HOVER_EDGE,
-                };
-                let p0 = camera.mm_to_screen(transform.apply(edge.p0), viewport);
-                let p1 = camera.mm_to_screen(transform.apply(edge.p1), viewport);
-                scene.highlight_lines.push(DrawLine {
-                    p0,
-                    p1,
-                    color,
-                    width_px: 3.4,
-                    style: LineStyle::Solid,
-                });
-            }
-        }
-    }
+    push_hovered_edge_highlights(scene, pattern, camera, viewport, interaction);
 
     for island in &pattern.islands {
-        let bbox = island.sheet_bbox();
+        let transform =
+            effective_transform(island.id, island.transform, interaction.live_island_override);
+        let (bbox, faces_bbox) = transformed_island_bboxes(island, transform);
         if !bbox.is_valid() {
             continue;
         }
@@ -512,14 +548,31 @@ fn push_pattern_overlays(
         let is_margin_warn = scene.out_of_margin_islands.contains(&island.id);
         let is_selected = interaction.selected_island == Some(island.id);
 
+        if is_selected {
+            // Crisp sky-blue contour around all exterior edges of the selected island.
+            for edge in &island.edges {
+                if edge.kind == PatternEdgeKind::Cut {
+                    let p0 = camera.mm_to_screen(transform.apply(edge.p0), viewport);
+                    let p1 = camera.mm_to_screen(transform.apply(edge.p1), viewport);
+                    scene.lines.push(DrawLine {
+                        p0,
+                        p1,
+                        color: palette::SELECTION_BORDER,
+                        width_px: 2.8,
+                        style: LineStyle::Solid,
+                    });
+                }
+            }
+        }
+
         if is_selected || is_overlap || is_margin_warn {
             let tl = camera.mm_to_screen(bbox.min, viewport);
             let br = camera.mm_to_screen(bbox.max, viewport);
             let pad = 3.0;
-            let (color, width, style) = if is_overlap {
+            let (color, width, style) = if is_selected {
+                (palette::SELECTION_BORDER, 2.0, LineStyle::Dashed)
+            } else if is_overlap {
                 (palette::OVERLAP_WARNING, 1.8, LineStyle::Dashed)
-            } else if is_selected {
-                (palette::SELECTION_BORDER, 1.6, LineStyle::Dashed)
             } else {
                 (palette::MARGIN_WARNING, 1.4, LineStyle::Dotted)
             };
@@ -555,7 +608,7 @@ fn push_pattern_overlays(
                 palette::LABEL_MUTED
             };
             scene.island_labels.push(DrawLabel {
-                pos: camera.mm_to_screen(island.faces_sheet_bbox().center(), viewport),
+                pos: camera.mm_to_screen(faces_bbox.center(), viewport),
                 text: format!("#{}{suffix}", island.id + 1),
                 color: label_color,
                 size_px: 12.0,
