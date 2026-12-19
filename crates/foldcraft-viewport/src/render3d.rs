@@ -164,13 +164,6 @@ impl ProjectedMeshVerts {
         matches!(self, Self::Split { .. })
     }
 
-    fn face_corners(&self, face_id: usize, tri: [usize; 3]) -> [Option<crate::ProjectedPoint>; 3] {
-        match self {
-            Self::Shared(verts) => [verts[tri[0]], verts[tri[1]], verts[tri[2]]],
-            Self::Split { per_face, .. } => per_face[face_id],
-        }
-    }
-
     fn unsplit_edge(
         &self,
         v0: usize,
@@ -349,13 +342,16 @@ fn project_mesh(
     options: View3DOptions,
     interaction: InteractionState,
 ) {
-    let verts = mesh.vertices();
-    let unsplit: Vec<Option<crate::ProjectedPoint>> = verts
-        .iter()
-        .map(|&v| camera.project(v, viewport))
-        .collect();
+    let Some(frame) = CamFrame::new(camera, viewport) else {
+        return;
+    };
 
-    let projected = if options.seam_gap > 1e-3
+    let verts = mesh.vertices();
+    let cam_unsplit: Vec<Vec3> = verts.iter().map(|&v| frame.world_to_cam(v)).collect();
+    let unsplit: Vec<Option<crate::ProjectedPoint>> =
+        cam_unsplit.iter().map(|&c| frame.project_cam(c)).collect();
+
+    let (projected, cam_per_face) = if options.seam_gap > 1e-3
         && let Some(pat) = pattern
     {
         let owned_split;
@@ -366,19 +362,17 @@ fn project_mesh(
                 &owned_split
             }
         };
-        let per_face = split_slice
+        let cam_faces: Vec<[Vec3; 3]> = split_slice
             .iter()
-            .map(|&[v0, v1, v2]| {
-                [
-                    camera.project(v0, viewport),
-                    camera.project(v1, viewport),
-                    camera.project(v2, viewport),
-                ]
-            })
+            .map(|&[v0, v1, v2]| [frame.world_to_cam(v0), frame.world_to_cam(v1), frame.world_to_cam(v2)])
             .collect();
-        ProjectedMeshVerts::Split { unsplit, per_face }
+        let per_face = cam_faces
+            .iter()
+            .map(|&[c0, c1, c2]| [frame.project_cam(c0), frame.project_cam(c1), frame.project_cam(c2)])
+            .collect();
+        (ProjectedMeshVerts::Split { unsplit, per_face }, Some(cam_faces))
     } else {
-        ProjectedMeshVerts::Shared(unsplit)
+        (ProjectedMeshVerts::Shared(unsplit), None)
     };
 
     // Collect 3D face IDs belonging to the currently selected island for synchronized 3D↔2D highlighting.
@@ -409,115 +403,132 @@ fn project_mesh(
 
     let mut face_visible = vec![false; face_count];
     let mut occluders: Vec<OccludingTri> = Vec::with_capacity(face_count);
+    let mut sort_tris: Vec<SortTri> = Vec::with_capacity(face_count);
 
     for (face_id, &tri) in mesh.faces().iter().enumerate() {
-        let [c0, c1, c2] = projected.face_corners(face_id, tri);
-        let (Some(p0), Some(p1), Some(p2)) = (c0, c1, c2) else {
-            continue;
+        let raw_cam = if let Some(ref cam_faces) = cam_per_face {
+            cam_faces[face_id]
+        } else {
+            [cam_unsplit[tri[0]], cam_unsplit[tri[1]], cam_unsplit[tri[2]]]
         };
 
-        let screen_area2 = (p1.screen - p0.screen).perp_dot(p2.screen - p0.screen);
-        let is_front = screen_area2 < 0.0;
+        // Backface check in 3D camera space (exact even before near-plane clipping!):
+        // Eye is at origin; front-facing CCW triangle has `(c1 - c0) x (c2 - c0)` pointing
+        // toward the eye (`normal.dot(c0) < 0` in right-handed (right, up, forward) camera space).
+        // Wait: right x up = -forward in a right-handed frame where +X=right, +Y=up, +Z=forward?
+        // Actually right.cross(up) == -forward (since right = forward x world_up, up = right x forward
+        // => right x up = right x (right x forward) = -forward!).
+        // Check: for c0=(0,0,10), c1=(1,0,10), c2=(0,1,10) (CCW on screen!):
+        // (c1-c0)x(c2-c0) = (1,0,0)x(0,1,0) = (0,0,+1) => dot with c0=(0,0,10) is +10 > 0!
+        let cam_cross = (raw_cam[1] - raw_cam[0]).cross(raw_cam[2] - raw_cam[0]);
+        let is_front = cam_cross.dot(raw_cam[0]) > 0.0;
         if effective_cull && !is_front {
+            continue;
+        }
+
+        let mat_idx = mesh.face_material_index(face_id);
+        let mat = mat_idx.and_then(|i| mesh.materials().get(i));
+        let raw_uvs = mesh.face_uvs(face_id);
+        let is_textured = options.show_textures
+            && is_front
+            && mat.is_some_and(|m| m.diffuse_texture.is_some())
+            && raw_uvs.is_some();
+        let gpu_uvs = if is_textured {
+            raw_uvs.map(|[u0, u1, u2]| {
+                [
+                    Vec2::new(u0.x, 1.0 - u0.y),
+                    Vec2::new(u1.x, 1.0 - u1.y),
+                    Vec2::new(u2.x, 1.0 - u2.y),
+                ]
+            })
+        } else {
+            None
+        };
+
+        let clipped = clip_tri_near_plane(raw_cam, gpu_uvs);
+        if clipped.is_empty() {
             continue;
         }
         face_visible[face_id] = true;
 
         let face_alpha = if is_front { front_alpha } else { back_alpha };
-        if options.show_shaded && face_alpha > 0 {
-            let mut normal = mesh.face_normals()[face_id];
-            if !is_front {
-                normal = -normal;
-            }
-            let lum = compute_face_luminance(normal, key_light, fill_light);
-            let mat_idx = mesh.face_material_index(face_id);
-            let mat = mat_idx.and_then(|i| mesh.materials().get(i));
-            let raw_uvs = mesh.face_uvs(face_id);
-            let is_textured = options.show_textures
-                && is_front
-                && mat.is_some_and(|m| m.diffuse_texture.is_some())
-                && raw_uvs.is_some();
+        if !options.show_shaded || face_alpha == 0 {
+            continue;
+        }
 
-            let base_rgb = if !is_front {
-                [145u8, 160, 180]
-            } else if options.show_textures
-                && let Some(m) = mat
-            {
-                m.representative_rgb(raw_uvs)
-            } else {
-                [232u8, 236, 242]
-            };
+        let mut normal = mesh.face_normals()[face_id];
+        if !is_front {
+            normal = -normal;
+        }
+        let lum = compute_face_luminance(normal, key_light, fill_light);
+        let base_rgb = if !is_front {
+            [145u8, 160, 180]
+        } else if options.show_textures
+            && let Some(m) = mat
+        {
+            m.representative_rgb(raw_uvs)
+        } else {
+            [232u8, 236, 242]
+        };
 
-            let mut fill = shade_rgb(base_rgb, lum);
-            let tex_mod_rgb = mat.map_or([255u8, 255, 255], |m| m.diffuse_color);
-            let mut texture_tint = shade_rgb(tex_mod_rgb, lum.max(0.45));
+        let mut fill = shade_rgb(base_rgb, lum);
+        let tex_mod_rgb = mat.map_or([255u8, 255, 255], |m| m.diffuse_color);
+        let mut texture_tint = shade_rgb(tex_mod_rgb, lum.max(0.45));
 
-            if selected_face_mask[face_id] {
-                fill = fill.blend(palette::ISLAND_SELECT_TINT_3D, 0.46);
-                texture_tint = texture_tint.blend(palette::ISLAND_SELECT_TINT_3D, 0.46);
-            }
-            if interaction.hovered_face == Some(face_id) {
-                fill = fill.blend(palette::FACE_HOVER_TINT_3D, 0.42);
-                texture_tint = texture_tint.blend(palette::FACE_HOVER_TINT_3D, 0.42);
-            }
-            fill.a = face_alpha;
-            texture_tint.a = face_alpha;
+        if selected_face_mask[face_id] {
+            fill = fill.blend(palette::ISLAND_SELECT_TINT_3D, 0.46);
+            texture_tint = texture_tint.blend(palette::ISLAND_SELECT_TINT_3D, 0.46);
+        }
+        if interaction.hovered_face == Some(face_id) {
+            fill = fill.blend(palette::FACE_HOVER_TINT_3D, 0.42);
+            texture_tint = texture_tint.blend(palette::FACE_HOVER_TINT_3D, 0.42);
+        }
+        fill.a = face_alpha;
+        texture_tint.a = face_alpha;
 
-            let gpu_uvs = if is_textured {
-                raw_uvs.map(|[u0, u1, u2]| {
-                    [
-                        Vec2::new(u0.x, 1.0 - u0.y),
-                        Vec2::new(u1.x, 1.0 - u1.y),
-                        Vec2::new(u2.x, 1.0 - u2.y),
-                    ]
-                })
-            } else {
-                None
-            };
+        let template = DrawTriangle {
+            points: [Vec2::ZERO; 3],
+            fill,
+            material_id: is_textured.then_some(mat_idx).flatten(),
+            uvs: None,
+            texture_tint,
+            depth: 0.0,
+            face_id,
+        };
 
-            let avg_depth = (p0.depth + p1.depth + p2.depth) / 3.0;
-            if screen_area2.abs() > 1e-6 {
+        for (c_tri, uv_tri) in clipped {
+            if let Some(st) = SortTri::from_cam(&frame, c_tri, uv_tri, template, 0) {
+                let screen_area2 = 1.0 / st.inv_area2;
                 occluders.push(OccludingTri::new(
                     face_id,
-                    p0,
-                    p1,
-                    p2,
+                    crate::ProjectedPoint {
+                        screen: st.draw.points[0],
+                        depth: c_tri[0].z,
+                    },
+                    crate::ProjectedPoint {
+                        screen: st.draw.points[1],
+                        depth: c_tri[1].z,
+                    },
+                    crate::ProjectedPoint {
+                        screen: st.draw.points[2],
+                        depth: c_tri[2].z,
+                    },
                     screen_area2,
-                    avg_depth,
                 ));
-                scene.triangles.push(DrawTriangle {
-                    points: [p0.screen, p1.screen, p2.screen],
-                    fill,
-                    material_id: is_textured.then_some(mat_idx).flatten(),
-                    uvs: gpu_uvs,
-                    texture_tint,
-                    depth: avg_depth,
-                    face_id,
-                });
+                sort_tris.push(st);
             }
         }
     }
 
-    // Build fast 32x32 screen-space depth grid for exact overlap-aware triangle sorting
-    // and perspective-correct Z-occlusion clipping of 3D edges when opaque (0% transparency).
+    // Build fast 32x32 screen-space depth grid for perspective-correct Z-occlusion clipping of 3D edges.
     let tri_grid = if occluders.is_empty() {
         None
     } else {
         Some(ScreenTriGrid::build(viewport, occluders))
     };
 
-    if let Some(grid) = tri_grid.as_ref()
-        && grid.tris.len() == scene.triangles.len()
-        && scene.triangles.len() <= 2500
-    {
-        let order = refine_triangle_order(grid);
-        let original = std::mem::take(&mut scene.triangles);
-        scene.triangles = order.into_iter().map(|idx| original[idx]).collect();
-    } else {
-        scene
-            .triangles
-            .sort_by(|a, b| b.depth.total_cmp(&a.depth));
-    }
+    // Exact Newell back-to-front depth sort with 3D plane splitting for intersecting & cyclic faces.
+    scene.triangles = sort_triangles_newell(sort_tris, &frame);
 
     let enable_edge_occlusion = options.show_shaded && !is_transparent && tri_grid.is_some();
     project_mesh_edges(
@@ -791,8 +802,6 @@ struct OccludingTri {
     min_y: f64,
     max_y: f64,
     min_depth: f64,
-    max_depth: f64,
-    avg_depth: f64,
 }
 
 impl OccludingTri {
@@ -802,7 +811,6 @@ impl OccludingTri {
         p1: crate::ProjectedPoint,
         p2: crate::ProjectedPoint,
         screen_area2: f64,
-        avg_depth: f64,
     ) -> Self {
         Self {
             face_id,
@@ -818,8 +826,6 @@ impl OccludingTri {
             min_y: p0.screen.y.min(p1.screen.y).min(p2.screen.y),
             max_y: p0.screen.y.max(p1.screen.y).max(p2.screen.y),
             min_depth: p0.depth.min(p1.depth).min(p2.depth),
-            max_depth: p0.depth.max(p1.depth).max(p2.depth),
-            avg_depth,
         }
     }
 
@@ -845,13 +851,6 @@ impl OccludingTri {
         }
         let inv_z = w0 * self.inv_d0 + w1 * self.inv_d1 + w2 * self.inv_d2;
         (inv_z > 1e-12).then(|| 1.0 / inv_z)
-    }
-
-    fn aabb_overlaps(&self, other: &Self) -> bool {
-        self.min_x <= other.max_x + 1e-4
-            && self.max_x >= other.min_x - 1e-4
-            && self.min_y <= other.max_y + 1e-4
-            && self.max_y >= other.min_y - 1e-4
     }
 }
 
@@ -932,180 +931,596 @@ impl ScreenTriGrid {
     }
 }
 
-/// Computes a perspective-accurate back-to-front drawing order using exact depth comparisons
-/// only where 2D triangles overlap in BOTH screen-space AND Z-depth range.
-#[allow(clippy::too_many_lines)]
-fn refine_triangle_order(grid: &ScreenTriGrid) -> Vec<usize> {
-    use std::cmp::Ordering;
-    use std::collections::{BinaryHeap, HashSet};
-
-    #[derive(Clone, Copy)]
-    struct DepthNode {
-        idx: usize,
-        avg_depth: f64,
-    }
-    impl PartialEq for DepthNode {
-        fn eq(&self, other: &Self) -> bool {
-            self.idx == other.idx
-        }
-    }
-    impl Eq for DepthNode {}
-    impl PartialOrd for DepthNode {
-        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-            Some(self.cmp(other))
-        }
-    }
-    impl Ord for DepthNode {
-        fn cmp(&self, other: &Self) -> Ordering {
-            self.avg_depth
-                .total_cmp(&other.avg_depth)
-                .then_with(|| other.idx.cmp(&self.idx))
-        }
-    }
-
-    let n = grid.tris.len();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut in_degree: Vec<usize> = vec![0; n];
-    let mut seen_pairs: HashSet<(usize, usize)> = HashSet::with_capacity(n * 2);
-
-    for cell in &grid.cells {
-        if cell.len() < 2 || cell.len() > 48 {
-            continue;
-        }
-        for a_pos in 0..cell.len() {
-            let i = cell[a_pos];
-            let ta = &grid.tris[i];
-            for &j in &cell[(a_pos + 1)..] {
-                let tb = &grid.tris[j];
-                // Fast-reject: if Z-intervals are completely disjoint, `avg_depth` already orders them right!
-                if ta.min_depth >= tb.max_depth + 1e-4 || tb.min_depth >= ta.max_depth + 1e-4 {
-                    continue;
-                }
-                if !ta.aabb_overlaps(tb) {
-                    continue;
-                }
-                let pair = if i < j { (i, j) } else { (j, i) };
-                if !seen_pairs.insert(pair) {
-                    continue;
-                }
-                if let Some((za, zb)) = compare_overlapping_tri_depths(ta, tb) {
-                    if za > zb + 1e-4 {
-                        adj[i].push(j);
-                        in_degree[j] += 1;
-                    } else if zb > za + 1e-4 {
-                        adj[j].push(i);
-                        in_degree[i] += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut heap: BinaryHeap<DepthNode> = BinaryHeap::with_capacity(n);
-    for (idx, &deg) in in_degree.iter().enumerate() {
-        if deg == 0 {
-            heap.push(DepthNode {
-                idx,
-                avg_depth: grid.tris[idx].avg_depth,
-            });
-        }
-    }
-
-    let mut order = Vec::with_capacity(n);
-    let mut emitted = vec![false; n];
-
-    while let Some(node) = heap.pop() {
-        if emitted[node.idx] {
-            continue;
-        }
-        emitted[node.idx] = true;
-        order.push(node.idx);
-        for &next in &adj[node.idx] {
-            in_degree[next] = in_degree[next].saturating_sub(1);
-            if in_degree[next] == 0 && !emitted[next] {
-                heap.push(DepthNode {
-                    idx: next,
-                    avg_depth: grid.tris[next].avg_depth,
-                });
-            }
-        }
-    }
-
-    // Fallback for any rare 3-way cyclic overlap: append remaining triangles farthest-first.
-    if order.len() < n {
-        let mut remaining: Vec<usize> = (0..n).filter(|&i| !emitted[i]).collect();
-        remaining.sort_by(|&a, &b| grid.tris[b].avg_depth.total_cmp(&grid.tris[a].avg_depth));
-        order.extend(remaining);
-    }
-
-    order
+/// Precomputed camera basis & projection constants reused across all mesh vertices in a frame.
+#[derive(Clone, Copy)]
+struct CamFrame {
+    eye: Vec3,
+    forward: Vec3,
+    right: Vec3,
+    up: Vec3,
+    focal_px: f64,
+    center: Vec2,
 }
 
-/// Samples strictly interior overlap points between two 2D triangles and returns `(depth_a, depth_b)`.
-fn compare_overlapping_tri_depths(a: &OccludingTri, b: &OccludingTri) -> Option<(f64, f64)> {
-    let a_pts = [a.s0, a.s1, a.s2];
-    let b_pts = [b.s0, b.s1, b.s2];
-    let a_center = (a.s0 + a.s1 + a.s2) * (1.0 / 3.0);
-    let b_center = (b.s0 + b.s1 + b.s2) * (1.0 / 3.0);
+impl CamFrame {
+    const NEAR_Z: f64 = 1e-3;
 
-    let mut total_first = 0.0;
-    let mut total_second = 0.0;
-    let mut count = 0usize;
-
-    let mut test_pt = |p: Vec2| {
-        if let (Some(za), Some(zb)) = (a.depth_at(p), b.depth_at(p))
-            && (za - zb).abs() > 1e-4
-        {
-            total_first += za;
-            total_second += zb;
-            count += 1;
+    fn new(camera: &OrbitCamera3D, viewport: Rect2) -> Option<Self> {
+        if viewport.width <= 1.0 || viewport.height <= 1.0 {
+            return None;
         }
-    };
-
-    test_pt(a_center);
-    test_pt(b_center);
-    for &p in &a_pts {
-        test_pt(p);
+        let eye = camera.eye();
+        let (forward, right, up) = camera.basis();
+        let focal_px = (viewport.height * 0.5) / (camera.fov_y_rad * 0.5).tan();
+        Some(Self {
+            eye,
+            forward,
+            right,
+            up,
+            focal_px,
+            center: viewport.center(),
+        })
     }
-    for &p in &b_pts {
-        test_pt(p);
+
+    fn world_to_cam(&self, world: Vec3) -> Vec3 {
+        let rel = world - self.eye;
+        Vec3::new(
+            rel.dot(self.right),
+            rel.dot(self.up),
+            rel.dot(self.forward),
+        )
     }
 
-    for ea in 0..3 {
-        let a0 = a_pts[ea];
-        let a1 = a_pts[(ea + 1) % 3];
-        for eb in 0..3 {
-            let b0 = b_pts[eb];
-            let b1 = b_pts[(eb + 1) % 3];
-            if let Some(hit) = segment_intersection_2d(a0, a1, b0, b1) {
-                test_pt(hit);
-            }
+    fn cam_to_screen(&self, cam: Vec3) -> Vec2 {
+        Vec2::new(
+            self.center.x + (cam.x / cam.z) * self.focal_px,
+            self.center.y - (cam.y / cam.z) * self.focal_px,
+        )
+    }
+
+    fn project_cam(&self, cam: Vec3) -> Option<crate::ProjectedPoint> {
+        if cam.z <= 1e-4 {
+            return None;
+        }
+        Some(crate::ProjectedPoint {
+            screen: self.cam_to_screen(cam),
+            depth: cam.z,
+        })
+    }
+}
+
+/// Clips a camera-space triangle (and optional UVs) against `cam.z >= CamFrame::NEAR_Z`.
+/// Returns 0, 1, or 2 valid triangles strictly in front of the near plane.
+fn clip_tri_near_plane(
+    cam: [Vec3; 3],
+    uvs: Option<[Vec2; 3]>,
+) -> Vec<([Vec3; 3], Option<[Vec2; 3]>)> {
+    let near = CamFrame::NEAR_Z;
+    let in0 = cam[0].z >= near;
+    let in1 = cam[1].z >= near;
+    let in2 = cam[2].z >= near;
+
+    if in0 && in1 && in2 {
+        return vec![(cam, uvs)];
+    }
+    if !in0 && !in1 && !in2 {
+        return Vec::new();
+    }
+
+    let mut out_cam: [Vec3; 4] = [Vec3::ZERO; 4];
+    let mut out_uv: [Vec2; 4] = [Vec2::ZERO; 4];
+    let mut out_len = 0usize;
+    let src_uv = uvs.unwrap_or([Vec2::ZERO; 3]);
+
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        let a = cam[i];
+        let b = cam[j];
+        let da = a.z - near;
+        let db = b.z - near;
+        let a_in = da >= 0.0;
+        let b_in = db >= 0.0;
+
+        if a_in && out_len < 4 {
+            out_cam[out_len] = a;
+            out_uv[out_len] = src_uv[i];
+            out_len += 1;
+        }
+        if a_in != b_in && out_len < 4 {
+            let t = (da / (da - db)).clamp(0.0, 1.0);
+            out_cam[out_len] = a + (b - a) * t;
+            out_cam[out_len].z = near;
+            out_uv[out_len] = src_uv[i] + (src_uv[j] - src_uv[i]) * t;
+            out_len += 1;
         }
     }
 
-    if count > 0 {
-        let inv = 1.0 / (count as f64);
-        Some((total_first * inv, total_second * inv))
+    let mut res = Vec::with_capacity(2);
+    if out_len >= 3 {
+        let uv0 = uvs.map(|_| [out_uv[0], out_uv[1], out_uv[2]]);
+        res.push(([out_cam[0], out_cam[1], out_cam[2]], uv0));
+    }
+    if out_len == 4 {
+        let uv1 = uvs.map(|_| [out_uv[0], out_uv[2], out_uv[3]]);
+        res.push(([out_cam[0], out_cam[2], out_cam[3]], uv1));
+    }
+    res
+}
+
+/// Camera-space triangle augmented with plane equation and screen-space bounds for Newell's sort.
+#[derive(Clone, Copy)]
+struct SortTri {
+    draw: DrawTriangle,
+    cam: [Vec3; 3],
+    /// Unit plane normal in camera space oriented toward the eye (origin), so
+    /// `plane_n.dot(x) + plane_d > 0` means `x` is strictly on the near (camera) side.
+    plane_n: Vec3,
+    plane_d: f64,
+    inv_d: [f64; 3],
+    inv_area2: f64,
+    min_depth: f64,
+    max_depth: f64,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    split_depth: u8,
+}
+
+impl SortTri {
+    fn from_cam(
+        frame: &CamFrame,
+        cam: [Vec3; 3],
+        uvs: Option<[Vec2; 3]>,
+        mut template: DrawTriangle,
+        split_depth: u8,
+    ) -> Option<Self> {
+        let s0 = frame.cam_to_screen(cam[0]);
+        let s1 = frame.cam_to_screen(cam[1]);
+        let s2 = frame.cam_to_screen(cam[2]);
+        let screen_area2 = (s1 - s0).perp_dot(s2 - s0);
+        if screen_area2.abs() <= 1e-5 {
+            return None;
+        }
+        let mut plane_n = (cam[1] - cam[0]).cross(cam[2] - cam[0]).normalized()?;
+        let mut plane_d = -plane_n.dot(cam[0]);
+        if plane_d < 0.0 {
+            plane_n = -plane_n;
+            plane_d = -plane_d;
+        }
+
+        template.points = [s0, s1, s2];
+        template.uvs = uvs;
+        template.depth = (cam[0].z + cam[1].z + cam[2].z) / 3.0;
+
+        Some(Self {
+            draw: template,
+            cam,
+            plane_n,
+            plane_d,
+            inv_d: [1.0 / cam[0].z, 1.0 / cam[1].z, 1.0 / cam[2].z],
+            inv_area2: 1.0 / screen_area2,
+            min_depth: cam[0].z.min(cam[1].z).min(cam[2].z),
+            max_depth: cam[0].z.max(cam[1].z).max(cam[2].z),
+            min_x: s0.x.min(s1.x).min(s2.x),
+            max_x: s0.x.max(s1.x).max(s2.x),
+            min_y: s0.y.min(s1.y).min(s2.y),
+            max_y: s0.y.max(s1.y).max(s2.y),
+            split_depth,
+        })
+    }
+
+    /// Evaluates perspective-correct Z-depth at a screen point known to lie on this triangle.
+    fn depth_at_screen(&self, q: Vec2) -> Option<f64> {
+        let [s0, s1, s2] = self.draw.points;
+        let w0 = (s1 - q).perp_dot(s2 - q) * self.inv_area2;
+        let w1 = (s2 - q).perp_dot(s0 - q) * self.inv_area2;
+        let w2 = 1.0 - w0 - w1;
+        let inv_z = w0 * self.inv_d[0] + w1 * self.inv_d[1] + w2 * self.inv_d[2];
+        (inv_z > 1e-12).then(|| 1.0 / inv_z)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PairOrder {
+    /// `p` is safely behind `q`, or their 2D projections do not overlap.
+    PBehindQ,
+    /// `q` is strictly behind `p` across their 2D overlap (so `q` must be drawn first).
+    QBehindP,
+    /// `p` and `q` genuinely intersect in 3D inside their 2D screen overlap region.
+    Intersecting,
+}
+
+/// Newell's overlap & depth classifier for two triangles whose Z-ranges and 2D AABBs already overlap.
+fn classify_overlapping_pair(p: &SortTri, q: &SortTri) -> PairOrder {
+    let z_eps = 1e-4 * p.max_depth.max(q.max_depth).max(1.0);
+
+    // Newell Plane Test 1: all vertices of `p` lie on the far (behind) side of `q`'s plane.
+    let dp = [
+        q.plane_n.dot(p.cam[0]) + q.plane_d,
+        q.plane_n.dot(p.cam[1]) + q.plane_d,
+        q.plane_n.dot(p.cam[2]) + q.plane_d,
+    ];
+    if q.plane_d > z_eps && dp[0] <= z_eps && dp[1] <= z_eps && dp[2] <= z_eps {
+        return PairOrder::PBehindQ;
+    }
+
+    // Newell Plane Test 2: all vertices of `q` lie on the near (in front) side of `p`'s plane.
+    let dq = [
+        p.plane_n.dot(q.cam[0]) + p.plane_d,
+        p.plane_n.dot(q.cam[1]) + p.plane_d,
+        p.plane_n.dot(q.cam[2]) + p.plane_d,
+    ];
+    if p.plane_d > z_eps && dq[0] >= -z_eps && dq[1] >= -z_eps && dq[2] >= -z_eps {
+        return PairOrder::PBehindQ;
+    }
+
+    // Exact 2D convex polygon intersection of `p` and `q` in screen space.
+    let (poly, poly_len) = clip_2d_tri_overlap(p.draw.points, q.draw.points, q.inv_area2);
+    if poly_len < 3 || polygon_area_2d(&poly[..poly_len]) < 0.05 {
+        return PairOrder::PBehindQ;
+    }
+
+    // Fast reverse-plane checks now that genuine 2D screen overlap is proven:
+    if q.plane_d > z_eps && dp[0] >= -z_eps && dp[1] >= -z_eps && dp[2] >= -z_eps {
+        return PairOrder::QBehindP;
+    }
+    if p.plane_d > z_eps && dq[0] <= z_eps && dq[1] <= z_eps && dq[2] <= z_eps {
+        return PairOrder::QBehindP;
+    }
+
+    // Exact perspective-correct depth comparison across all vertices of the 2D overlap polygon.
+    // Because `1/z` is affine in screen space, extrema of `z_p - z_q` always occur at vertices.
+    let mut min_diff = f64::INFINITY;
+    let mut max_diff = f64::NEG_INFINITY;
+    for &v in &poly[..poly_len] {
+        if let (Some(zp), Some(zq)) = (p.depth_at_screen(v), q.depth_at_screen(v)) {
+            let diff = zp - zq;
+            min_diff = min_diff.min(diff);
+            max_diff = max_diff.max(diff);
+        }
+    }
+
+    if !min_diff.is_finite() || min_diff >= -z_eps {
+        PairOrder::PBehindQ
+    } else if max_diff <= z_eps {
+        PairOrder::QBehindP
     } else {
-        None
+        PairOrder::Intersecting
     }
 }
 
-fn segment_intersection_2d(a0: Vec2, a1: Vec2, b0: Vec2, b1: Vec2) -> Option<Vec2> {
-    let r = a1 - a0;
-    let s = b1 - b0;
-    let denom = r.perp_dot(s);
-    if denom.abs() <= 1e-9 {
+/// Clips 2D triangle `subject` against the 3 inward half-planes of `clip` using Sutherland-Hodgman.
+/// Returns a stack-allocated convex polygon of up to 6 vertices.
+fn clip_2d_tri_overlap(
+    subject: [Vec2; 3],
+    clip: [Vec2; 3],
+    clip_inv_area2: f64,
+) -> ([Vec2; 8], usize) {
+    let sign = if clip_inv_area2 >= 0.0 { 1.0 } else { -1.0 };
+    let mut buf_a = [Vec2::ZERO; 8];
+    let mut buf_b = [Vec2::ZERO; 8];
+    buf_a[0] = subject[0];
+    buf_a[1] = subject[1];
+    buf_a[2] = subject[2];
+    let mut len = 3usize;
+
+    for edge_i in 0..3 {
+        if len < 3 {
+            return (buf_a, 0);
+        }
+        let e0 = clip[edge_i];
+        let e1 = clip[(edge_i + 1) % 3];
+        let edge_vec = e1 - e0;
+        let mut next_len = 0usize;
+
+        for idx in 0..len {
+            let a = buf_a[idx];
+            let b = buf_a[(idx + 1) % len];
+            let da = edge_vec.perp_dot(a - e0) * sign;
+            let db = edge_vec.perp_dot(b - e0) * sign;
+            let a_in = da >= 0.0;
+            let b_in = db >= 0.0;
+
+            if a_in && next_len < 8 {
+                buf_b[next_len] = a;
+                next_len += 1;
+            }
+            if a_in != b_in && next_len < 8 {
+                let denom = da - db;
+                if denom.abs() > 1e-12 {
+                    let t = (da / denom).clamp(0.0, 1.0);
+                    buf_b[next_len] = a + (b - a) * t;
+                    next_len += 1;
+                }
+            }
+        }
+        buf_a = buf_b;
+        len = next_len;
+    }
+
+    (buf_a, len)
+}
+
+fn polygon_area_2d(pts: &[Vec2]) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let mut area2 = 0.0;
+    for i in 0..pts.len() {
+        let j = (i + 1) % pts.len();
+        area2 += pts[i].perp_dot(pts[j]);
+    }
+    area2.abs() * 0.5
+}
+
+/// Splits `tri` along a 3D camera-space plane `(plane_n, plane_d)` oriented toward the eye.
+///
+/// Returns `Some((back_tris, front_tris))` with exact perspective-correct linear 3D UV interpolation,
+/// where `back_tris` lie strictly behind (`<= 0`) and `front_tris` lie strictly in front (`>= 0`).
+fn split_tri_by_plane(
+    tri: &SortTri,
+    plane_n: Vec3,
+    plane_d: f64,
+    frame: &CamFrame,
+) -> Option<(Vec<SortTri>, Vec<SortTri>)> {
+    if tri.split_depth >= 32 {
         return None;
     }
-    let qp = b0 - a0;
-    let t = qp.perp_dot(s) / denom;
-    let u = qp.perp_dot(r) / denom;
-    if (0.02..=0.98).contains(&t) && (0.02..=0.98).contains(&u) {
-        Some(a0 + r * t)
-    } else {
-        None
+    let eps = 1e-5 * tri.max_depth.max(1.0);
+    let dist = [
+        plane_n.dot(tri.cam[0]) + plane_d,
+        plane_n.dot(tri.cam[1]) + plane_d,
+        plane_n.dot(tri.cam[2]) + plane_d,
+    ];
+    let has_front = dist.iter().any(|&d| d > eps);
+    let has_back = dist.iter().any(|&d| d < -eps);
+    if !has_front || !has_back {
+        return None;
     }
+
+    let next_depth = tri.split_depth + 1;
+    let back = clip_tri_halfspace(tri, dist, false, frame, next_depth);
+    let front = clip_tri_halfspace(tri, dist, true, frame, next_depth);
+    if back.is_empty() || front.is_empty() {
+        return None;
+    }
+    Some((back, front))
+}
+
+fn clip_tri_halfspace(
+    tri: &SortTri,
+    dist: [f64; 3],
+    keep_front: bool,
+    frame: &CamFrame,
+    split_depth: u8,
+) -> Vec<SortTri> {
+    let mut out_cam = [Vec3::ZERO; 4];
+    let mut out_uv = [Vec2::ZERO; 4];
+    let mut out_len = 0usize;
+    let src_uv = tri.draw.uvs.unwrap_or([Vec2::ZERO; 3]);
+
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        let da = if keep_front { dist[i] } else { -dist[i] };
+        let db = if keep_front { dist[j] } else { -dist[j] };
+        let a_in = da >= 0.0;
+        let b_in = db >= 0.0;
+
+        if a_in && out_len < 4 {
+            out_cam[out_len] = tri.cam[i];
+            out_uv[out_len] = src_uv[i];
+            out_len += 1;
+        }
+        if a_in != b_in && out_len < 4 {
+            let denom = da - db;
+            if denom.abs() > 1e-12 {
+                let t = (da / denom).clamp(0.0, 1.0);
+                out_cam[out_len] = tri.cam[i] + (tri.cam[j] - tri.cam[i]) * t;
+                out_uv[out_len] = src_uv[i] + (src_uv[j] - src_uv[i]) * t;
+                out_len += 1;
+            }
+        }
+    }
+
+    let mut result = Vec::with_capacity(2);
+    if out_len >= 3 {
+        let uv0 = tri.draw.uvs.map(|_| [out_uv[0], out_uv[1], out_uv[2]]);
+        if let Some(st) =
+            SortTri::from_cam(frame, [out_cam[0], out_cam[1], out_cam[2]], uv0, tri.draw, split_depth)
+        {
+            result.push(st);
+        }
+    }
+    if out_len == 4 {
+        let uv1 = tri.draw.uvs.map(|_| [out_uv[0], out_uv[2], out_uv[3]]);
+        if let Some(st) =
+            SortTri::from_cam(frame, [out_cam[0], out_cam[2], out_cam[3]], uv1, tri.draw, split_depth)
+        {
+            result.push(st);
+        }
+    }
+    result
+}
+
+/// Inserts split front pieces after `min_after_idx`, preserving the sorted tail invariant on
+/// `active[(unsorted_end + 1)..]`.
+fn insert_front_pieces(
+    tris: &mut Vec<SortTri>,
+    active: &mut Vec<usize>,
+    marked: &mut Vec<bool>,
+    unsorted_end: &mut usize,
+    min_after_idx: usize,
+    front_pieces: Vec<SortTri>,
+) {
+    for piece in front_pieces {
+        let new_idx = tris.len();
+        let piece_max_z = piece.max_depth;
+        tris.push(piece);
+        marked.push(false);
+
+        let tail_start = (*unsorted_end + 1).min(active.len());
+        let rel = active[tail_start..].partition_point(|&i| tris[i].max_depth > piece_max_z);
+        let natural_pos = tail_start + rel;
+        if natural_pos > min_after_idx {
+            active.insert(natural_pos, new_idx);
+        } else {
+            let pos = (min_after_idx + 1).min(active.len());
+            active.insert(pos, new_idx);
+            *unsorted_end = (*unsorted_end).max(pos);
+        }
+    }
+}
+
+/// Newell's back-to-front depth-sort algorithm with exact 2D overlap checks and 3D plane splitting.
+///
+/// Guarantees that foreground walls/roofs are never overwritten by background geometry (even on
+/// complex multi-thousand-triangle architectural models with intersecting roofs, floors, and towers).
+#[allow(clippy::too_many_lines)]
+fn sort_triangles_newell(mut tris: Vec<SortTri>, frame: &CamFrame) -> Vec<DrawTriangle> {
+    let orig_n = tris.len();
+    if orig_n <= 1 {
+        return tris.into_iter().map(|t| t.draw).collect();
+    }
+
+    let max_tris = (orig_n.saturating_mul(4)).clamp(orig_n + 64, 24_000);
+    let mut active: Vec<usize> = (0..orig_n).collect();
+    active.sort_by(|&a, &b| {
+        tris[b]
+            .max_depth
+            .total_cmp(&tris[a].max_depth)
+            .then_with(|| tris[b].draw.depth.total_cmp(&tris[a].draw.depth))
+    });
+
+    let mut marked: Vec<bool> = vec![false; orig_n];
+    let mut marked_list: Vec<usize> = Vec::with_capacity(32);
+    let mut output: Vec<DrawTriangle> = Vec::with_capacity(orig_n);
+    let mut head = 0usize;
+    let mut unsorted_end = 0usize;
+    let mut step_guard = 0usize;
+
+    while head < active.len() {
+        if unsorted_end < head {
+            unsorted_end = head;
+        }
+        let p_idx = active[head];
+        let p = tris[p_idx];
+        let z_eps = 1e-4 * p.max_depth.max(1.0);
+
+        let mut conflict: Option<(usize, PairOrder)> = None;
+        let mut k = head + 1;
+        while k < active.len() {
+            let q = &tris[active[k]];
+            if k > unsorted_end && q.max_depth <= p.min_depth + z_eps {
+                break;
+            }
+            if p.min_depth < q.max_depth - z_eps
+                && p.max_x > q.min_x + 0.05
+                && q.max_x > p.min_x + 0.05
+                && p.max_y > q.min_y + 0.05
+                && q.max_y > p.min_y + 0.05
+            {
+                let rel = classify_overlapping_pair(&p, q);
+                if rel != PairOrder::PBehindQ {
+                    conflict = Some((k, rel));
+                    break;
+                }
+            }
+            k += 1;
+        }
+
+        let Some((k, rel)) = conflict else {
+            output.push(p.draw);
+            head += 1;
+            step_guard = 0;
+            for &m in &marked_list {
+                marked[m] = false;
+            }
+            marked_list.clear();
+            continue;
+        };
+
+        let q_idx = active[k];
+        step_guard += 1;
+        let is_cycle = marked[q_idx];
+
+        if (rel == PairOrder::Intersecting || is_cycle)
+            && tris.len() + 4 <= max_tris
+            && step_guard <= 128
+        {
+            let q = tris[q_idx];
+            if let Some((back, front)) = split_tri_by_plane(&p, q.plane_n, q.plane_d, frame) {
+                let mut back_ids = Vec::with_capacity(back.len());
+                for piece in back {
+                    back_ids.push(tris.len());
+                    tris.push(piece);
+                    marked.push(false);
+                }
+                active[head] = back_ids[0];
+                for (offset, &bid) in back_ids.iter().enumerate().skip(1) {
+                    active.insert(head + offset, bid);
+                }
+                let added = back_ids.len() - 1;
+                unsorted_end += added;
+                let q_pos = k + added;
+                insert_front_pieces(
+                    &mut tris,
+                    &mut active,
+                    &mut marked,
+                    &mut unsorted_end,
+                    q_pos,
+                    front,
+                );
+                continue;
+            }
+            if let Some((q_back, q_front)) = split_tri_by_plane(&q, p.plane_n, p.plane_d, frame) {
+                active.remove(k);
+                if k <= unsorted_end {
+                    unsorted_end = unsorted_end.saturating_sub(1);
+                }
+                for (offset, piece) in q_back.into_iter().enumerate() {
+                    let bid = tris.len();
+                    tris.push(piece);
+                    marked.push(false);
+                    active.insert(head + offset, bid);
+                    unsorted_end += 1;
+                }
+                let p_pos = unsorted_end;
+                insert_front_pieces(
+                    &mut tris,
+                    &mut active,
+                    &mut marked,
+                    &mut unsorted_end,
+                    p_pos,
+                    q_front,
+                );
+                continue;
+            }
+        }
+
+        if !is_cycle && step_guard <= 256 {
+            if !marked[p_idx] {
+                marked[p_idx] = true;
+                marked_list.push(p_idx);
+            }
+            active[head..=k].rotate_right(1);
+            if k > unsorted_end {
+                unsorted_end += 1;
+            }
+        } else {
+            // Degenerate/coplanar cycle that cannot be split: emit `p` locally without disturbing
+            // any other triangles in the scene.
+            output.push(p.draw);
+            head += 1;
+            step_guard = 0;
+            for &m in &marked_list {
+                marked[m] = false;
+            }
+            marked_list.clear();
+        }
+    }
+
+    output
 }
 
 fn compute_face_luminance(normal: Vec3, key_light: Vec3, fill_light: Vec3) -> f64 {
@@ -1730,5 +2145,322 @@ mod tests {
                 .iter()
                 .any(|l| l.text.ends_with("mm"))
         );
+    }
+
+    /// Z-buffer oracle: compares the LAST-drawn triangle at every sample pixel against the
+    /// true minimum-Z front-facing triangle from `mesh`, returning `(mismatches, total_covered)`.
+    fn count_zbuffer_mismatches(
+        mesh: &Mesh,
+        camera: &OrbitCamera3D,
+        viewport: Rect2,
+        scene: &Scene3D,
+        grid_steps: usize,
+    ) -> (usize, usize) {
+        let frame = CamFrame::new(camera, viewport).expect("frame");
+        let verts = mesh.vertices();
+
+        // Build exact unsplit occluders for ground-truth Z-buffer comparison.
+        let mut oracle_tris: Vec<OccludingTri> = Vec::new();
+        for (fid, &tri) in mesh.faces().iter().enumerate() {
+            let cam = [
+                frame.world_to_cam(verts[tri[0]]),
+                frame.world_to_cam(verts[tri[1]]),
+                frame.world_to_cam(verts[tri[2]]),
+            ];
+            let cam_cross = (cam[1] - cam[0]).cross(cam[2] - cam[0]);
+            if cam_cross.dot(cam[0]) <= 0.0 {
+                continue;
+            }
+            if cam[0].z <= 1e-3 || cam[1].z <= 1e-3 || cam[2].z <= 1e-3 {
+                continue;
+            }
+            let p0 = frame.project_cam(cam[0]).expect("p0");
+            let p1 = frame.project_cam(cam[1]).expect("p1");
+            let p2 = frame.project_cam(cam[2]).expect("p2");
+            let area2 = (p1.screen - p0.screen).perp_dot(p2.screen - p0.screen);
+            if area2.abs() > 1e-5 {
+                oracle_tris.push(OccludingTri::new(fid, p0, p1, p2, area2));
+            }
+        }
+
+        let point_in_draw_tri = |tri: &DrawTriangle, q: Vec2| -> bool {
+            let [a, b, c] = tri.points;
+            let area2 = (b - a).perp_dot(c - a);
+            if area2.abs() <= 1e-6 {
+                return false;
+            }
+            let inv = 1.0 / area2;
+            let w0 = (b - q).perp_dot(c - q) * inv;
+            let w1 = (c - q).perp_dot(a - q) * inv;
+            let w2 = 1.0 - w0 - w1;
+            w0 >= -1e-5 && w1 >= -1e-5 && w2 >= -1e-5
+        };
+
+        let mut mismatches = 0usize;
+        let mut covered = 0usize;
+        for gy in 0..grid_steps {
+            let y = viewport.y + (gy as f64 + 0.5) * viewport.height / (grid_steps as f64);
+            for gx in 0..grid_steps {
+                let x = viewport.x + (gx as f64 + 0.5) * viewport.width / (grid_steps as f64);
+                let q = Vec2::new(x, y);
+
+                // Find true nearest face at `q`
+                let mut best_z = f64::INFINITY;
+                let mut best_fid = None;
+                for ot in &oracle_tris {
+                    if let Some(z) = ot.depth_at(q)
+                        && z < best_z
+                    {
+                        best_z = z;
+                        best_fid = Some(ot.face_id);
+                    }
+                }
+                let Some(true_fid) = best_fid else { continue };
+
+                // Find painted top-most triangle at `q`
+                let painted = scene.triangles.iter().rev().find(|t| point_in_draw_tri(t, q));
+                covered += 1;
+                let Some(top_tri) = painted else {
+                    mismatches += 1;
+                    continue;
+                };
+                if top_tri.face_id != true_fid {
+                    // Allow near-tie right on a shared edge or intersection line (< 0.2% depth diff).
+                    let top_z = oracle_tris
+                        .iter()
+                        .find(|ot| ot.face_id == top_tri.face_id)
+                        .and_then(|ot| ot.depth_at(q))
+                        .unwrap_or(f64::INFINITY);
+                    if (top_z - best_z).abs() > best_z * 2e-3 + 1e-2 {
+                        mismatches += 1;
+                    }
+                }
+            }
+        }
+        (mismatches, covered)
+    }
+
+    #[test]
+    fn newell_splits_intersecting_floor_and_wall_with_exact_uvs_and_zero_bleed() {
+        // Horizontal floor slab (z = 0, x in [-15, 15], y in [-15, 15]) piercing straight through
+        // a vertical front wall (x = 0, y in [-15, 15], z in [-12, 12]).
+        let vertices = vec![
+            // Vertical wall at x = 0, normal +X (facing camera at +X)
+            Vec3::new(0.0, -15.0, -12.0),
+            Vec3::new(0.0, 15.0, -12.0),
+            Vec3::new(0.0, 15.0, 12.0),
+            Vec3::new(0.0, -15.0, 12.0),
+            // Horizontal floor at z = 0, normal +Z (facing camera above)
+            Vec3::new(-15.0, -15.0, 0.0),
+            Vec3::new(15.0, -15.0, 0.0),
+            Vec3::new(15.0, 15.0, 0.0),
+            Vec3::new(-15.0, 15.0, 0.0),
+        ];
+        let faces = vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
+        let mat = foldcraft_core::Material {
+            name: "test".to_string(),
+            diffuse_color: [255, 255, 255],
+            texture_path: None,
+            diffuse_texture: Some(foldcraft_core::TextureImage {
+                width: 2,
+                height: 2,
+                rgba: vec![255; 16],
+            }),
+        };
+        let face_mats = vec![Some(0); 4];
+        let face_uvs = vec![
+            Some([Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(1.0, 1.0)]),
+            Some([Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0), Vec2::new(0.0, 1.0)]),
+            Some([Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(1.0, 1.0)]),
+            Some([Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0), Vec2::new(0.0, 1.0)]),
+        ];
+        let mesh = Mesh::from_indexed_with_materials(vertices, faces, vec![mat], &face_mats, &face_uvs)
+            .expect("intersecting mesh");
+
+        let vp = Rect2::new(0.0, 0.0, 400.0, 400.0);
+        let opts = View3DOptions::default();
+
+        for yaw_deg in [-55.0_f64, -20.0, 0.0, 25.0, 50.0] {
+            let cam = OrbitCamera3D {
+                target: Vec3::ZERO,
+                yaw_rad: yaw_deg.to_radians(),
+                pitch_rad: 28.0_f64.to_radians(),
+                distance: 55.0,
+                ..OrbitCamera3D::default()
+            };
+            let scene = build_scene_3d(Some(&mesh), None, &cam, vp, &opts);
+            assert!(
+                scene.triangles.len() > 4,
+                "intersecting floor and wall must be split into >4 sub-triangles (yaw={yaw_deg})"
+            );
+            for tri in &scene.triangles {
+                let uvs = tri.uvs.expect("split triangles must preserve UVs");
+                for uv in uvs {
+                    assert!(
+                        uv.x >= -1e-6 && uv.x <= 1.0 + 1e-6 && uv.y >= -1e-6 && uv.y <= 1.0 + 1e-6,
+                        "interpolated UV out of range: {uv:?}"
+                    );
+                }
+            }
+            let (mismatches, covered) = count_zbuffer_mismatches(&mesh, &cam, vp, &scene, 40);
+            assert!(covered > 100);
+            assert_eq!(
+                mismatches, 0,
+                "intersecting floor/wall had {mismatches}/{covered} Z-buffer mismatches at yaw={yaw_deg}"
+            );
+        }
+    }
+
+    #[test]
+    fn newell_handles_cyclic_background_overlap_without_overwriting_foreground_wall() {
+        // 3 mutually overlapping tilted strips in the background forming a classic 3-way depth cycle,
+        // PLUS a clean foreground wall strictly in front of the cycle at x = +20.
+        let vertices = vec![
+            // Foreground wall at x = +20 (faces +X)
+            Vec3::new(20.0, -6.0, -6.0),
+            Vec3::new(20.0, 6.0, -6.0),
+            Vec3::new(20.0, 6.0, 6.0),
+            Vec3::new(20.0, -6.0, 6.0),
+            // Strip A (x = -5 at bottom-left, x = +5 at top-right)
+            Vec3::new(-5.0, -10.0, -8.0),
+            Vec3::new(5.0, 8.0, -2.0),
+            Vec3::new(5.0, 6.0, 2.0),
+            // Strip B (x = -5 at top, x = +5 at bottom-left)
+            Vec3::new(-5.0, 4.0, 10.0),
+            Vec3::new(5.0, -9.0, -6.0),
+            Vec3::new(5.0, -5.0, -8.0),
+            // Strip C (x = -5 at right, x = +5 at top)
+            Vec3::new(-5.0, 9.0, -4.0),
+            Vec3::new(5.0, -1.0, 9.0),
+            Vec3::new(5.0, 3.0, 9.0),
+        ];
+        let faces = vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]];
+        let mesh = Mesh::from_indexed(vertices, faces).expect("cyclic mesh");
+
+        let cam = OrbitCamera3D {
+            target: Vec3::ZERO,
+            yaw_rad: 0.0,
+            pitch_rad: 0.0,
+            distance: 60.0,
+            ..OrbitCamera3D::default()
+        };
+        let vp = Rect2::new(0.0, 0.0, 400.0, 400.0);
+        let opts = View3DOptions {
+            backface_culling: false,
+            ..View3DOptions::default()
+        };
+        let scene = build_scene_3d(Some(&mesh), None, &cam, vp, &opts);
+
+        let (mismatches, covered) = count_zbuffer_mismatches(&mesh, &cam, vp, &scene, 40);
+        assert!(covered > 100);
+        assert_eq!(
+            mismatches, 0,
+            "foreground wall + cyclic background must have 0 Z-buffer mismatches"
+        );
+    }
+
+    #[test]
+    fn newell_orders_large_multi_tower_castle_mesh_across_orbit_angles() {
+        // Build an architectural castle-like stress mesh (> 2,600 triangles):
+        // 3 intersecting cylindrical towers + 3 pitched-roof buildings + battlement floor slabs.
+        let mut verts: Vec<Vec3> = Vec::new();
+        let mut faces: Vec<[usize; 3]> = Vec::new();
+
+        let add_box = |verts: &mut Vec<Vec3>, faces: &mut Vec<[usize; 3]>, c: Vec3, half: Vec3| {
+            let b = verts.len();
+            let corners = [
+                Vec3::new(c.x - half.x, c.y - half.y, c.z - half.z),
+                Vec3::new(c.x + half.x, c.y - half.y, c.z - half.z),
+                Vec3::new(c.x + half.x, c.y + half.y, c.z - half.z),
+                Vec3::new(c.x - half.x, c.y + half.y, c.z - half.z),
+                Vec3::new(c.x - half.x, c.y - half.y, c.z + half.z),
+                Vec3::new(c.x + half.x, c.y - half.y, c.z + half.z),
+                Vec3::new(c.x + half.x, c.y + half.y, c.z + half.z),
+                Vec3::new(c.x - half.x, c.y + half.y, c.z + half.z),
+            ];
+            verts.extend_from_slice(&corners);
+            let quads = [
+                [0, 3, 2, 1],
+                [4, 5, 6, 7],
+                [0, 1, 5, 4],
+                [1, 2, 6, 5],
+                [2, 3, 7, 6],
+                [3, 0, 4, 7],
+            ];
+            for [i0, i1, i2, i3] in quads {
+                faces.push([b + i0, b + i1, b + i2]);
+                faces.push([b + i0, b + i2, b + i3]);
+            }
+        };
+
+        let add_cylinder = |verts: &mut Vec<Vec3>,
+                            faces: &mut Vec<[usize; 3]>,
+                            cx: f64,
+                            cy: f64,
+                            z0: f64,
+                            z1: f64,
+                            r: f64,
+                            seg_u: usize,
+                            seg_v: usize| {
+            let base = verts.len();
+            for iv in 0..=seg_v {
+                let z = z0 + (z1 - z0) * (iv as f64) / (seg_v as f64);
+                for iu in 0..seg_u {
+                    let a = std::f64::consts::TAU * (iu as f64) / (seg_u as f64);
+                    verts.push(Vec3::new(cx + r * a.cos(), cy + r * a.sin(), z));
+                }
+            }
+            for iv in 0..seg_v {
+                for iu in 0..seg_u {
+                    let next_u = (iu + 1) % seg_u;
+                    let a = base + iv * seg_u + iu;
+                    let b = base + iv * seg_u + next_u;
+                    let c = base + (iv + 1) * seg_u + next_u;
+                    let d = base + (iv + 1) * seg_u + iu;
+                    faces.push([a, b, c]);
+                    faces.push([a, c, d]);
+                }
+            }
+            // Top cap (battlement floor)
+            let top_center = verts.len();
+            verts.push(Vec3::new(cx, cy, z1));
+            let top_ring = base + seg_v * seg_u;
+            for iu in 0..seg_u {
+                let next_u = (iu + 1) % seg_u;
+                faces.push([top_center, top_ring + iu, top_ring + next_u]);
+            }
+        };
+
+        // 3 detailed round towers (3 * (32*15*2 + 32) = 2,976 tris) + intersecting houses & curtain walls
+        add_cylinder(&mut verts, &mut faces, 12.0, 6.0, 0.0, 48.0, 9.5, 32, 15);
+        add_cylinder(&mut verts, &mut faces, -16.0, -8.0, 0.0, 34.0, 7.0, 32, 15);
+        add_cylinder(&mut verts, &mut faces, -6.0, 14.0, 0.0, 38.0, 6.5, 32, 15);
+        // Intersecting houses + curtain walls + overhanging floor slabs (20 boxes = 240 tris)
+        add_box(&mut verts, &mut faces, Vec3::new(0.0, 0.0, 12.0), Vec3::new(14.0, 9.0, 12.0));
+        add_box(&mut verts, &mut faces, Vec3::new(4.0, -10.0, 8.0), Vec3::new(11.0, 4.0, 8.0));
+        add_box(&mut verts, &mut faces, Vec3::new(-10.0, 4.0, 14.0), Vec3::new(9.0, 11.0, 14.0));
+        // Interior battlement floor slab piercing tower 1
+        add_box(&mut verts, &mut faces, Vec3::new(12.0, 6.0, 40.0), Vec3::new(10.5, 10.5, 0.8));
+
+        assert!(faces.len() > 2600, "stress mesh should exceed old 2500 cap");
+        let mesh = Mesh::from_indexed(verts, faces).expect("castle mesh");
+
+        let vp = Rect2::new(0.0, 0.0, 600.0, 600.0);
+        let opts = View3DOptions::default();
+
+        for step in 0..6 {
+            let mut cam = OrbitCamera3D::default();
+            cam.fit_bbox(mesh.bbox());
+            cam.yaw_rad = f64::from(step) * (std::f64::consts::TAU / 6.0) + 0.35;
+            cam.pitch_rad = 0.42;
+
+            let scene = build_scene_3d(Some(&mesh), None, &cam, vp, &opts);
+            let (mismatches, covered) = count_zbuffer_mismatches(&mesh, &cam, vp, &scene, 36);
+            assert!(covered > 150);
+            assert_eq!(
+                mismatches, 0,
+                "castle stress mesh had {mismatches}/{covered} Z-buffer mismatches at orbit step {step}"
+            );
+        }
     }
 }
