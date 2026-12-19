@@ -77,6 +77,8 @@ pub struct Mesh {
     materials: Vec<Material>,
     face_materials: Vec<Option<usize>>,
     face_uvs: Vec<Option<[Vec2; 3]>>,
+    /// Explicit quad face-pairs `[face_a, face_b]` preserved from quad faces during import (e.g. OBJ).
+    quad_pairs: Vec<[usize; 2]>,
     bbox: BBox3,
     surface_area: f64,
 }
@@ -92,7 +94,7 @@ impl Mesh {
         vertices: Vec<Vec3>,
         raw_faces: Vec<[usize; 3]>,
     ) -> Result<Self, CoreError> {
-        Self::from_indexed_with_materials(vertices, raw_faces, Vec::new(), &[], &[])
+        Self::from_indexed_with_materials_and_quads(vertices, raw_faces, Vec::new(), &[], &[], &[])
     }
 
     /// Constructs a validated `Mesh` together with materials, per-face material indices,
@@ -103,6 +105,27 @@ impl Mesh {
         materials: Vec<Material>,
         raw_face_materials: &[Option<usize>],
         raw_face_uvs: &[Option<[Vec2; 3]>],
+    ) -> Result<Self, CoreError> {
+        Self::from_indexed_with_materials_and_quads(
+            vertices,
+            raw_faces,
+            materials,
+            raw_face_materials,
+            raw_face_uvs,
+            &[],
+        )
+    }
+
+    /// Constructs a validated `Mesh` together with materials, UVs, and explicit quad face-pairs
+    /// (raw face-index pairs before degenerate filtering, e.g. from Wavefront OBJ 4-vertex faces).
+    #[allow(clippy::too_many_lines)]
+    pub fn from_indexed_with_materials_and_quads(
+        vertices: Vec<Vec3>,
+        raw_faces: Vec<[usize; 3]>,
+        materials: Vec<Material>,
+        raw_face_materials: &[Option<usize>],
+        raw_face_uvs: &[Option<[Vec2; 3]>],
+        raw_quad_pairs: &[[usize; 2]],
     ) -> Result<Self, CoreError> {
         if vertices.is_empty() || raw_faces.is_empty() {
             return Err(CoreError::EmptyMesh);
@@ -118,6 +141,7 @@ impl Mesh {
         let mut face_normals = Vec::with_capacity(raw_faces.len());
         let mut face_materials = Vec::with_capacity(raw_faces.len());
         let mut face_uvs = Vec::with_capacity(raw_faces.len());
+        let mut raw_to_kept: Vec<Option<usize>> = vec![None; raw_faces.len()];
         let mut surface_area = 0.0;
 
         for (face_index, tri) in raw_faces.into_iter().enumerate() {
@@ -136,6 +160,8 @@ impl Mesh {
             if let Some(normal) = triangle_normal(a, b, c) {
                 let area = triangle_area_3d(a, b, c);
                 if area > 1e-12 {
+                    let kept_idx = faces.len();
+                    raw_to_kept[face_index] = Some(kept_idx);
                     faces.push(tri);
                     face_normals.push(normal);
                     let mat_id = raw_face_materials
@@ -157,6 +183,15 @@ impl Mesh {
 
         if faces.is_empty() {
             return Err(CoreError::DegenerateMesh);
+        }
+
+        let mut quad_pairs = Vec::with_capacity(raw_quad_pairs.len());
+        for &[ra, rb] in raw_quad_pairs {
+            if let (Some(Some(fa)), Some(Some(fb))) = (raw_to_kept.get(ra), raw_to_kept.get(rb))
+                && fa != fb
+            {
+                quad_pairs.push([*fa, *fb]);
+            }
         }
 
         let bbox = BBox3::from_points(vertices.iter().copied()).ok_or(CoreError::EmptyMesh)?;
@@ -205,6 +240,7 @@ impl Mesh {
             materials,
             face_materials,
             face_uvs,
+            quad_pairs,
             bbox,
             surface_area,
         })
@@ -228,6 +264,11 @@ impl Mesh {
 
     pub fn face_edges(&self, face_id: usize) -> Option<[usize; 3]> {
         self.face_edges.get(face_id).copied()
+    }
+
+    /// Returns explicit quad face-pairs `[face_a, face_b]` preserved from quad-polygon import.
+    pub fn quad_pairs(&self) -> &[[usize; 2]] {
+        &self.quad_pairs
     }
 
     pub fn bbox(&self) -> BBox3 {

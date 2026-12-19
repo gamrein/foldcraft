@@ -34,6 +34,7 @@ pub fn parse_obj_with_base_dir(content: &str, base_dir: Option<&Path>) -> Result
     let mut faces: Vec<[usize; 3]> = Vec::new();
     let mut face_materials: Vec<Option<usize>> = Vec::new();
     let mut face_uvs: Vec<Option<[Vec2; 3]>> = Vec::new();
+    let mut quad_pairs: Vec<[usize; 2]> = Vec::new();
 
     let mut materials: Vec<Material> = Vec::new();
     let mut material_lookup: HashMap<String, usize> = HashMap::new();
@@ -117,7 +118,8 @@ pub fn parse_obj_with_base_dir(content: &str, base_dir: Option<&Path>) -> Result
                         message: "face must have at least 3 vertices".to_string(),
                     });
                 }
-                // Fan triangulation for quads and n-gons, preserving UVs and material ID.
+                // Fan triangulation for quads and n-gons, preserving UVs, material ID, and explicit quad topology.
+                let first_face = faces.len();
                 for i in 1..(poly_v.len() - 1) {
                     faces.push([poly_v[0], poly_v[i], poly_v[i + 1]]);
                     face_materials.push(active_material);
@@ -127,17 +129,21 @@ pub fn parse_obj_with_base_dir(content: &str, base_dir: Option<&Path>) -> Result
                     };
                     face_uvs.push(tri_uv);
                 }
+                if poly_v.len() == 4 {
+                    quad_pairs.push([first_face, first_face + 1]);
+                }
             }
             _ => {}
         }
     }
 
-    Ok(Mesh::from_indexed_with_materials(
+    Ok(Mesh::from_indexed_with_materials_and_quads(
         vertices,
         faces,
         materials,
         &face_materials,
         &face_uvs,
+        &quad_pairs,
     )?)
 }
 
@@ -281,6 +287,7 @@ f -2 -5 -1
         let mesh = parse_obj(obj).expect("valid OBJ");
         assert_eq!(mesh.vertices().len(), 5);
         assert_eq!(mesh.faces().len(), 6);
+        assert_eq!(mesh.quad_pairs(), &[[0, 1]]);
     }
 
     #[test]

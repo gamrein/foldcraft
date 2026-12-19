@@ -515,16 +515,284 @@ impl Ord for CandidateEdge {
     }
 }
 
-/// Computes flat coplanar cell IDs via union-find so pairs of triangles forming a flat quad
-/// are treated as a single logical cell when measuring strip branching degree.
-fn build_flat_cells(
+/// A logical 4-sided quad composed of two triangles sharing an internal diagonal edge.
+///
+/// `outer_edges` are stored in consistent cyclic CCW order around the quad perimeter so
+/// opposite edges are always `(0 <-> 2)` (axis 0) and `(1 <-> 3)` (axis 1).
+#[derive(Debug, Clone)]
+struct QuadCell {
+    faces: [usize; 2],
+    diag_edge: usize,
+    outer_edges: [usize; 4],
+    /// Face ID (`faces[0]` or `faces[1]`) incident to each `outer_edges[slot]`.
+    outer_edge_face: [usize; 4],
+}
+
+impl QuadCell {
+    fn slot_of_edge(&self, edge_id: usize) -> Option<usize> {
+        self.outer_edges.iter().position(|&e| e == edge_id)
+    }
+}
+
+/// Recovered quad-grid topology (from explicit OBJ quads plus geometric quad-pairing fallback)
+/// together with per-face logical cell IDs (`cell_of`).
+#[derive(Debug, Clone)]
+struct QuadTopology {
+    quads: Vec<QuadCell>,
+    face_to_quad: Vec<Option<usize>>,
+    cell_of: Vec<usize>,
+}
+
+fn corner_angle_3d(
+    prev: foldcraft_math::Vec3,
+    cur: foldcraft_math::Vec3,
+    next: foldcraft_math::Vec3,
+) -> Option<f64> {
+    let a = (prev - cur).normalized()?;
+    let b = (next - cur).normalized()?;
+    Some(a.dot(b).clamp(-1.0, 1.0).acos())
+}
+
+/// Attempts to assemble two adjacent triangles `(fa, fb)` sharing `diag_eid` into an ordered
+/// 4-edge CCW `QuadCell`, also returning the 4 perimeter vertex indices `[u, w_b, v, w_a]`.
+fn try_build_quad_cell(
+    mesh: &Mesh,
+    fa: usize,
+    fb: usize,
+    diag_eid: usize,
+) -> Option<(QuadCell, [usize; 4])> {
+    let tri_a = mesh.faces()[fa];
+    let edges_a = mesh.face_edges(fa)?;
+    let slot_a = edges_a.iter().position(|&e| e == diag_eid)?;
+    let u = tri_a[slot_a];
+    let v = tri_a[(slot_a + 1) % 3];
+    let w_a = tri_a[(slot_a + 2) % 3];
+    let e_vw_a = edges_a[(slot_a + 1) % 3];
+    let e_wa_u = edges_a[(slot_a + 2) % 3];
+
+    let tri_b = mesh.faces()[fb];
+    let edges_b = mesh.face_edges(fb)?;
+    let slot_b = edges_b.iter().position(|&e| e == diag_eid)?;
+    let b0 = tri_b[slot_b];
+    let b1 = tri_b[(slot_b + 1) % 3];
+    let w_b = tri_b[(slot_b + 2) % 3];
+
+    if w_a == w_b || w_a == u || w_a == v || w_b == u || w_b == v {
+        return None;
+    }
+
+    let eb_next = edges_b[(slot_b + 1) % 3]; // b1 -> w_b
+    let eb_prev = edges_b[(slot_b + 2) % 3]; // w_b -> b0
+    let (e_u_wb, e_wb_v) = if b1 == u && b0 == v {
+        (eb_next, eb_prev)
+    } else if b0 == u && b1 == v {
+        (eb_prev, eb_next)
+    } else {
+        return None;
+    };
+
+    let outer_edges = [e_u_wb, e_wb_v, e_vw_a, e_wa_u];
+    // All 4 outer edges must be distinct and not equal to the internal diagonal.
+    for i in 0..4 {
+        if outer_edges[i] == diag_eid {
+            return None;
+        }
+        for j in (i + 1)..4 {
+            if outer_edges[i] == outer_edges[j] {
+                return None;
+            }
+        }
+    }
+
+    Some((
+        QuadCell {
+            faces: [fa, fb],
+            diag_edge: diag_eid,
+            outer_edges,
+            outer_edge_face: [fb, fb, fa, fa],
+        },
+        [u, w_b, v, w_a],
+    ))
+}
+
+/// Evaluates whether interior edge `eid` is geometrically the internal diagonal of a quad
+/// (for pre-triangulated STL/OBJ meshes without explicit quad metadata), returning a pairing score.
+fn score_geometric_quad_edge(mesh: &Mesh, eid: usize, flat_threshold_rad: f64) -> Option<f64> {
+    let edge = &mesh.edges()[eid];
+    let fa = edge.face_a;
+    let fb = edge.face_b?;
+    let dihedral = edge.dihedral_angle_rad.abs();
+    let max_curved_quad_rad = 24.0_f64.to_radians();
+    if dihedral > max_curved_quad_rad {
+        return None;
+    }
+    let is_flat = dihedral <= flat_threshold_rad;
+    if !is_flat && mesh.face_material_index(fa) != mesh.face_material_index(fb) {
+        return None;
+    }
+
+    let (_, [v0, v1, v2, v3]) = try_build_quad_cell(mesh, fa, fb, eid)?;
+    let na = mesh.face_normals()[fa];
+    let nb = mesh.face_normals()[fb];
+    if na.dot(nb) < 0.90 {
+        return None;
+    }
+    let avg_n = (na + nb).normalized()?;
+
+    let verts = mesh.vertices();
+    let p = [verts[v0], verts[v1], verts[v2], verts[v3]];
+    let s = [p[1] - p[0], p[2] - p[1], p[3] - p[2], p[0] - p[3]];
+
+    // Strictly convex quad in the mean tangent plane.
+    for i in 0..4 {
+        let next = (i + 1) % 4;
+        if s[i].cross(s[next]).dot(avg_n) <= 1e-10 {
+            return None;
+        }
+    }
+
+    let ang = [
+        corner_angle_3d(p[3], p[0], p[1])?, // at u (diagonal endpoint)
+        corner_angle_3d(p[0], p[1], p[2])?, // at w_b (opposite diagonal)
+        corner_angle_3d(p[1], p[2], p[3])?, // at v (diagonal endpoint)
+        corner_angle_3d(p[2], p[3], p[0])?, // at w_a (opposite diagonal)
+    ];
+
+    let (min_corner, max_corner) = if is_flat {
+        (20.0_f64.to_radians(), 160.0_f64.to_radians())
+    } else {
+        (35.0_f64.to_radians(), 145.0_f64.to_radians())
+    };
+    if ang.iter().any(|&a| a < min_corner || a > max_corner) {
+        return None;
+    }
+    // On a curved quad, the two corners facing the diagonal should be roughly right/obtuse (>= 62°).
+    if !is_flat && (ang[1] < 62.0_f64.to_radians() || ang[3] < 62.0_f64.to_radians()) {
+        return None;
+    }
+
+    let lengths = [s[0].length(), s[1].length(), s[2].length(), s[3].length()];
+    let avg_outer = 0.25 * (lengths[0] + lengths[1] + lengths[2] + lengths[3]);
+    let max_outer = lengths[0].max(lengths[1]).max(lengths[2]).max(lengths[3]);
+    if avg_outer <= 1e-9 {
+        return None;
+    }
+    let diag_ratio = edge.length / avg_outer;
+    // A true quad diagonal is strictly longer than the average perimeter edge (sqrt(2) ≈ 1.41 for squares,
+    // > 1.12 for tapered quads), whereas shared edges between adjacent quads in a grid have ratio < 1.0.
+    if diag_ratio < 1.08 {
+        return None;
+    }
+    if !is_flat && edge.length < max_outer * 0.96 {
+        return None;
+    }
+
+    let d0 = s[0].normalized()?;
+    let d1 = s[1].normalized()?;
+    let d2 = s[2].normalized()?;
+    let d3 = s[3].normalized()?;
+    let par02 = d0.dot(-d2);
+    let par13 = d1.dot(-d3);
+    if !is_flat && (par02 < 0.55 || par13 < 0.55) {
+        return None;
+    }
+
+    let flatness_score = if is_flat {
+        200.0
+    } else {
+        (1.0 - dihedral / max_curved_quad_rad) * 80.0
+    };
+    let right = std::f64::consts::FRAC_PI_2;
+    let angle_dev = (ang[0] - right).abs()
+        + (ang[1] - right).abs()
+        + (ang[2] - right).abs()
+        + (ang[3] - right).abs();
+
+    Some(
+        flatness_score
+            + (par02 + par13) * 30.0
+            + (diag_ratio - 1.0).min(1.0) * 45.0
+            - angle_dev * 35.0,
+    )
+}
+
+/// Builds logical quad topology from explicit OBJ quad pairs first, then detects remaining quads
+/// geometrically (handling warped curved quads on organic meshes and pre-triangulated STL/OBJs).
+fn build_quad_topology(
     mesh: &Mesh,
     forced_cuts: &BTreeSet<usize>,
     flat_threshold_rad: f64,
-) -> Vec<usize> {
+) -> QuadTopology {
     let n = mesh.faces().len();
-    let mut parent: Vec<usize> = (0..n).collect();
+    let mut quads: Vec<QuadCell> = Vec::new();
+    let mut face_to_quad: Vec<Option<usize>> = vec![None; n];
 
+    // Phase 1: Preserve explicit quad pairs from quad-polygon import (e.g. OBJ `f v0 v1 v2 v3`).
+    let max_explicit_diag_rad = 45.0_f64.to_radians();
+    for &[fa, fb] in mesh.quad_pairs() {
+        if fa >= n || fb >= n || face_to_quad[fa].is_some() || face_to_quad[fb].is_some() {
+            continue;
+        }
+        let Some(edges_a) = mesh.face_edges(fa) else {
+            continue;
+        };
+        let Some(diag_eid) = edges_a
+            .into_iter()
+            .find(|&eid| mesh.edges()[eid].other_face(fa) == Some(fb))
+        else {
+            continue;
+        };
+        if forced_cuts.contains(&diag_eid)
+            || mesh.edges()[diag_eid].dihedral_angle_rad.abs() > max_explicit_diag_rad
+        {
+            continue;
+        }
+        if let Some((cell, _)) = try_build_quad_cell(mesh, fa, fb, diag_eid) {
+            let qid = quads.len();
+            face_to_quad[fa] = Some(qid);
+            face_to_quad[fb] = Some(qid);
+            quads.push(cell);
+        }
+    }
+
+    // Phase 2: Geometric quad-pairing fallback for unpaired triangles (STL / triangulated OBJ).
+    let mut candidates: Vec<(f64, usize)> = Vec::new();
+    for (eid, edge) in mesh.edges().iter().enumerate() {
+        if forced_cuts.contains(&eid) {
+            continue;
+        }
+        let Some(fb) = edge.face_b else {
+            continue;
+        };
+        if face_to_quad[edge.face_a].is_some() || face_to_quad[fb].is_some() {
+            continue;
+        }
+        if let Some(score) = score_geometric_quad_edge(mesh, eid, flat_threshold_rad) {
+            candidates.push((score, eid));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (_, eid) in candidates {
+        let edge = &mesh.edges()[eid];
+        let Some(fb) = edge.face_b else {
+            continue;
+        };
+        let fa = edge.face_a;
+        if face_to_quad[fa].is_some() || face_to_quad[fb].is_some() {
+            continue;
+        }
+        if let Some((cell, _)) = try_build_quad_cell(mesh, fa, fb, eid) {
+            let qid = quads.len();
+            face_to_quad[fa] = Some(qid);
+            face_to_quad[fb] = Some(qid);
+            quads.push(cell);
+        }
+    }
+
+    // Phase 3: Logical cell IDs — each quad is one atomic cell; non-quad coplanar n-gons
+    // (such as flat polar caps) still merge across flat interior edges.
+    let mut parent: Vec<usize> = (0..n).collect();
     let find = |parent: &mut [usize], mut x: usize| -> usize {
         while parent[x] != x {
             parent[x] = parent[parent[x]];
@@ -532,24 +800,37 @@ fn build_flat_cells(
         }
         x
     };
+    let union = |parent: &mut [usize], a: usize, b: usize| {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            parent[hi] = lo;
+        }
+    };
 
+    for q in &quads {
+        union(&mut parent, q.faces[0], q.faces[1]);
+    }
     for (eid, edge) in mesh.edges().iter().enumerate() {
         if forced_cuts.contains(&eid) {
             continue;
         }
         if let Some(fb) = edge.face_b
+            && face_to_quad[edge.face_a].is_none()
+            && face_to_quad[fb].is_none()
             && edge.dihedral_angle_rad.abs() <= flat_threshold_rad
         {
-            let ra = find(&mut parent, edge.face_a);
-            let rb = find(&mut parent, fb);
-            if ra != rb {
-                let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
-                parent[hi] = lo;
-            }
+            union(&mut parent, edge.face_a, fb);
         }
     }
 
-    (0..n).map(|i| find(&mut parent, i)).collect()
+    let cell_of = (0..n).map(|i| find(&mut parent, i)).collect();
+    QuadTopology {
+        quads,
+        face_to_quad,
+        cell_of,
+    }
 }
 
 fn face_centroid_3d(mesh: &Mesh, face_id: usize) -> foldcraft_math::Vec3 {
@@ -760,9 +1041,9 @@ struct RawIsland {
     joined: BTreeSet<usize>,
 }
 
-/// Full unfolding pipeline: spanning-tree or parallel strip/ring projection, singleton orphan
-/// elimination, optional horizontal auto-alignment, gluing-locality ordering, glue flap
-/// generation, sequential cut-pair numbering, and adjacency-clustered multi-page packing.
+/// Full unfolding pipeline: spanning-tree or parallel linear quad-strip/ring projection,
+/// singleton orphan elimination, optional horizontal auto-alignment, gluing-locality ordering,
+/// glue flap generation, sequential cut-pair numbering, and adjacency-clustered multi-page packing.
 #[allow(clippy::too_many_lines)]
 pub fn unfold_mesh_full(
     mesh: &Mesh,
@@ -773,11 +1054,12 @@ pub fn unfold_mesh_full(
 ) -> UnfoldedPattern {
     let face_count = mesh.faces().len();
     let flat_threshold_rad = config.flat_angle_threshold_deg.to_radians();
-    let cell_of = build_flat_cells(mesh, forced_cuts, flat_threshold_rad);
+    let topo = build_quad_topology(mesh, forced_cuts, flat_threshold_rad);
+    let cell_of = &topo.cell_of;
     let ring_bands = config
         .strategy
         .ring_axis()
-        .map_or_else(Vec::new, |axis| build_ring_bands(mesh, &cell_of, axis));
+        .map_or_else(Vec::new, |axis| build_ring_bands(mesh, cell_of, axis));
 
     let mut visited = vec![false; face_count];
     let mut joined_edges = BTreeSet::new();
@@ -819,17 +1101,90 @@ pub fn unfold_mesh_full(
     }
 
     if config.strategy.is_strip_like() {
-        // Coherent parallel wavefront seeding: seed each new strip right beside the previous strip
-        // so ribbons peel off the 3D surface side-by-side without criss-crossing or stranding tiles.
         let mut last_island_faces: Vec<usize> = Vec::new();
         let mut last_tangent: Option<foldcraft_math::Vec3> = None;
 
+        // 1. Honor any explicit user `preferred_joins` seeds first so manual joins are never overridden.
+        if !preferred_faces.is_empty() {
+            for &seed_face in &seed_order {
+                if visited[seed_face] || !preferred_faces.contains(&seed_face) {
+                    continue;
+                }
+                if let Some(raw) = grow_raw_island(
+                    seed_face,
+                    mesh,
+                    config,
+                    forced_cuts,
+                    preferred_joins,
+                    flat_threshold_rad,
+                    cell_of,
+                    &ring_bands,
+                    last_tangent,
+                    &mut visited,
+                    &mut joined_edges,
+                ) {
+                    last_island_faces = raw.faces.iter().map(|f| f.face_id).collect();
+                    if let Some(t) = compute_island_3d_tangent(mesh, &raw.faces) {
+                        last_tangent = Some(t);
+                    }
+                    raw_islands.push(raw);
+                }
+            }
+        }
+
+        // 2. Linear Quad-Strip Wavefront Phase: trace true quad-to-quad strips crossing exact
+        //    opposite quad edges bidirectionally, sweeping adjacent strips in parallel columns.
+        if !topo.quads.is_empty() {
+            let mut wavefront: Vec<QuadWavefrontEntry> = Vec::new();
+            while let Some((seed_qid, parallel_axis_hint, ref_side_edges, tangent_hint)) =
+                next_quad_strip_seed(
+                    mesh,
+                    &topo,
+                    &visited,
+                    &seed_order,
+                    &ring_bands,
+                    config.strategy.ring_axis(),
+                    &mut wavefront,
+                    last_tangent,
+                    forced_cuts,
+                )
+            {
+                if let Some(outcome) = grow_quad_strip(
+                    seed_qid,
+                    parallel_axis_hint,
+                    ref_side_edges.as_ref(),
+                    tangent_hint,
+                    mesh,
+                    &topo,
+                    config,
+                    forced_cuts,
+                    preferred_joins,
+                    &mut visited,
+                    &mut joined_edges,
+                ) {
+                    last_island_faces = outcome.raw.faces.iter().map(|f| f.face_id).collect();
+                    if let Some(t) = outcome.tangent_3d {
+                        last_tangent = Some(t);
+                    }
+                    if !outcome.side_edges.is_empty() {
+                        wavefront.push(QuadWavefrontEntry {
+                            side_edges: outcome.side_edges,
+                            tangent_3d: outcome.tangent_3d,
+                        });
+                    }
+                    raw_islands.push(outcome.raw);
+                }
+            }
+        }
+
+        // 3. Triangle Strip Fallback Phase: handle any remaining non-quad triangles (poles,
+        //    extraordinary vertices, or pure-triangle meshes like icosahedra).
         while let Some((seed_face, tangent_hint)) = next_strip_seed(
             mesh,
             &visited,
             &seed_order,
             &preferred_faces,
-            &cell_of,
+            cell_of,
             &ring_bands,
             config.strategy.ring_axis(),
             &last_island_faces,
@@ -843,7 +1198,7 @@ pub fn unfold_mesh_full(
                 forced_cuts,
                 preferred_joins,
                 flat_threshold_rad,
-                &cell_of,
+                cell_of,
                 &ring_bands,
                 tangent_hint,
                 &mut visited,
@@ -857,14 +1212,14 @@ pub fn unfold_mesh_full(
             }
         }
 
-        // Multi-stage orphan elimination: absorb single-cell tiles onto adjacent strips without kinks.
+        // 4. Multi-stage orphan elimination: absorb single-cell tiles onto adjacent strips without kinks.
         eliminate_singleton_islands(
             &mut raw_islands,
             mesh,
             config,
             forced_cuts,
             preferred_joins,
-            &cell_of,
+            cell_of,
             &mut joined_edges,
         );
     } else {
@@ -879,7 +1234,7 @@ pub fn unfold_mesh_full(
                 forced_cuts,
                 preferred_joins,
                 flat_threshold_rad,
-                &cell_of,
+                cell_of,
                 &ring_bands,
                 None,
                 &mut visited,
@@ -1081,6 +1436,741 @@ fn strip_page_length_cap_mm(config: &UnfoldConfig) -> f64 {
         0.0
     };
     (usable_w.max(usable_h) - flap_pad).max(40.0) * 0.96
+}
+
+/// Computes the printable short-side cap (mm) so linear strips always fit across one page width.
+fn strip_page_short_cap_mm(config: &UnfoldConfig) -> f64 {
+    let usable_w = (config.page_width_mm - 2.0 * config.page_margin_mm).max(40.0);
+    let usable_h = (config.page_height_mm - 2.0 * config.page_margin_mm).max(40.0);
+    let flap_pad = if config.flaps.enabled {
+        2.0 * config.flaps.width_mm
+    } else {
+        0.0
+    };
+    (usable_w.min(usable_h) - flap_pad).max(30.0) * 0.96
+}
+
+#[derive(Debug, Clone)]
+struct QuadWavefrontEntry {
+    side_edges: BTreeSet<usize>,
+    tangent_3d: Option<foldcraft_math::Vec3>,
+}
+
+struct QuadStripOutcome {
+    raw: RawIsland,
+    side_edges: BTreeSet<usize>,
+    tangent_3d: Option<foldcraft_math::Vec3>,
+}
+
+struct QuadStripCandidate {
+    raw: RawIsland,
+    quad_count: usize,
+    side_edges: BTreeSet<usize>,
+    avg_step_bend_rad: f64,
+    max_step_bend_rad: f64,
+    long_extent_mm: f64,
+    short_extent_mm: f64,
+    preferred_hits: usize,
+    tangent_3d: Option<foldcraft_math::Vec3>,
+}
+
+fn quad_centroid_3d(mesh: &Mesh, q: &QuadCell) -> foldcraft_math::Vec3 {
+    (face_centroid_3d(mesh, q.faces[0]) + face_centroid_3d(mesh, q.faces[1])) * 0.5
+}
+
+fn quad_area(mesh: &Mesh, q: &QuadCell) -> f64 {
+    face_area(mesh, q.faces[0]) + face_area(mesh, q.faces[1])
+}
+
+fn is_quad_unvisited(q: &QuadCell, visited: &[bool]) -> bool {
+    !visited[q.faces[0]] && !visited[q.faces[1]]
+}
+
+fn is_quad_ring_boundary_edge(
+    mesh: &Mesh,
+    edge_id: usize,
+    from_q: &QuadCell,
+    to_q: &QuadCell,
+    axis: foldcraft_math::Vec3,
+) -> bool {
+    let edge = &mesh.edges()[edge_id];
+    let verts = mesh.vertices();
+    let Some(edge_dir) = (verts[edge.v1] - verts[edge.v0]).normalized() else {
+        return false;
+    };
+    let Some(step_dir) = (quad_centroid_3d(mesh, to_q) - quad_centroid_3d(mesh, from_q)).normalized()
+    else {
+        return false;
+    };
+    edge_dir.dot(axis).abs() < 0.35 && step_dir.dot(axis).abs() > 0.50
+}
+
+fn edge_midpoint_2d(
+    mesh: &Mesh,
+    face_id: usize,
+    tri_2d: [Vec2; 3],
+    edge_id: usize,
+) -> Option<Vec2> {
+    let (_, _, u2, v2) =
+        find_directed_edge_in_face(mesh, face_id, mesh.faces()[face_id], tri_2d, edge_id)?;
+    Some(Vec2::new(f64::midpoint(u2.x, v2.x), f64::midpoint(u2.y, v2.y)))
+}
+
+fn unfold_face_across_edge(
+    mesh: &Mesh,
+    parent_face: usize,
+    parent_2d: [Vec2; 3],
+    child_face: usize,
+    edge_id: usize,
+    scale: f64,
+) -> Option<[Vec2; 3]> {
+    let (u_idx, v_idx, u2, v2) = find_directed_edge_in_face(
+        mesh,
+        parent_face,
+        mesh.faces()[parent_face],
+        parent_2d,
+        edge_id,
+    )?;
+    let w_idx = mesh.opposite_vertex(child_face, u_idx, v_idx)?;
+    let verts = mesh.vertices();
+    let w2 = unfold_adjacent_triangle(
+        verts[u_idx] * scale,
+        verts[v_idx] * scale,
+        verts[w_idx] * scale,
+        u2,
+        v2,
+    )?;
+    let child_tri = mesh.faces()[child_face];
+    let mut child_2d = [Vec2::ZERO; 3];
+    for (slot, &vid) in child_tri.iter().enumerate() {
+        child_2d[slot] = if vid == u_idx {
+            u2
+        } else if vid == v_idx {
+            v2
+        } else {
+            w2
+        };
+    }
+    Some(child_2d)
+}
+
+/// Counts how many unvisited neighboring quads exist directly along `axis` (`0` or `1`) of `qid`.
+fn quad_axis_unvisited_degree(
+    mesh: &Mesh,
+    topo: &QuadTopology,
+    qid: usize,
+    axis: usize,
+    visited: &[bool],
+    forced_cuts: &BTreeSet<usize>,
+    ring_axis: Option<foldcraft_math::Vec3>,
+) -> usize {
+    let q = &topo.quads[qid];
+    let mut deg = 0usize;
+    for slot in [axis, axis + 2] {
+        let eid = q.outer_edges[slot];
+        if forced_cuts.contains(&eid) {
+            continue;
+        }
+        let parent_f = q.outer_edge_face[slot];
+        let Some(other_f) = mesh.edges()[eid].other_face(parent_f) else {
+            continue;
+        };
+        let Some(next_qid) = topo.face_to_quad[other_f] else {
+            continue;
+        };
+        if next_qid == qid {
+            continue;
+        }
+        let next_q = &topo.quads[next_qid];
+        if !is_quad_unvisited(next_q, visited) {
+            continue;
+        }
+        if let Some(ra) = ring_axis
+            && is_quad_ring_boundary_edge(mesh, eid, q, next_q, ra)
+        {
+            continue;
+        }
+        deg += 1;
+    }
+    deg
+}
+
+/// Selects the next unvisited quad seed using a stack-based parallel wavefront over previously
+/// completed strips' side edges so consecutive quad-strips peel off cleanly side-by-side.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn next_quad_strip_seed(
+    mesh: &Mesh,
+    topo: &QuadTopology,
+    visited: &[bool],
+    seed_order: &[usize],
+    ring_bands: &[usize],
+    ring_axis: Option<foldcraft_math::Vec3>,
+    wavefront: &mut Vec<QuadWavefrontEntry>,
+    last_tangent: Option<foldcraft_math::Vec3>,
+    forced_cuts: &BTreeSet<usize>,
+) -> Option<(usize, Option<usize>, Option<BTreeSet<usize>>, Option<foldcraft_math::Vec3>)> {
+    let min_band = ring_axis.and_then(|_| {
+        topo.quads
+            .iter()
+            .filter(|q| is_quad_unvisited(q, visited))
+            .filter_map(|q| ring_bands.get(q.faces[0]).copied())
+            .min()
+    });
+
+    // 1. Walk wavefront from most recent strip backward so we sweep parallel columns cleanly
+    //    and backtrack immediately when hitting a mesh boundary instead of jumping randomly.
+    let mut idx = wavefront.len();
+    while idx > 0 {
+        idx -= 1;
+        let mut best: Option<(usize, usize, usize, f64)> = None; // (qid, parallel_axis, deg, area)
+        let mut any_unvisited_anywhere = false;
+
+        for &side_eid in &wavefront[idx].side_edges {
+            if forced_cuts.contains(&side_eid) {
+                continue;
+            }
+            let edge = &mesh.edges()[side_eid];
+            for cand_f in [Some(edge.face_a), edge.face_b].into_iter().flatten() {
+                let Some(cand_qid) = topo.face_to_quad[cand_f] else {
+                    continue;
+                };
+                let cand_q = &topo.quads[cand_qid];
+                if !is_quad_unvisited(cand_q, visited) {
+                    continue;
+                }
+                any_unvisited_anywhere = true;
+                if let Some(band) = min_band
+                    && ring_bands.get(cand_q.faces[0]).copied() != Some(band)
+                {
+                    continue;
+                }
+                let Some(side_slot) = cand_q.slot_of_edge(side_eid) else {
+                    continue;
+                };
+                let parallel_axis = (side_slot + 1) % 2;
+                let deg = quad_axis_unvisited_degree(
+                    mesh,
+                    topo,
+                    cand_qid,
+                    parallel_axis,
+                    visited,
+                    forced_cuts,
+                    ring_axis,
+                );
+                let area = quad_area(mesh, cand_q);
+                let rank = |d: usize| match d {
+                    1 => 0, // Strip endpoint: cleanest full-length sweep without mid-strip splitting
+                    2 => 1,
+                    _ => 2,
+                };
+                let better = match best {
+                    None => true,
+                    Some((_, _, b_deg, b_area)) => {
+                        let rn = rank(deg);
+                        let ro = rank(b_deg);
+                        rn < ro || (rn == ro && area > b_area + 1e-6)
+                    }
+                };
+                if better {
+                    best = Some((cand_qid, parallel_axis, deg, area));
+                }
+            }
+        }
+
+        if let Some((qid, par_axis, _, _)) = best {
+            let entry = &wavefront[idx];
+            return Some((
+                qid,
+                Some(par_axis),
+                Some(entry.side_edges.clone()),
+                entry.tangent_3d.or(last_tangent),
+            ));
+        }
+        if !any_unvisited_anywhere {
+            wavefront.remove(idx);
+        }
+    }
+
+    // 2. Fallback: start a new region from the next unvisited quad in canonical `seed_order`.
+    if let Some(band) = min_band {
+        for &fid in seed_order {
+            if let Some(qid) = topo.face_to_quad[fid]
+                && is_quad_unvisited(&topo.quads[qid], visited)
+                && ring_bands.get(fid).copied() == Some(band)
+            {
+                return Some((qid, None, None, last_tangent));
+            }
+        }
+    }
+
+    for &fid in seed_order {
+        if let Some(qid) = topo.face_to_quad[fid]
+            && is_quad_unvisited(&topo.quads[qid], visited)
+        {
+            return Some((qid, None, None, last_tangent));
+        }
+    }
+    None
+}
+
+/// Dry-runs unfolding a linear quad-strip starting from `seed_qid` along `axis` (`0` or `1`),
+/// extending bidirectionally (forward to limit/boundary first, then backward) across exact
+/// opposite quad edges while enforcing bend limits, page bounds, and strict 2D non-overlap.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn simulate_quad_strip(
+    seed_qid: usize,
+    axis: usize,
+    mesh: &Mesh,
+    topo: &QuadTopology,
+    config: &UnfoldConfig,
+    forced_cuts: &BTreeSet<usize>,
+    preferred_joins: &BTreeSet<usize>,
+    visited: &[bool],
+) -> Option<QuadStripCandidate> {
+    let scale = config.scale;
+    let eps = config.overlap_epsilon_mm;
+    let ring_axis = config.strategy.ring_axis();
+    let long_cap_mm = strip_page_length_cap_mm(config);
+    let short_cap_mm = strip_page_short_cap_mm(config);
+
+    let max_bend_cos = config
+        .strip_max_bend_deg
+        .clamp(0.0, 180.0)
+        .to_radians()
+        .cos()
+        - 1e-4;
+    let global_max_deg = if config.strip_max_bend_deg <= 20.0 {
+        config.strip_max_bend_deg
+    } else {
+        (config.strip_max_bend_deg * 3.6).min(100.0)
+    };
+    let global_bend_cos = global_max_deg.clamp(0.0, 180.0).to_radians().cos() - 1e-4;
+
+    let seed_q = &topo.quads[seed_qid];
+    let f0 = seed_q.faces[0];
+    let f1 = seed_q.faces[1];
+    let [p0, p1, p2] = mesh.face_positions(f0)?;
+    let tri0_2d = place_root_triangle(p0 * scale, p1 * scale, p2 * scale)?;
+    let tri1_2d = unfold_face_across_edge(mesh, f0, tri0_2d, f1, seed_q.diag_edge, scale)?;
+    if triangles_strictly_overlap(tri0_2d, tri1_2d, eps) {
+        return None;
+    }
+
+    let mut island_faces: Vec<UnfoldedFace> = vec![
+        UnfoldedFace {
+            face_id: f0,
+            vertices_2d: tri0_2d,
+            material_id: mesh.face_material_index(f0),
+            uvs: mesh.face_uvs(f0),
+        },
+        UnfoldedFace {
+            face_id: f1,
+            vertices_2d: tri1_2d,
+            material_id: mesh.face_material_index(f1),
+            uvs: mesh.face_uvs(f1),
+        },
+    ];
+    let mut island_face_bboxes: Vec<BBox2> = vec![tri_bbox_2d(tri0_2d), tri_bbox_2d(tri1_2d)];
+    let mut face_to_idx: HashMap<usize, usize> = HashMap::new();
+    face_to_idx.insert(f0, 0);
+    face_to_idx.insert(f1, 1);
+
+    let mut joined: BTreeSet<usize> = BTreeSet::new();
+    joined.insert(seed_q.diag_edge);
+
+    let mut local_used_quads: BTreeSet<usize> = BTreeSet::new();
+    local_used_quads.insert(seed_qid);
+
+    let mut side_edges: BTreeSet<usize> = BTreeSet::new();
+    side_edges.insert(seed_q.outer_edges[(axis + 1) % 4]);
+    side_edges.insert(seed_q.outer_edges[(axis + 3) % 4]);
+
+    let fwd_face = seed_q.outer_edge_face[axis];
+    let bwd_face = seed_q.outer_edge_face[axis + 2];
+    let front_mid = edge_midpoint_2d(
+        mesh,
+        fwd_face,
+        island_faces[face_to_idx[&fwd_face]].vertices_2d,
+        seed_q.outer_edges[axis],
+    )?;
+    let back_mid = edge_midpoint_2d(
+        mesh,
+        bwd_face,
+        island_faces[face_to_idx[&bwd_face]].vertices_2d,
+        seed_q.outer_edges[axis + 2],
+    )?;
+    let strip_axis_fwd = (front_mid - back_mid).normalized()?;
+    let strip_perp = Vec2::new(-strip_axis_fwd.y, strip_axis_fwd.x);
+
+    let mut min_long = f64::INFINITY;
+    let mut max_long = f64::NEG_INFINITY;
+    let mut min_short = f64::INFINITY;
+    let mut max_short = f64::NEG_INFINITY;
+    for f in &island_faces {
+        for &pt in &f.vertices_2d {
+            let pl = pt.dot(strip_axis_fwd);
+            let ps = pt.dot(strip_perp);
+            min_long = min_long.min(pl);
+            max_long = max_long.max(pl);
+            min_short = min_short.min(ps);
+            max_short = max_short.max(ps);
+        }
+    }
+
+    let mut forward_quads: Vec<usize> = Vec::new();
+    let mut backward_quads: Vec<usize> = Vec::new();
+    let mut sum_bend_rad = 0.0_f64;
+    let mut max_bend_rad = 0.0_f64;
+    let mut bend_steps = 0usize;
+    let mut preferred_hits = 0usize;
+
+    // Grow forward (dir = 0: exit through `axis`) then backward (dir = 1: exit through `axis + 2`).
+    for dir_idx in 0..2 {
+        let mut cur_qid = seed_qid;
+        let mut exit_slot = if dir_idx == 0 { axis } else { axis + 2 };
+        let expected_global_dir = if dir_idx == 0 {
+            strip_axis_fwd
+        } else {
+            -strip_axis_fwd
+        };
+        let mut prev_dir = expected_global_dir;
+
+        loop {
+            let cur_q = &topo.quads[cur_qid];
+            let cross_eid = cur_q.outer_edges[exit_slot];
+            if forced_cuts.contains(&cross_eid) {
+                break;
+            }
+            let parent_face = cur_q.outer_edge_face[exit_slot];
+            let Some(next_entry_face) = mesh.edges()[cross_eid].other_face(parent_face) else {
+                break;
+            };
+            let Some(next_qid) = topo.face_to_quad[next_entry_face] else {
+                break;
+            };
+            if local_used_quads.contains(&next_qid) {
+                break;
+            }
+            let next_q = &topo.quads[next_qid];
+            if !is_quad_unvisited(next_q, visited) {
+                break;
+            }
+            let is_user_join = preferred_joins.contains(&cross_eid);
+            if !is_user_join
+                && let Some(ra) = ring_axis
+                && is_quad_ring_boundary_edge(mesh, cross_eid, cur_q, next_q, ra)
+            {
+                break;
+            }
+
+            let Some(in_slot) = next_q.slot_of_edge(cross_eid) else {
+                break;
+            };
+            let out_slot = (in_slot + 2) % 4;
+            let next_other_face = if next_entry_face == next_q.faces[0] {
+                next_q.faces[1]
+            } else {
+                next_q.faces[0]
+            };
+
+            let Some(&parent_idx) = face_to_idx.get(&parent_face) else {
+                break;
+            };
+            let parent_2d = island_faces[parent_idx].vertices_2d;
+            let Some(entry_tri_2d) = unfold_face_across_edge(
+                mesh,
+                parent_face,
+                parent_2d,
+                next_entry_face,
+                cross_eid,
+                scale,
+            ) else {
+                break;
+            };
+            let Some(other_tri_2d) = unfold_face_across_edge(
+                mesh,
+                next_entry_face,
+                entry_tri_2d,
+                next_other_face,
+                next_q.diag_edge,
+                scale,
+            ) else {
+                break;
+            };
+            if triangles_strictly_overlap(entry_tri_2d, other_tri_2d, eps) {
+                break;
+            }
+
+            // Compute exact midpoint-to-midpoint 2D spine direction across `next_q`.
+            let Some(in_mid) = edge_midpoint_2d(mesh, next_entry_face, entry_tri_2d, cross_eid)
+            else {
+                break;
+            };
+            let out_face = next_q.outer_edge_face[out_slot];
+            let out_tri_2d = if out_face == next_entry_face {
+                entry_tri_2d
+            } else {
+                other_tri_2d
+            };
+            let Some(out_mid) =
+                edge_midpoint_2d(mesh, out_face, out_tri_2d, next_q.outer_edges[out_slot])
+            else {
+                break;
+            };
+            let Some(next_dir) = (out_mid - in_mid).normalized() else {
+                break;
+            };
+
+            let step_dot = next_dir.dot(prev_dir).clamp(-1.0, 1.0);
+            let global_dot = next_dir.dot(expected_global_dir).clamp(-1.0, 1.0);
+            if !is_user_join && (step_dot < max_bend_cos || global_dot < global_bend_cos) {
+                break;
+            }
+
+            // Check oriented page bounds along the strip axis so strips fit cleanly on one sheet.
+            let mut next_min_l = min_long;
+            let mut next_max_l = max_long;
+            let mut next_min_s = min_short;
+            let mut next_max_s = max_short;
+            for pt in entry_tri_2d.into_iter().chain(other_tri_2d) {
+                let pl = pt.dot(strip_axis_fwd);
+                let ps = pt.dot(strip_perp);
+                next_min_l = next_min_l.min(pl);
+                next_max_l = next_max_l.max(pl);
+                next_min_s = next_min_s.min(ps);
+                next_max_s = next_max_s.max(ps);
+            }
+            if !is_user_join
+                && (next_max_l - next_min_l > long_cap_mm
+                    || next_max_s - next_min_s > short_cap_mm)
+            {
+                break;
+            }
+
+            // Strict 2D non-overlap check for both halves of `next_q` against existing strip faces.
+            let bb_entry = tri_bbox_2d(entry_tri_2d);
+            let bb_other = tri_bbox_2d(other_tri_2d);
+            let overlaps = island_faces
+                .iter()
+                .zip(island_face_bboxes.iter())
+                .any(|(existing, bb)| {
+                    (bb.intersects(bb_entry, eps)
+                        && triangles_strictly_overlap(existing.vertices_2d, entry_tri_2d, eps))
+                        || (bb.intersects(bb_other, eps)
+                            && triangles_strictly_overlap(existing.vertices_2d, other_tri_2d, eps))
+                });
+            if overlaps {
+                break;
+            }
+
+            // Commit `next_q` to this candidate strip.
+            let idx_entry = island_faces.len();
+            island_faces.push(UnfoldedFace {
+                face_id: next_entry_face,
+                vertices_2d: entry_tri_2d,
+                material_id: mesh.face_material_index(next_entry_face),
+                uvs: mesh.face_uvs(next_entry_face),
+            });
+            island_face_bboxes.push(bb_entry);
+            face_to_idx.insert(next_entry_face, idx_entry);
+
+            let idx_other = island_faces.len();
+            island_faces.push(UnfoldedFace {
+                face_id: next_other_face,
+                vertices_2d: other_tri_2d,
+                material_id: mesh.face_material_index(next_other_face),
+                uvs: mesh.face_uvs(next_other_face),
+            });
+            island_face_bboxes.push(bb_other);
+            face_to_idx.insert(next_other_face, idx_other);
+
+            joined.insert(cross_eid);
+            joined.insert(next_q.diag_edge);
+            side_edges.insert(next_q.outer_edges[(in_slot + 1) % 4]);
+            side_edges.insert(next_q.outer_edges[(in_slot + 3) % 4]);
+
+            min_long = next_min_l;
+            max_long = next_max_l;
+            min_short = next_min_s;
+            max_short = next_max_s;
+
+            let step_bend = step_dot.acos();
+            sum_bend_rad += step_bend;
+            max_bend_rad = max_bend_rad.max(step_bend);
+            bend_steps += 1;
+            if is_user_join {
+                preferred_hits += 1;
+            }
+
+            local_used_quads.insert(next_qid);
+            if dir_idx == 0 {
+                forward_quads.push(next_qid);
+            } else {
+                backward_quads.push(next_qid);
+            }
+            cur_qid = next_qid;
+            exit_slot = out_slot;
+            prev_dir = next_dir;
+        }
+    }
+
+    let first_qid = backward_quads.last().copied().unwrap_or(seed_qid);
+    let last_qid = forward_quads.last().copied().unwrap_or(seed_qid);
+    let tangent_3d = if first_qid == last_qid {
+        None
+    } else {
+        (quad_centroid_3d(mesh, &topo.quads[last_qid])
+            - quad_centroid_3d(mesh, &topo.quads[first_qid]))
+        .normalized()
+    };
+
+    let (long_extent_mm, short_extent_mm) = raw_faces_aligned_extents(&island_faces);
+    let avg_step_bend_rad = if bend_steps > 0 {
+        sum_bend_rad / (bend_steps as f64)
+    } else {
+        0.0
+    };
+
+    Some(QuadStripCandidate {
+        raw: RawIsland {
+            faces: island_faces,
+            joined,
+        },
+        quad_count: local_used_quads.len(),
+        side_edges,
+        avg_step_bend_rad,
+        max_step_bend_rad: max_bend_rad,
+        long_extent_mm,
+        short_extent_mm,
+        preferred_hits,
+        tangent_3d,
+    })
+}
+
+fn score_quad_strip_candidate(
+    cand: &QuadStripCandidate,
+    axis: usize,
+    parallel_axis_hint: Option<usize>,
+    ref_side_edges: Option<&BTreeSet<usize>>,
+    preferred_3d_tangent: Option<foldcraft_math::Vec3>,
+) -> f64 {
+    let n = cand.quad_count as f64;
+    let straightness = (1.0 - cand.avg_step_bend_rad / 0.60).clamp(0.25, 1.0);
+    let aspect = (cand.long_extent_mm / cand.short_extent_mm.max(1.0)).min(14.0);
+    let dead_end_penalty = if cand.quad_count <= 1 { -50.0 } else { 0.0 };
+
+    // Parallel wavefront coherence: strong bonus when this candidate genuinely hugs the previous
+    // strip along >= 2 shared side edges (e.g. parallel columns on a carapace or along a leg),
+    // while allowing a much longer & straighter orthogonal strip (e.g. entering a leg) to win cleanly.
+    let shared_sides = ref_side_edges.map_or(0, |ref_edges| {
+        cand.side_edges
+            .iter()
+            .filter(|eid| ref_edges.contains(eid))
+            .count()
+    });
+    let parallel_bonus = if parallel_axis_hint == Some(axis) && cand.quad_count >= 2 {
+        if shared_sides >= 2 {
+            60.0 + (shared_sides.min(6) as f64) * 4.0
+        } else {
+            15.0
+        }
+    } else {
+        0.0
+    };
+
+    let tangent_bonus = match (preferred_3d_tangent, cand.tangent_3d) {
+        (Some(pref), Some(ct)) => ct.dot(pref).abs() * 20.0,
+        _ => 0.0,
+    };
+
+    (cand.preferred_hits as f64) * 1_000.0
+        + n.min(28.0) * 18.0 * straightness
+        + cand.long_extent_mm * 0.15
+        + aspect * 6.0
+        - cand.max_step_bend_rad * 25.0
+        + dead_end_penalty
+        + parallel_bonus
+        + tangent_bonus
+}
+
+/// Evaluates both orthogonal quad-strip axes at `seed_qid`, picks the longest/straightest
+/// wavefront-coherent linear quad-strip, and commits it to `visited` and `joined_edges`.
+#[allow(clippy::too_many_arguments)]
+fn grow_quad_strip(
+    seed_qid: usize,
+    parallel_axis_hint: Option<usize>,
+    ref_side_edges: Option<&BTreeSet<usize>>,
+    preferred_3d_tangent: Option<foldcraft_math::Vec3>,
+    mesh: &Mesh,
+    topo: &QuadTopology,
+    config: &UnfoldConfig,
+    forced_cuts: &BTreeSet<usize>,
+    preferred_joins: &BTreeSet<usize>,
+    visited: &mut [bool],
+    joined_edges: &mut BTreeSet<usize>,
+) -> Option<QuadStripOutcome> {
+    let cand0 = simulate_quad_strip(
+        seed_qid,
+        0,
+        mesh,
+        topo,
+        config,
+        forced_cuts,
+        preferred_joins,
+        visited,
+    );
+    let cand1 = simulate_quad_strip(
+        seed_qid,
+        1,
+        mesh,
+        topo,
+        config,
+        forced_cuts,
+        preferred_joins,
+        visited,
+    );
+
+    let winner = match (cand0, cand1) {
+        (Some(c0), Some(c1)) => {
+            let s0 = score_quad_strip_candidate(
+                &c0,
+                0,
+                parallel_axis_hint,
+                ref_side_edges,
+                preferred_3d_tangent,
+            );
+            let s1 = score_quad_strip_candidate(
+                &c1,
+                1,
+                parallel_axis_hint,
+                ref_side_edges,
+                preferred_3d_tangent,
+            );
+            if s0 >= s1 { c0 } else { c1 }
+        }
+        (Some(c0), None) => c0,
+        (None, Some(c1)) => c1,
+        (None, None) => {
+            // Degenerate seed quad: mark visited so the wavefront loop always terminates.
+            let q = &topo.quads[seed_qid];
+            visited[q.faces[0]] = true;
+            visited[q.faces[1]] = true;
+            return None;
+        }
+    };
+
+    for f in &winner.raw.faces {
+        visited[f.face_id] = true;
+    }
+    for &eid in &winner.raw.joined {
+        joined_edges.insert(eid);
+    }
+
+    Some(QuadStripOutcome {
+        raw: winner.raw,
+        side_edges: winner.side_edges,
+        tangent_3d: winner.tangent_3d,
+    })
 }
 
 fn tri_centroid_2d(tri: [Vec2; 3]) -> Vec2 {

@@ -1730,4 +1730,259 @@ mod tests {
             assert_eq!(restored, prev_owner);
         }
     }
+
+    /// Builds a curved, organically warped quad carapace shell (`cols` x `rows` non-planar quads)
+    /// where almost every quad diagonal has a non-zero dihedral angle (2°-14°), modeling a crab shell.
+    fn build_curved_quad_carapace(
+        cols: usize,
+        rows: usize,
+        with_explicit_quads: bool,
+    ) -> (crate::Mesh, Vec<[usize; 2]>) {
+        use foldcraft_math::Vec3;
+        let mut verts = Vec::new();
+        for r in 0..=rows {
+            let rv = (r as f64 / rows as f64) * 2.0 - 1.0; // -1..1
+            for c in 0..=cols {
+                let cu = (c as f64 / cols as f64) * 2.0 - 1.0; // -1..1
+                // Gently domed organic shell with slight saddle/twist so quads are non-planar
+                let px = cu * 48.0 * (1.0 - 0.14 * rv * rv);
+                let py = rv * 64.0 * (1.0 - 0.08 * cu * cu);
+                let pz = 22.0 * (1.0 - 0.55 * cu * cu - 0.45 * rv * rv)
+                    + 3.5 * (cu * 2.1).sin() * (rv * 1.8).cos();
+                verts.push(Vec3::new(px, py, pz));
+            }
+        }
+        let stride = cols + 1;
+        let mut faces = Vec::new();
+        let mut quad_pairs = Vec::new();
+        for r in 0..rows {
+            for c in 0..cols {
+                let v0 = r * stride + c;
+                let v1 = v0 + 1;
+                let v2 = (r + 1) * stride + c + 1;
+                let v3 = (r + 1) * stride + c;
+                let f0 = faces.len();
+                faces.push([v0, v1, v2]);
+                faces.push([v0, v2, v3]);
+                quad_pairs.push([f0, f0 + 1]);
+            }
+        }
+        let mesh = if with_explicit_quads {
+            crate::Mesh::from_indexed_with_materials_and_quads(
+                verts,
+                faces,
+                Vec::new(),
+                &[],
+                &[],
+                &quad_pairs,
+            )
+            .expect("valid explicit quad carapace")
+        } else {
+            crate::Mesh::from_indexed(verts, faces).expect("valid triangulated carapace")
+        };
+        (mesh, quad_pairs)
+    }
+
+    /// Builds a curved, tapering segmented tubular quad leg (`length_segs` x `radial_segs` quads)
+    /// modeling a crab leg with realistic 3D bends and radial taper.
+    fn build_bent_tubular_quad_leg(
+        length_segs: usize,
+        radial_segs: usize,
+        with_explicit_quads: bool,
+    ) -> (crate::Mesh, Vec<[usize; 2]>) {
+        use foldcraft_math::Vec3;
+        let mut verts = Vec::new();
+        for i in 0..=length_segs {
+            let t = i as f64 / length_segs as f64;
+            // Curved 3D leg centerline with a realistic arch/knee bend
+            let cx = t * 120.0;
+            let cy = 12.0 * (t * std::f64::consts::PI).sin();
+            let cz = 22.0 * (t * std::f64::consts::PI * 0.85).sin() - 18.0 * t * t;
+            let center = Vec3::new(cx, cy, cz);
+
+            let t_next = (t + 0.01).min(1.0);
+            let t_prev = (t - 0.01).max(0.0);
+            let p_at = |s: f64| {
+                Vec3::new(
+                    s * 120.0,
+                    12.0 * (s * std::f64::consts::PI).sin(),
+                    22.0 * (s * std::f64::consts::PI * 0.85).sin() - 18.0 * s * s,
+                )
+            };
+            let tangent = (p_at(t_next) - p_at(t_prev))
+                .normalized()
+                .expect("leg tangent");
+            let up = Vec3::new(0.0, 0.0, 1.0);
+            let side = tangent.cross(up).normalized().expect("leg side");
+            let binorm = side.cross(tangent).normalized().expect("leg binorm");
+
+            // Smooth taper from root radius 11mm to tip radius 6.5mm
+            let radius = 11.0 - 4.5 * t;
+            for j in 0..radial_segs {
+                let a = (j as f64 / radial_segs as f64) * std::f64::consts::TAU;
+                let offset = side * (radius * a.cos()) + binorm * (radius * a.sin());
+                verts.push(center + offset);
+            }
+        }
+        let mut faces = Vec::new();
+        let mut quad_pairs = Vec::new();
+        for i in 0..length_segs {
+            for j in 0..radial_segs {
+                let j_next = (j + 1) % radial_segs;
+                let v0 = i * radial_segs + j;
+                let v1 = i * radial_segs + j_next;
+                let v2 = (i + 1) * radial_segs + j_next;
+                let v3 = (i + 1) * radial_segs + j;
+                let f0 = faces.len();
+                faces.push([v0, v1, v2]);
+                faces.push([v0, v2, v3]);
+                quad_pairs.push([f0, f0 + 1]);
+            }
+        }
+        let mesh = if with_explicit_quads {
+            crate::Mesh::from_indexed_with_materials_and_quads(
+                verts,
+                faces,
+                Vec::new(),
+                &[],
+                &[],
+                &quad_pairs,
+            )
+            .expect("valid explicit quad leg")
+        } else {
+            crate::Mesh::from_indexed(verts, faces).expect("valid triangulated leg")
+        };
+        (mesh, quad_pairs)
+    }
+
+    #[test]
+    fn curved_organic_quad_carapace_unfolds_into_parallel_linear_quad_strips() {
+        for with_explicit_quads in [true, false] {
+            let mode_label = if with_explicit_quads {
+                "explicit OBJ quads"
+            } else {
+                "geometric STL fallback"
+            };
+
+            let (carapace, cap_quads) = build_curved_quad_carapace(6, 8, with_explicit_quads);
+            let mut engine = CommandEngine::default();
+            engine
+                .execute(Command::LoadMesh {
+                    name: "Carapace".to_string(),
+                    mesh: carapace.clone(),
+                })
+                .expect("load carapace");
+            let mut cfg = engine.document().config;
+            cfg.strategy = crate::UnfoldStrategy::Strips;
+            cfg.strip_max_bend_deg = 25.0;
+            cfg.auto_align_islands = true;
+            cfg.flaps.side_rule = crate::FlapSideRule::OneSideTop;
+            engine
+                .execute(Command::UpdateConfig(cfg))
+                .expect("unfold carapace");
+            assert_isometric_and_overlap_free(&carapace, engine.document());
+
+            let pat = engine.document().pattern.as_ref().expect("pat");
+            let mut owner_of = vec![usize::MAX; carapace.faces().len()];
+            for isl in &pat.islands {
+                for f in &isl.faces {
+                    owner_of[f.face_id] = isl.id;
+                }
+            }
+            let torn_quads = cap_quads
+                .iter()
+                .filter(|&&[fa, fb]| owner_of[fa] != owner_of[fb])
+                .count();
+            assert_eq!(
+                torn_quads, 0,
+                "carapace ({mode_label}) must never split a quad across strips (torn: {torn_quads})"
+            );
+            assert!(
+                pat.islands.len() <= 8,
+                "carapace ({mode_label}) should form <= 8 parallel linear quad-strips (got {}: {:?})",
+                pat.islands.len(),
+                pat.islands.iter().map(|i| i.faces.len() / 2).collect::<Vec<_>>()
+            );
+            assert!(
+                pat.islands.iter().all(|i| i.faces.len() >= 8),
+                "carapace ({mode_label}) strips should each span multiple quads (quad counts: {:?})",
+                pat.islands.iter().map(|i| i.faces.len() / 2).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn bent_tubular_quad_leg_unfolds_into_longitudinal_linear_quad_strips() {
+        for with_explicit_quads in [true, false] {
+            let mode_label = if with_explicit_quads {
+                "explicit OBJ quads"
+            } else {
+                "geometric STL fallback"
+            };
+
+            let (leg, leg_quads) = build_bent_tubular_quad_leg(8, 6, with_explicit_quads);
+            let mut engine = CommandEngine::default();
+            engine
+                .execute(Command::LoadMesh {
+                    name: "CrabLeg".to_string(),
+                    mesh: leg.clone(),
+                })
+                .expect("load leg");
+            let mut cfg = engine.document().config;
+            cfg.strategy = crate::UnfoldStrategy::Strips;
+            cfg.strip_max_bend_deg = 25.0;
+            cfg.auto_align_islands = true;
+            cfg.flaps.side_rule = crate::FlapSideRule::OneSideTop;
+            engine
+                .execute(Command::UpdateConfig(cfg))
+                .expect("unfold leg");
+            assert_isometric_and_overlap_free(&leg, engine.document());
+
+            let leg_pat = engine.document().pattern.as_ref().expect("leg pat");
+            let mut leg_owner = vec![usize::MAX; leg.faces().len()];
+            for isl in &leg_pat.islands {
+                for f in &isl.faces {
+                    leg_owner[f.face_id] = isl.id;
+                }
+            }
+            let leg_torn = leg_quads
+                .iter()
+                .filter(|&&[fa, fb]| leg_owner[fa] != leg_owner[fb])
+                .count();
+            assert_eq!(
+                leg_torn, 0,
+                "leg ({mode_label}) must never split a quad across strips (torn: {leg_torn})"
+            );
+            assert_eq!(
+                leg_pat.islands.len(),
+                6,
+                "bent 6-sided x 8-long tubular leg ({mode_label}) should unfold into 6 longitudinal linear quad-strips (got {}: quad counts {:?})",
+                leg_pat.islands.len(),
+                leg_pat
+                    .islands
+                    .iter()
+                    .map(|i| i.faces.len() / 2)
+                    .collect::<Vec<_>>()
+            );
+            for isl in &leg_pat.islands {
+                assert_eq!(
+                    isl.faces.len(),
+                    16,
+                    "each leg strip ({mode_label}) should span all 8 quads (16 tris), got {}",
+                    isl.faces.len()
+                );
+                let b = isl.faces_sheet_bbox();
+                let long_side = b.width().max(b.height());
+                let short_side = b.width().min(b.height()).max(1e-3);
+                assert!(
+                    long_side / short_side >= 3.0,
+                    "leg strip {} ({mode_label}) should be linear (aspect {:.2}, bbox {:.1}x{:.1}mm)",
+                    isl.id,
+                    long_side / short_side,
+                    b.width(),
+                    b.height()
+                );
+            }
+        }
+    }
 }

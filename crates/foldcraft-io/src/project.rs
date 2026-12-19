@@ -136,6 +136,9 @@ pub fn serialize_project(doc: &Document) -> String {
                 let _ = writeln!(out, "F {} {} {} {} 0", tri[0], tri[1], tri[2], mat_i);
             }
         }
+        for &[fa, fb] in mesh.quad_pairs() {
+            let _ = writeln!(out, "Q {fa} {fb}");
+        }
     }
 
     out
@@ -180,6 +183,7 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
     let mut faces: Vec<[usize; 3]> = Vec::new();
     let mut face_materials: Vec<Option<usize>> = Vec::new();
     let mut face_uvs: Vec<Option<[Vec2; 3]>> = Vec::new();
+    let mut quad_pairs: Vec<[usize; 2]> = Vec::new();
 
     for (idx, raw) in lines {
         let line_num = idx + 1;
@@ -334,6 +338,11 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
                 face_materials.push(mat_id);
                 face_uvs.push(uvs);
             }
+            "Q" => {
+                let fa = next_usize(&mut parts, line_num)?;
+                let fb = next_usize(&mut parts, line_num)?;
+                quad_pairs.push([fa, fb]);
+            }
             _ => {}
         }
     }
@@ -345,12 +354,13 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
     doc.flap_overrides = flap_overrides;
 
     if !vertices.is_empty() && !faces.is_empty() {
-        let mesh = Mesh::from_indexed_with_materials(
+        let mesh = Mesh::from_indexed_with_materials_and_quads(
             vertices,
             faces,
             materials,
             &face_materials,
             &face_uvs,
+            &quad_pairs,
         )?;
         doc.mesh = Some(mesh);
         doc.recompute_unfold()?;
