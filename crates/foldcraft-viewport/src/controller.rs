@@ -542,6 +542,42 @@ impl AppController {
         }
     }
 
+    /// Applies strategy, flap side rule, bend limit, min strip width, and auto-align in a single
+    /// atomic unfold & undo step (used by the manual "Neu abwickeln" button in the desktop app).
+    pub fn apply_unfold_settings(
+        &mut self,
+        strategy: UnfoldStrategy,
+        side_rule: FlapSideRule,
+        max_bend_deg: f64,
+        min_strip_width_mm: f64,
+        auto_align: bool,
+    ) {
+        self.cancel_island_drag();
+        let mut cfg = self.engine.document().config;
+        cfg.strategy = strategy;
+        cfg.flaps.side_rule = side_rule;
+        cfg.strip_max_bend_deg = max_bend_deg.clamp(0.0, 180.0);
+        cfg.min_strip_width_mm = min_strip_width_mm.clamp(0.0, 100.0);
+        cfg.auto_align_islands = auto_align;
+        match self.engine.execute(Command::UpdateConfig(cfg)) {
+            Ok(()) => {
+                self.clamp_selected_island();
+                self.needs_fit_2d = true;
+                let (islands, flaps) = self.engine.document().pattern.as_ref().map_or((0, 0), |p| {
+                    let f: usize = p.islands.iter().map(|i| i.flaps.len()).sum();
+                    (p.islands.len(), f)
+                });
+                self.status_message = format!(
+                    "Neu abgewickelt ({}): {islands} Insel(n), {flaps} Lasche(n)",
+                    strategy.label()
+                );
+            }
+            Err(err) => {
+                self.status_message = format!("Abwicklungs-Fehler: {err}");
+            }
+        }
+    }
+
     /// One-click preset for productive papercraft: Strips + Auto-Align + One-Sided Top Flaps.
     pub fn apply_strip_one_side_preset(&mut self) {
         self.cancel_island_drag();

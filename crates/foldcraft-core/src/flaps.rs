@@ -171,7 +171,7 @@ impl Default for FlapConfig {
             style: FlapStyle::Trapezoid,
             width_mm: 6.0,
             angle_deg: 45.0,
-            min_edge_length_mm: 4.0,
+            min_edge_length_mm: 1.0,
             color_flaps: false,
             side_rule: FlapSideRule::Auto,
             dynamic_height: true,
@@ -379,6 +379,13 @@ pub fn generate_flaps_and_pair_ids(
         config.side_rule,
     );
 
+    // Precompute face AABBs, edge altitudes, and face-ID sets once per island so flap collision
+    // checking and dynamic sizing run in O(1) amortized time even on 500+ island meshes.
+    let mut caches: Vec<IslandFlapCache> = islands
+        .iter()
+        .map(IslandFlapCache::build)
+        .collect();
+
     for &mesh_edge_id in &paired_order {
         let Some(occs) = cut_occurrences.get(&mesh_edge_id) else {
             continue;
@@ -408,6 +415,7 @@ pub fn generate_flaps_and_pair_ids(
         if let Some((island_idx, edge_idx, flap)) = choose_flap_for_pair(
             mesh,
             islands,
+            &caches,
             occs[0],
             occs[1],
             mesh_edge_id,
@@ -418,6 +426,7 @@ pub fn generate_flaps_and_pair_ids(
             overlap_eps_mm,
         ) {
             islands[island_idx].edges[edge_idx].has_flap = true;
+            caches[island_idx].flap_aabbs.push(poly_aabb(&flap.polygon));
             islands[island_idx].flaps.push(flap);
         }
     }
@@ -657,10 +666,83 @@ fn compute_chain_side_preferences(
     prefs
 }
 
+/// Per-island precomputed spatial and altitude lookup tables for fast flap generation.
+struct IslandFlapCache {
+    face_aabbs: Vec<(f64, f64, f64, f64)>,
+    flap_aabbs: Vec<(f64, f64, f64, f64)>,
+    /// Precomputed perpendicular face altitude (mm) indexed by `edge_idx` for cut edges.
+    edge_altitudes: Vec<Option<f64>>,
+    face_ids: BTreeSet<usize>,
+}
+
+impl IslandFlapCache {
+    fn build(island: &UnfoldedIsland) -> Self {
+        let face_aabbs: Vec<(f64, f64, f64, f64)> = island
+            .faces
+            .iter()
+            .map(|f| poly_aabb(&f.vertices_2d))
+            .collect();
+        let face_ids: BTreeSet<usize> = island.faces.iter().map(|f| f.face_id).collect();
+        let mut edge_altitudes = vec![None; island.edges.len()];
+
+        // Compute perpendicular face altitudes for cut edges using AABB pre-filtering.
+        for (edge_idx, edge) in island.edges.iter().enumerate() {
+            if edge.kind != PatternEdgeKind::Cut {
+                continue;
+            }
+            let edge_vec = edge.p1 - edge.p0;
+            let edge_len = edge_vec.length();
+            if edge_len <= 1e-6 {
+                continue;
+            }
+            let dir = edge_vec * (1.0 / edge_len);
+            let tol = (edge_len * 1e-3).max(1e-2);
+            let tol_sq = tol * tol;
+            let ex0 = edge.p0.x.min(edge.p1.x) - tol;
+            let ex1 = edge.p0.x.max(edge.p1.x) + tol;
+            let ey0 = edge.p0.y.min(edge.p1.y) - tol;
+            let ey1 = edge.p0.y.max(edge.p1.y) + tol;
+
+            let mut best_alt: Option<f64> = None;
+            for (face, &(ax0, ax1, ay0, ay1)) in island.faces.iter().zip(face_aabbs.iter()) {
+                if ex1 < ax0 || ex0 > ax1 || ey1 < ay0 || ey0 > ay1 {
+                    continue;
+                }
+                let mut match_count = 0usize;
+                let mut opp: Option<Vec2> = None;
+                for &v in &face.vertices_2d {
+                    if (v - edge.p0).length_sq() <= tol_sq || (v - edge.p1).length_sq() <= tol_sq {
+                        match_count += 1;
+                    } else {
+                        opp = Some(v);
+                    }
+                }
+                if match_count == 2
+                    && let Some(p_opp) = opp
+                {
+                    let alt = (p_opp - edge.p0).perp_dot(dir).abs();
+                    if alt > 1e-6 {
+                        best_alt = Some(best_alt.map_or(alt, |prev| prev.max(alt)));
+                    }
+                }
+            }
+            edge_altitudes[edge_idx] = best_alt;
+        }
+
+        Self {
+            face_aabbs,
+            flap_aabbs: Vec::new(),
+            edge_altitudes,
+            face_ids,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn choose_flap_for_pair(
     mesh: &Mesh,
     islands: &[UnfoldedIsland],
+    caches: &[IslandFlapCache],
     side_a: (usize, usize),
     side_b: (usize, usize),
     mesh_edge_id: usize,
@@ -671,10 +753,15 @@ fn choose_flap_for_pair(
     overlap_eps_mm: f64,
 ) -> Option<(usize, usize, GlueFlap)> {
     let try_side = |side: (usize, usize), partner: (usize, usize), shrink: bool| {
-        let partner_alt = face_altitude_from_edge(&islands[partner.0], partner.1);
+        let partner_alt = caches[partner.0]
+            .edge_altitudes
+            .get(partner.1)
+            .copied()
+            .flatten();
         try_build_flap_for_side(
             mesh,
             &islands[side.0],
+            &caches[side.0],
             side.1,
             mesh_edge_id,
             hinge_kind,
@@ -711,47 +798,11 @@ fn choose_flap_for_pair(
     }
 }
 
-/// Computes the perpendicular altitude (in mm) of the unfolded triangle incident to `edge_idx`.
-///
-/// This measures the exact local depth of the part behind the cut edge, independent of island
-/// rotation, so thin strips and small detail faces automatically receive proportionally slimmer flaps.
-fn face_altitude_from_edge(island: &UnfoldedIsland, edge_idx: usize) -> Option<f64> {
-    let edge = island.edges.get(edge_idx)?;
-    let edge_vec = edge.p1 - edge.p0;
-    let edge_len = edge_vec.length();
-    if edge_len <= 1e-6 {
-        return None;
-    }
-    let dir = edge_vec * (1.0 / edge_len);
-    let tol_sq = (edge_len * 1e-3).max(1e-2).powi(2);
-
-    let mut best_alt: Option<f64> = None;
-    for face in &island.faces {
-        let mut match_count = 0usize;
-        let mut opp: Option<Vec2> = None;
-        for &v in &face.vertices_2d {
-            if (v - edge.p0).length_sq() <= tol_sq || (v - edge.p1).length_sq() <= tol_sq {
-                match_count += 1;
-            } else {
-                opp = Some(v);
-            }
-        }
-        if match_count == 2
-            && let Some(p_opp) = opp
-        {
-            let alt = (p_opp - edge.p0).perp_dot(dir).abs();
-            if alt > 1e-6 {
-                best_alt = Some(best_alt.map_or(alt, |prev| prev.max(alt)));
-            }
-        }
-    }
-    best_alt
-}
-
 #[allow(clippy::too_many_arguments)]
 fn try_build_flap_for_side(
     mesh: &Mesh,
     island: &UnfoldedIsland,
+    cache: &IslandFlapCache,
     edge_idx: usize,
     mesh_edge_id: usize,
     hinge_kind: PatternEdgeKind,
@@ -763,7 +814,7 @@ fn try_build_flap_for_side(
     let edge = island.edges.get(edge_idx)?;
     let edge_vec = edge.p1 - edge.p0;
     let edge_len = edge_vec.length();
-    if edge_len < config.min_edge_length_mm {
+    if edge_len < config.min_edge_length_mm || edge_len <= 1e-6 {
         return None;
     }
 
@@ -779,11 +830,14 @@ fn try_build_flap_for_side(
     };
     let tan_angle = effective_angle_deg.to_radians().tan().max(0.2);
 
-    let color_hint = sample_flap_color_hint(mesh, island, mesh_edge_id);
+    let color_hint = sample_flap_color_hint(mesh, cache, mesh_edge_id);
 
+    // Dynamic flap height adapts smoothly to both part depth (altitude) and short segmented edges
+    // without dropping flaps on 1.5–4 mm edges along wider strips (like segmented crab legs).
+    let min_flap_h = 0.75_f64.min(edge_len * 0.65).max(0.45);
     let target_height = if config.dynamic_height {
-        let own_alt = face_altitude_from_edge(island, edge_idx);
-        let edge_cap = edge_len * 0.35;
+        let own_alt = cache.edge_altitudes.get(edge_idx).copied().flatten();
+        let edge_cap = (edge_len * 0.35).max(2.2).min(edge_len * 0.90);
         let own_cap = own_alt.map_or(f64::INFINITY, |h| h * 0.52);
         let partner_cap = partner_altitude.map_or(f64::INFINITY, |h| h * 0.62);
         config
@@ -791,24 +845,33 @@ fn try_build_flap_for_side(
             .min(edge_cap)
             .min(own_cap)
             .min(partner_cap)
-            .max(1.2)
-            .min(edge_len * 0.45)
+            .max(min_flap_h)
     } else {
-        config.width_mm.min(edge_len * 0.45)
+        config.width_mm.min((edge_len * 0.90).max(1.8)).max(min_flap_h)
     };
 
-    let height_factors: &[f64] = if allow_shrink {
-        &[1.0, 0.65, 0.40]
+    // `(height_factor, extra_bevel_ratio)`: when shrinking in tight concave corners, also try
+    // a steeper bevel so neighboring flaps along curved seams never collide and vanish.
+    let attempts: &[(f64, f64)] = if allow_shrink {
+        &[
+            (1.0, 0.0),
+            (0.72, 0.0),
+            (0.55, 0.34),
+            (0.42, 0.38),
+            (0.28, 0.42),
+        ]
     } else {
-        &[1.0]
+        &[(1.0, 0.0)]
     };
 
-    for &factor in height_factors {
-        let height = (target_height * factor).min(edge_len * 0.45);
-        if height < 1.2 {
+    for &(factor, min_inset_ratio) in attempts {
+        let height = target_height * factor;
+        if height < 0.55 {
             continue;
         }
-        let inset = (height / tan_angle).min(edge_len * 0.35);
+        let inset = (height / tan_angle)
+            .max(edge_len * min_inset_ratio)
+            .min(edge_len * 0.42);
         let q0 = edge.p0 + dir * inset + outward * height;
         let q1 = edge.p1 - dir * inset + outward * height;
         let flap = GlueFlap {
@@ -819,7 +882,7 @@ fn try_build_flap_for_side(
             color_hint,
         };
 
-        if !flap_collides_with_island(island, &flap, overlap_eps_mm) {
+        if !flap_collides_with_island(island, cache, &flap, overlap_eps_mm) {
             return Some(flap);
         }
     }
@@ -829,15 +892,15 @@ fn try_build_flap_for_side(
 
 fn sample_flap_color_hint(
     mesh: &Mesh,
-    island: &UnfoldedIsland,
+    cache: &IslandFlapCache,
     mesh_edge_id: usize,
 ) -> Option<[u8; 3]> {
     let me = mesh.edges().get(mesh_edge_id)?;
     // Prefer the face belonging to this island so tinted flaps match their own parent piece.
     let mut candidate_face = me.face_a;
     if let Some(fb) = me.face_b
-        && !island.faces.iter().any(|f| f.face_id == me.face_a)
-        && island.faces.iter().any(|f| f.face_id == fb)
+        && !cache.face_ids.contains(&me.face_a)
+        && cache.face_ids.contains(&fb)
     {
         candidate_face = fb;
     }
@@ -859,11 +922,15 @@ fn poly_aabb(pts: &[Vec2]) -> (f64, f64, f64, f64) {
     (min_x, max_x, min_y, max_y)
 }
 
-fn flap_collides_with_island(island: &UnfoldedIsland, flap: &GlueFlap, eps_mm: f64) -> bool {
+fn flap_collides_with_island(
+    island: &UnfoldedIsland,
+    cache: &IslandFlapCache,
+    flap: &GlueFlap,
+    eps_mm: f64,
+) -> bool {
     let (fx0, fx1, fy0, fy1) = poly_aabb(&flap.polygon);
     let flap_tris = flap.triangles();
-    for face in &island.faces {
-        let (ax0, ax1, ay0, ay1) = poly_aabb(&face.vertices_2d);
+    for (face, &(ax0, ax1, ay0, ay1)) in island.faces.iter().zip(cache.face_aabbs.iter()) {
         if fx1 < ax0 - eps_mm || fx0 > ax1 + eps_mm || fy1 < ay0 - eps_mm || fy0 > ay1 + eps_mm {
             continue;
         }
@@ -873,8 +940,7 @@ fn flap_collides_with_island(island: &UnfoldedIsland, flap: &GlueFlap, eps_mm: f
             }
         }
     }
-    for existing in &island.flaps {
-        let (ex0, ex1, ey0, ey1) = poly_aabb(&existing.polygon);
+    for (existing, &(ex0, ex1, ey0, ey1)) in island.flaps.iter().zip(cache.flap_aabbs.iter()) {
         if fx1 < ex0 - eps_mm || fx0 > ex1 + eps_mm || fy1 < ey0 - eps_mm || fy0 > ey1 + eps_mm {
             continue;
         }

@@ -24,6 +24,12 @@ pub struct FoldCraftApp {
     custom_page_w: f64,
     custom_page_h: f64,
     custom_margin: f64,
+    strategy_draft: UnfoldStrategy,
+    side_rule_draft: FlapSideRule,
+    max_bend_draft: f64,
+    min_width_draft: f64,
+    auto_align_draft: bool,
+    auto_reunfold: bool,
     show_inspector: bool,
     show_shortcuts_window: bool,
     gpu_textures: Vec<Option<egui::TextureHandle>>,
@@ -49,6 +55,12 @@ impl FoldCraftApp {
             custom_page_w: cfg.page_width_mm,
             custom_page_h: cfg.page_height_mm,
             custom_margin: cfg.page_margin_mm,
+            strategy_draft: cfg.strategy,
+            side_rule_draft: cfg.flaps.side_rule,
+            max_bend_draft: cfg.strip_max_bend_deg,
+            min_width_draft: cfg.min_strip_width_mm,
+            auto_align_draft: cfg.auto_align_islands,
+            auto_reunfold: false,
             show_inspector: true,
             show_shortcuts_window: false,
             gpu_textures: Vec::new(),
@@ -66,6 +78,11 @@ impl FoldCraftApp {
         self.custom_page_w = cfg.page_width_mm;
         self.custom_page_h = cfg.page_height_mm;
         self.custom_margin = cfg.page_margin_mm;
+        self.strategy_draft = cfg.strategy;
+        self.side_rule_draft = cfg.flaps.side_rule;
+        self.max_bend_draft = cfg.strip_max_bend_deg;
+        self.min_width_draft = cfg.min_strip_width_mm;
+        self.auto_align_draft = cfg.auto_align_islands;
     }
 
     fn sync_theme(&mut self, ctx: &egui::Context) {
@@ -644,51 +661,52 @@ impl FoldCraftApp {
                     }
 
                     ui.add_space(4.0);
-                    let current_strategy = self.ctrl.document().config.strategy;
+                    let mut trigger_auto = false;
                     ui.horizontal(|ui| {
                         ui.label("Modus:");
                         egui::ComboBox::from_id_salt("unfold_strategy_combo")
-                            .selected_text(current_strategy.label())
+                            .selected_text(self.strategy_draft.label())
                             .show_ui(ui, |ui| {
                                 for strategy in UnfoldStrategy::ALL {
                                     if ui
                                         .selectable_label(
-                                            current_strategy == strategy,
+                                            self.strategy_draft == strategy,
                                             strategy.label(),
                                         )
                                         .clicked()
                                     {
-                                        self.ctrl.set_unfold_strategy(strategy);
-                                        self.sync_draft_from_document();
+                                        self.strategy_draft = strategy;
+                                        trigger_auto = true;
                                     }
                                 }
                             });
                     });
 
-                    let current_rule = self.ctrl.document().config.flaps.side_rule;
                     ui.horizontal(|ui| {
                         ui.label("Laschen:");
                         egui::ComboBox::from_id_salt("flap_side_rule_combo")
-                            .selected_text(current_rule.label())
+                            .selected_text(self.side_rule_draft.label())
                             .show_ui(ui, |ui| {
                                 for rule in FlapSideRule::ALL {
                                     if ui
-                                        .selectable_label(current_rule == rule, rule.label())
+                                        .selectable_label(
+                                            self.side_rule_draft == rule,
+                                            rule.label(),
+                                        )
                                         .clicked()
                                     {
-                                        self.ctrl.set_flap_side_rule(rule);
-                                        self.sync_draft_from_document();
+                                        self.side_rule_draft = rule;
+                                        trigger_auto = true;
                                     }
                                 }
                             });
                     });
 
-                    let mut max_bend = self.ctrl.document().config.strip_max_bend_deg;
                     ui.horizontal(|ui| {
                         ui.label("Max. Knick:");
                         let resp = ui
                             .add(
-                                egui::DragValue::new(&mut max_bend)
+                                egui::DragValue::new(&mut self.max_bend_draft)
                                     .range(0.0..=90.0)
                                     .speed(1.0)
                                     .suffix("°")
@@ -697,17 +715,16 @@ impl FoldCraftApp {
                             .on_hover_text(
                                 "Maximal erlaubter Knickwinkel im Streifen (kleiner = geradere Streifen, Standard 25°)",
                             );
-                        if resp.changed() {
-                            self.ctrl.set_strip_max_bend_deg(max_bend);
+                        if resp.drag_stopped() || resp.lost_focus() {
+                            trigger_auto = true;
                         }
                     });
 
-                    let mut min_width = self.ctrl.document().config.min_strip_width_mm;
                     ui.horizontal(|ui| {
                         ui.label("Min. Breite:");
                         let resp = ui
                             .add(
-                                egui::DragValue::new(&mut min_width)
+                                egui::DragValue::new(&mut self.min_width_draft)
                                     .range(0.0..=40.0)
                                     .speed(0.5)
                                     .suffix(" mm")
@@ -716,20 +733,68 @@ impl FoldCraftApp {
                             .on_hover_text(
                                 "Fügt schmalere parallele Streifen automatisch seitlich zusammen (bei starker Biegung inkl. Knie-Teilung). 0 mm = aus, Standard 8 mm.",
                             );
-                        if resp.changed() {
-                            self.ctrl.set_min_strip_width_mm(min_width);
+                        if resp.drag_stopped() || resp.lost_focus() {
+                            trigger_auto = true;
                         }
                     });
 
                     ui.horizontal(|ui| {
-                        let mut auto_align = self.ctrl.document().config.auto_align_islands;
-                        if ui.checkbox(&mut auto_align, "Auto-Ausrichten").changed() {
-                            self.ctrl.set_auto_align(auto_align);
+                        if ui
+                            .checkbox(&mut self.auto_align_draft, "Auto-Ausrichten")
+                            .changed()
+                        {
+                            trigger_auto = true;
                         }
                         if ui.button("Ausrichten").clicked() {
                             self.ctrl.align_islands();
                         }
                     });
+
+                    let doc_cfg = self.ctrl.document().config;
+                    let has_pending_unfold = self.strategy_draft != doc_cfg.strategy
+                        || self.side_rule_draft != doc_cfg.flaps.side_rule
+                        || (self.max_bend_draft - doc_cfg.strip_max_bend_deg).abs() > 1e-3
+                        || (self.min_width_draft - doc_cfg.min_strip_width_mm).abs() > 1e-3
+                        || self.auto_align_draft != doc_cfg.auto_align_islands;
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let btn_label = if has_pending_unfold {
+                            "🔄 Neu abwickeln *"
+                        } else {
+                            "🔄 Neu abwickeln"
+                        };
+                        let mut btn = egui::Button::new(btn_label);
+                        if has_pending_unfold {
+                            btn = btn.fill(egui::Color32::from_rgb(205, 115, 30));
+                        }
+                        let clicked = ui
+                            .add(btn)
+                            .on_hover_text(
+                                "Startet die Abwicklung mit den eingestellten Parametern neu",
+                            )
+                            .clicked();
+                        ui.checkbox(&mut self.auto_reunfold, "Sofort")
+                            .on_hover_text(
+                                "Wenn aktiv, wird nach jeder Parameter-Änderung automatisch neu abgewickelt",
+                            );
+                        if clicked || (self.auto_reunfold && trigger_auto && has_pending_unfold) {
+                            self.ctrl.apply_unfold_settings(
+                                self.strategy_draft,
+                                self.side_rule_draft,
+                                self.max_bend_draft,
+                                self.min_width_draft,
+                                self.auto_align_draft,
+                            );
+                            self.sync_draft_from_document();
+                        }
+                    });
+                    if has_pending_unfold && !self.auto_reunfold {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(220, 155, 65),
+                            "Parameter geändert — 'Neu abwickeln' klicken zum Übernehmen.",
+                        );
+                    }
                     ui.weak("Tipp: Shift+Klick in Modus 2 = Kanten-Schleife · Modus 4 = ganze Naht-Kette");
                 });
 

@@ -2093,4 +2093,148 @@ mod tests {
             "wide carapace strips (>= 15mm) must remain untouched when min_strip_width_mm = 9mm"
         );
     }
+
+    #[test]
+    fn short_segmented_edges_receive_glue_flaps() {
+        use foldcraft_math::Vec3;
+
+        // Build two 12mm-wide adjacent strips meeting along 2.5mm-long segmented edges (like #310/#311
+        // on a segmented crab leg where short < 4mm edges previously got zero glue flaps).
+        let segs = 10usize;
+        let seg_len = 2.5_f64;
+        let strip_w = 12.0_f64;
+        let mut verts = Vec::new();
+        for i in 0..=segs {
+            let y = i as f64 * seg_len;
+            verts.push(Vec3::new(-strip_w, y, 0.0));
+            verts.push(Vec3::new(0.0, y, 4.0));
+            verts.push(Vec3::new(strip_w, y, 0.0));
+        }
+        let mut faces = Vec::new();
+        let mut quad_pairs = Vec::new();
+        for i in 0..segs {
+            let r0 = i * 3;
+            let r1 = (i + 1) * 3;
+            let f0 = faces.len();
+            faces.push([r0, r0 + 1, r1 + 1]);
+            faces.push([r0, r1 + 1, r1]);
+            quad_pairs.push([f0, f0 + 1]);
+
+            let f2 = faces.len();
+            faces.push([r0 + 1, r0 + 2, r1 + 2]);
+            faces.push([r0 + 1, r1 + 2, r1 + 1]);
+            quad_pairs.push([f2, f2 + 1]);
+        }
+        let mesh = crate::Mesh::from_indexed_with_materials_and_quads(
+            verts,
+            faces,
+            Vec::new(),
+            &[],
+            &[],
+            &quad_pairs,
+        )
+        .expect("segmented leg strips");
+
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "ShortEdges".to_string(),
+                mesh: mesh.clone(),
+            })
+            .expect("load");
+        let mut cfg = engine.document().config;
+        cfg.strategy = crate::UnfoldStrategy::Strips;
+        cfg.min_strip_width_mm = 0.0; // keep as 2 separate 12mm strips joined along 2.5mm edges
+        cfg.flaps.side_rule = crate::FlapSideRule::OneSideTop;
+        engine.execute(Command::UpdateConfig(cfg)).expect("unfold");
+        assert_isometric_and_overlap_free(&mesh, engine.document());
+
+        let pat = engine.document().pattern.as_ref().expect("pat");
+        assert_eq!(pat.islands.len(), 2);
+        let total_flaps: usize = pat.islands.iter().map(|i| i.flaps.len()).sum();
+        assert_eq!(
+            total_flaps, segs,
+            "all {segs} short 2.5mm seam edges must receive glue flaps (got {total_flaps})"
+        );
+    }
+
+    #[test]
+    fn small_detail_islands_automatically_attach_to_larger_neighbors() {
+        use foldcraft_math::Vec3;
+
+        // Main large 60mm x 30mm panel plus a tiny 2-quad (4mm x 3mm) detail tab folded 65° off its side
+        // (separated by a sharp bend that strips cut, then auto-attached by small-island absorption).
+        let mut verts = Vec::new();
+        // Main strip: 4 quads x 15mm long x 20mm wide
+        for i in 0..=4 {
+            let x = f64::from(i) * 15.0;
+            verts.push(Vec3::new(x, 0.0, 0.0));
+            verts.push(Vec3::new(x, 20.0, 0.0));
+        }
+        // Tiny 2-quad nub (2mm x 3mm each) sticking upward off edge (v2 -> v4) at 70°
+        let b0 = verts.len();
+        verts.push(Vec3::new(15.0, 22.0, 4.0));
+        verts.push(Vec3::new(22.5, 20.0, 0.0));
+        verts.push(Vec3::new(22.5, 22.0, 4.0));
+        verts.push(Vec3::new(30.0, 22.0, 4.0));
+
+        let mut faces = Vec::new();
+        let mut quad_pairs = Vec::new();
+        for i in 0..4 {
+            let a = i * 2;
+            let b = a + 2;
+            let c = a + 3;
+            let d = a + 1;
+            let f0 = faces.len();
+            faces.push([a, b, c]);
+            faces.push([a, c, d]);
+            quad_pairs.push([f0, f0 + 1]);
+        }
+        // Two tiny quads attached to the top edge of quad #1 (vertices 3 and 5 -> x=15..30, y=20)
+        // Use a single 3mm x 3mm tiny quad plus a second 3mm x 3mm tiny quad extending from it:
+        let f_q1 = faces.len();
+        faces.push([3, 5, b0 + 3]);
+        faces.push([3, b0 + 3, b0]);
+        quad_pairs.push([f_q1, f_q1 + 1]);
+        // Unused vertices b0+1, b0+2 are harmless in Mesh; add a second tiny quad stacked on b0..b0+3
+        let b1 = verts.len();
+        verts.push(Vec3::new(15.0, 24.0, 8.0));
+        verts.push(Vec3::new(30.0, 24.0, 8.0));
+        let f_q2 = faces.len();
+        faces.push([b0, b0 + 3, b1 + 1]);
+        faces.push([b0, b1 + 1, b1]);
+        quad_pairs.push([f_q2, f_q2 + 1]);
+
+        let mesh = crate::Mesh::from_indexed_with_materials_and_quads(
+            verts,
+            faces,
+            Vec::new(),
+            &[],
+            &[],
+            &quad_pairs,
+        )
+        .expect("panel with small detail tab");
+
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "DetailAttach".to_string(),
+                mesh: mesh.clone(),
+            })
+            .expect("load");
+        let mut cfg = engine.document().config;
+        cfg.strategy = crate::UnfoldStrategy::Strips;
+        cfg.strip_max_bend_deg = 25.0;
+        cfg.min_strip_width_mm = 8.0;
+        engine.execute(Command::UpdateConfig(cfg)).expect("unfold");
+        assert_isometric_and_overlap_free(&mesh, engine.document());
+
+        let pat = engine.document().pattern.as_ref().expect("pat");
+        assert_eq!(
+            pat.islands.len(),
+            1,
+            "small 2-quad detail piece should automatically attach to the adjacent main strip (got {} islands)",
+            pat.islands.len()
+        );
+    }
 }

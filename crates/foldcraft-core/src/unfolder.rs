@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 
 use foldcraft_math::{
     BBox2, Transform2D, Vec2, place_root_triangle, triangles_strictly_overlap,
@@ -1235,6 +1235,17 @@ pub fn unfold_mesh_full(
             config,
             forced_cuts,
             preferred_joins,
+            cell_of,
+            &mut joined_edges,
+        );
+
+        // 6. Small-island auto-attachment: attach remaining tiny detail scraps (<= 4 cells)
+        //    onto adjacent larger islands whenever overlap-free and within page bounds.
+        absorb_small_islands_into_neighbors(
+            &mut raw_islands,
+            mesh,
+            config,
+            forced_cuts,
             cell_of,
             &mut joined_edges,
         );
@@ -2493,12 +2504,12 @@ fn raw_faces_aligned_extents(faces: &[UnfoldedFace]) -> (f64, f64) {
     if faces.is_empty() {
         return (0.0, 0.0);
     }
-    // Deduplicate candidate angles into 2-degree buckets in [0, PI/2) for O(F) performance.
-    let mut seen_bucket = [false; 46];
-    let mut angles: Vec<f64> = Vec::with_capacity(24);
+    // Deduplicate candidate angles into 5-degree buckets in [0, PI/2) for fast O(F) checks.
+    let mut seen_bucket = [false; 19];
+    let mut angles: Vec<f64> = Vec::with_capacity(19);
     let mut push_angle = |raw: f64| {
         let norm = raw.rem_euclid(std::f64::consts::FRAC_PI_2);
-        let b = (((norm / std::f64::consts::FRAC_PI_2) * 45.0).round() as usize).min(45);
+        let b = (((norm / std::f64::consts::FRAC_PI_2) * 18.0).round() as usize).min(18);
         if !seen_bucket[b] {
             seen_bucket[b] = true;
             angles.push(raw);
@@ -3031,8 +3042,8 @@ fn find_vertex_2d_in_face(tri_v: [usize; 3], tri_2d: [Vec2; 3], vid: usize) -> O
 }
 
 /// Attempts to rigidly align and merge island `donor` onto island `host` across shared `hinge_eid`,
-/// checking strict 2D non-overlap, printable page bounds, and automatically promoting any
-/// flush-coincident shared edges (`<= 0.02 mm`) to internal fold lines.
+/// checking strict 2D non-overlap, printable page bounds, optional seam tightness (for parallel
+/// thin-strip merging), and promoting flush-coincident shared edges (`<= 0.02 mm`) to fold lines.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn try_rigid_merge_raw_islands(
     host: &RawIsland,
@@ -3042,6 +3053,7 @@ fn try_rigid_merge_raw_islands(
     mesh: &Mesh,
     config: &UnfoldConfig,
     forced_cuts: &BTreeSet<usize>,
+    strict_seam_tightness: bool,
 ) -> Option<(RawIsland, Vec<usize>, f64)> {
     let edge = &mesh.edges()[hinge_eid];
     let fb = edge.face_b?;
@@ -3092,13 +3104,17 @@ fn try_rigid_merge_raw_islands(
 
     let mut donor_transformed: Vec<UnfoldedFace> = Vec::with_capacity(donor.faces.len());
     let mut donor_bboxes: Vec<BBox2> = Vec::with_capacity(donor.faces.len());
+    let mut donor_overall = BBox2::empty();
     for f in &donor.faces {
         let verts_2d = [
             transform_pt(f.vertices_2d[0]),
             transform_pt(f.vertices_2d[1]),
             transform_pt(f.vertices_2d[2]),
         ];
-        donor_bboxes.push(tri_bbox_2d(verts_2d));
+        let bb = tri_bbox_2d(verts_2d);
+        donor_overall.expand_point(bb.min);
+        donor_overall.expand_point(bb.max);
+        donor_bboxes.push(bb);
         donor_transformed.push(UnfoldedFace {
             face_id: f.face_id,
             vertices_2d: verts_2d,
@@ -3108,18 +3124,29 @@ fn try_rigid_merge_raw_islands(
     }
 
     let eps = config.overlap_epsilon_mm;
+    let mut host_overall = BBox2::empty();
     let host_bboxes: Vec<BBox2> = host
         .faces
         .iter()
-        .map(|f| tri_bbox_2d(f.vertices_2d))
+        .map(|f| {
+            let bb = tri_bbox_2d(f.vertices_2d);
+            host_overall.expand_point(bb.min);
+            host_overall.expand_point(bb.max);
+            bb
+        })
         .collect();
 
-    for (hf, hbb) in host.faces.iter().zip(host_bboxes.iter()) {
-        for (df, dbb) in donor_transformed.iter().zip(donor_bboxes.iter()) {
-            if hbb.intersects(*dbb, eps)
-                && triangles_strictly_overlap(hf.vertices_2d, df.vertices_2d, eps)
-            {
-                return None;
+    if host_overall.intersects(donor_overall, eps) {
+        for (hf, hbb) in host.faces.iter().zip(host_bboxes.iter()) {
+            if !hbb.intersects(donor_overall, eps) {
+                continue;
+            }
+            for (df, dbb) in donor_transformed.iter().zip(donor_bboxes.iter()) {
+                if hbb.intersects(*dbb, eps)
+                    && triangles_strictly_overlap(hf.vertices_2d, df.vertices_2d, eps)
+                {
+                    return None;
+                }
             }
         }
     }
@@ -3128,14 +3155,26 @@ fn try_rigid_merge_raw_islands(
     combined_faces.extend_from_slice(&host.faces);
     combined_faces.extend_from_slice(&donor_transformed);
 
-    let (long_ext, short_ext) = raw_faces_aligned_extents(&combined_faces);
-    if long_ext > strip_page_length_cap_mm(config) || short_ext > strip_page_short_cap_mm(config) {
-        return None;
-    }
+    let mut combined_bb = host_overall;
+    combined_bb.expand_point(donor_overall.min);
+    combined_bb.expand_point(donor_overall.max);
+    let long_cap = strip_page_length_cap_mm(config);
+    let short_cap = strip_page_short_cap_mm(config);
+    let aabb_long = combined_bb.width().max(combined_bb.height());
+    let aabb_short = combined_bb.width().min(combined_bb.height());
+    let short_ext = if aabb_long <= long_cap && aabb_short <= short_cap && !strict_seam_tightness {
+        aabb_short
+    } else {
+        let (long_ext, aligned_short) = raw_faces_aligned_extents(&combined_faces);
+        if long_ext > long_cap || aligned_short > short_cap {
+            return None;
+        }
+        aligned_short
+    };
 
     // Measure 2D seam tightness across all shared edges between `host` and `donor`:
-    // reject merges that splay open into wide X-shapes so Phase 2 splits at the knee bend instead,
-    // and promote flush-coincident edges (<= 0.02 mm) to clean internal fold lines.
+    // when `strict_seam_tightness` is true, reject merges that splay open into wide X-shapes so
+    // Phase 2 splits at the knee bend instead; always promote flush-coincident edges (<= 0.02 mm).
     let mut newly_joined = vec![hinge_eid];
     let mut total_seam_len = 0.0_f64;
     let mut gap_sum = 0.0_f64;
@@ -3183,7 +3222,7 @@ fn try_rigid_merge_raw_islands(
         }
     }
 
-    if gap_count >= 2 {
+    if strict_seam_tightness && gap_count >= 2 {
         let avg_gap = gap_sum / (gap_count as f64);
         let max_allowed_gap = (total_seam_len * 0.10).clamp(1.4, 3.6);
         let max_allowed_avg = (total_seam_len * 0.04).clamp(0.6, 1.4);
@@ -3280,6 +3319,7 @@ fn best_rigid_merge_between(
             mesh,
             config,
             forced_cuts,
+            true,
         ) {
             let flush_bonus = (newly_joined.len() as f64) * 35.0;
             let dihedral_pen = mesh.edges()[hinge_eid].dihedral_angle_rad.abs() * 12.0;
@@ -3292,12 +3332,20 @@ fn best_rigid_merge_between(
     best.map(|(_, merged, newly_joined, short_ext)| (merged, newly_joined, short_ext))
 }
 
+#[inline]
+fn ordered_ver_pair(a: u64, b: u64) -> (u64, u64) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
 /// Phase 1: Greedily merges parallel thin strips (`effective_width < min_strip_width_mm`)
 /// side-by-side with adjacent parallel neighbors until `min_strip_width_mm` is reached or
-/// no overlap-free side merge remains.
-#[allow(clippy::too_many_lines)]
+/// no overlap-free side merge remains. Uses versioned failed-pair memoization for O(I) speed.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn merge_thin_strips_direct(
     raw_islands: &mut Vec<RawIsland>,
+    versions: &mut Vec<u64>,
+    next_ver: &mut u64,
+    failed_pairs: &mut HashSet<(u64, u64)>,
     mesh: &Mesh,
     config: &UnfoldConfig,
     forced_cuts: &BTreeSet<usize>,
@@ -3308,18 +3356,22 @@ fn merge_thin_strips_direct(
     let mut any_merged = false;
     let max_iters = raw_islands.len().saturating_mul(2).max(2);
 
+    // Precompute metrics & face ownership once, then update incrementally after each merge.
+    let mut metrics: Vec<(f64, f64)> = raw_islands
+        .iter()
+        .map(|isl| raw_island_ribbon_metrics(isl, mesh))
+        .collect();
+    let mut face_owner = vec![usize::MAX; mesh.faces().len()];
+    for (idx, isl) in raw_islands.iter().enumerate() {
+        for f in &isl.faces {
+            face_owner[f.face_id] = idx;
+        }
+    }
+
     for _ in 0..max_iters {
         let count = raw_islands.len();
         if count <= 1 {
             break;
-        }
-        let mut face_owner = vec![usize::MAX; mesh.faces().len()];
-        let mut metrics: Vec<(f64, f64)> = Vec::with_capacity(count);
-        for (idx, isl) in raw_islands.iter().enumerate() {
-            for f in &isl.faces {
-                face_owner[f.face_id] = idx;
-            }
-            metrics.push(raw_island_ribbon_metrics(isl, mesh));
         }
 
         let mut thin_indices: Vec<usize> = (0..count)
@@ -3335,6 +3387,7 @@ fn merge_thin_strips_direct(
 
         for a_idx in thin_indices {
             let (w_a, len_a) = metrics[a_idx];
+            let ver_a = versions[a_idx];
             let mut shared_by_nbr: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
             for f in &raw_islands[a_idx].faces {
                 if let Some(f_edges) = mesh.face_edges(f.face_id) {
@@ -3353,9 +3406,14 @@ fn merge_thin_strips_direct(
             }
 
             for (b_idx, shared_set) in shared_by_nbr {
+                let pair_key = ordered_ver_pair(ver_a, versions[b_idx]);
+                if failed_pairs.contains(&pair_key) {
+                    continue;
+                }
                 let (w_b, len_b) = metrics[b_idx];
                 // Never glue a thin leg strip onto an already-wide shell panel (>= 1.8x target width).
                 if w_b >= min_width * 1.8 {
+                    failed_pairs.insert(pair_key);
                     continue;
                 }
                 let shared_eids: Vec<usize> = shared_set.into_iter().collect();
@@ -3370,6 +3428,7 @@ fn merge_thin_strips_direct(
                 if (shared_eids.len() < 2 && shared_len_mm < min_len * 0.45)
                     || (max_len > min_len * 1.65 && shared_len_mm < max_len * 0.55)
                 {
+                    failed_pairs.insert(pair_key);
                     continue;
                 }
 
@@ -3381,6 +3440,7 @@ fn merge_thin_strips_direct(
                     config,
                     forced_cuts,
                 ) else {
+                    failed_pairs.insert(pair_key);
                     continue;
                 };
 
@@ -3414,8 +3474,21 @@ fn merge_thin_strips_direct(
             } else {
                 (b_idx, a_idx)
             };
+            metrics[keep] = raw_island_ribbon_metrics(&merged, mesh);
             raw_islands[keep] = merged;
-            raw_islands.remove(drop);
+            *next_ver += 1;
+            versions[keep] = *next_ver;
+            for f in &raw_islands[keep].faces {
+                face_owner[f.face_id] = keep;
+            }
+            raw_islands.swap_remove(drop);
+            versions.swap_remove(drop);
+            metrics.swap_remove(drop);
+            if drop < raw_islands.len() {
+                for f in &raw_islands[drop].faces {
+                    face_owner[f.face_id] = drop;
+                }
+            }
             for eid in newly_joined {
                 joined_edges.insert(eid);
             }
@@ -3644,6 +3717,9 @@ fn best_knee_split_edge(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn split_curved_thin_strips_for_merge(
     raw_islands: &mut Vec<RawIsland>,
+    versions: &mut Vec<u64>,
+    next_ver: &mut u64,
+    failed_split_pairs: &mut HashSet<(u64, u64)>,
     mesh: &Mesh,
     config: &UnfoldConfig,
     forced_cuts: &BTreeSet<usize>,
@@ -3672,6 +3748,7 @@ fn split_curved_thin_strips_for_merge(
     thin_indices.sort_by(|&a, &b| widths[a].total_cmp(&widths[b]).then_with(|| a.cmp(&b)));
 
     for a_idx in thin_indices {
+        let ver_a = versions[a_idx];
         let Some((cells_a, edges_a)) =
             extract_linear_cell_chain(&raw_islands[a_idx], mesh, cell_of)
         else {
@@ -3718,6 +3795,10 @@ fn split_curved_thin_strips_for_merge(
 
         for (b_idx, shared_set) in shared_by_nbr {
             if shared_set.len() < 3 {
+                continue;
+            }
+            let pair_key = ordered_ver_pair(ver_a, versions[b_idx]);
+            if failed_split_pairs.contains(&pair_key) {
                 continue;
             }
 
@@ -3789,30 +3870,38 @@ fn split_curved_thin_strips_for_merge(
                             (b_idx, a_idx)
                         };
                         raw_islands.remove(hi);
+                        versions.remove(hi);
                         raw_islands.remove(lo);
+                        versions.remove(lo);
 
+                        let mut push_isl = |isl: RawIsland| {
+                            raw_islands.push(isl);
+                            *next_ver += 1;
+                            versions.push(*next_ver);
+                        };
                         if let Some((merged1, new_j1, _)) = m1 {
                             for eid in new_j1 {
                                 joined_edges.insert(eid);
                             }
-                            raw_islands.push(merged1);
+                            push_isl(merged1);
                         } else {
-                            raw_islands.push(a_part1);
-                            raw_islands.push(b_for_1);
+                            push_isl(a_part1);
+                            push_isl(b_for_1);
                         }
                         if let Some((merged2, new_j2, _)) = m2 {
                             for eid in new_j2 {
                                 joined_edges.insert(eid);
                             }
-                            raw_islands.push(merged2);
+                            push_isl(merged2);
                         } else {
-                            raw_islands.push(a_part2);
-                            raw_islands.push(b_for_2);
+                            push_isl(a_part2);
+                            push_isl(b_for_2);
                         }
                         return true;
                     }
                 }
             }
+            failed_split_pairs.insert(pair_key);
         }
 
         // Case 2B: `a_idx` is an unsplit thin strip running alongside TWO already-split neighbor
@@ -3920,14 +4009,19 @@ fn split_curved_thin_strips_for_merge(
                         joined_edges.insert(eid);
                     }
                     raw_islands[target1] = merged1;
+                    *next_ver += 1;
+                    versions[target1] = *next_ver;
                 }
                 if let Some((merged2, new_j2, _)) = m2 {
                     for eid in new_j2 {
                         joined_edges.insert(eid);
                     }
                     raw_islands[target2] = merged2;
+                    *next_ver += 1;
+                    versions[target2] = *next_ver;
                 }
                 raw_islands.remove(a_idx);
+                versions.remove(a_idx);
                 return true;
             }
         }
@@ -3952,11 +4046,28 @@ fn merge_thin_parallel_strips(
     if config.min_strip_width_mm <= 0.1 || raw_islands.len() <= 1 {
         return;
     }
-    let max_rounds = raw_islands.len().clamp(4, 32);
+    let mut versions: Vec<u64> = (1..=(raw_islands.len() as u64)).collect();
+    let mut next_ver = raw_islands.len() as u64;
+    let mut failed_direct: HashSet<(u64, u64)> = HashSet::new();
+    let mut failed_split: HashSet<(u64, u64)> = HashSet::new();
+
+    let max_rounds = raw_islands.len().clamp(4, 48);
     for _ in 0..max_rounds {
-        let merged = merge_thin_strips_direct(raw_islands, mesh, config, forced_cuts, joined_edges);
+        let merged = merge_thin_strips_direct(
+            raw_islands,
+            &mut versions,
+            &mut next_ver,
+            &mut failed_direct,
+            mesh,
+            config,
+            forced_cuts,
+            joined_edges,
+        );
         let split_merged = split_curved_thin_strips_for_merge(
             raw_islands,
+            &mut versions,
+            &mut next_ver,
+            &mut failed_split,
             mesh,
             config,
             forced_cuts,
@@ -3965,6 +4076,203 @@ fn merge_thin_parallel_strips(
             joined_edges,
         );
         if !merged && !split_merged {
+            break;
+        }
+    }
+}
+
+/// Computes `(area_mm2, max_bbox_span_mm, cell_count)` for a `RawIsland` in O(|faces|).
+fn raw_island_size_stats(island: &RawIsland, cell_of: &[usize]) -> (f64, f64, usize) {
+    let mut area = 0.0_f64;
+    let mut bb = BBox2::empty();
+    let mut cells: Vec<usize> = Vec::new();
+    for f in &island.faces {
+        let [p0, p1, p2] = f.vertices_2d;
+        area += 0.5 * (p1 - p0).perp_dot(p2 - p0).abs();
+        for pt in [p0, p1, p2] {
+            bb.expand_point(pt);
+        }
+        let cid = cell_of[f.face_id];
+        if !cells.contains(&cid) {
+            cells.push(cid);
+        }
+    }
+    let span = if bb.is_valid() {
+        bb.width().max(bb.height())
+    } else {
+        0.0
+    };
+    (area, span, cells.len())
+}
+
+/// Auto-attaches small multi-cell detail scraps (e.g. 1–4 tiny quads from eyes, claw tips,
+/// or joint corners) onto adjacent larger islands whenever strictly 2D overlap-free and within
+/// printable page bounds. Uses versioned failed-pair memoization for O(I) speed.
+#[allow(clippy::too_many_lines)]
+fn absorb_small_islands_into_neighbors(
+    raw_islands: &mut Vec<RawIsland>,
+    mesh: &Mesh,
+    config: &UnfoldConfig,
+    forced_cuts: &BTreeSet<usize>,
+    cell_of: &[usize],
+    joined_edges: &mut BTreeSet<usize>,
+) {
+    // Preserve strict razor-straight strip modes when user explicitly requests <= 19° bend limit.
+    if raw_islands.len() <= 1 || config.strip_max_bend_deg < 20.0 {
+        return;
+    }
+
+    let base_w = config.min_strip_width_mm.max(8.0);
+    let small_area_cap = (base_w * 1.8).powi(2); // ~207 mm² at 8 mm
+    let small_span_cap = base_w * 2.5; // ~20 mm at 8 mm
+    let scale = config.scale;
+
+    let mut stats: Vec<(f64, f64, usize)> = raw_islands
+        .iter()
+        .map(|isl| raw_island_size_stats(isl, cell_of))
+        .collect();
+    let mut versions: Vec<u64> = (1..=(raw_islands.len() as u64)).collect();
+    let mut next_ver = raw_islands.len() as u64;
+    let mut failed_pairs: HashSet<(u64, u64)> = HashSet::new();
+
+    let mut face_owner = vec![usize::MAX; mesh.faces().len()];
+    for (idx, isl) in raw_islands.iter().enumerate() {
+        for f in &isl.faces {
+            face_owner[f.face_id] = idx;
+        }
+    }
+
+    let max_iters = raw_islands.len().saturating_mul(2).max(4);
+    for _ in 0..max_iters {
+        let count = raw_islands.len();
+        if count <= 1 {
+            break;
+        }
+
+        let mut small_indices: Vec<usize> = (0..count)
+            .filter(|&i| {
+                let (area, span, cells) = stats[i];
+                cells <= 4 && area <= small_area_cap && span <= small_span_cap
+            })
+            .collect();
+        if small_indices.is_empty() {
+            break;
+        }
+        // Smallest scraps attach first so tiny tips fold onto their neighboring larger piece cleanly.
+        small_indices.sort_by(|&a, &b| stats[a].0.total_cmp(&stats[b].0).then_with(|| a.cmp(&b)));
+
+        let mut attached_any = false;
+
+        for s_idx in small_indices {
+            let (s_area, _, _) = stats[s_idx];
+            let s_ver = versions[s_idx];
+
+            let mut shared_by_nbr: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+            for f in &raw_islands[s_idx].faces {
+                if let Some(f_edges) = mesh.face_edges(f.face_id) {
+                    for eid in f_edges {
+                        if forced_cuts.contains(&eid) {
+                            continue;
+                        }
+                        if let Some(other_f) = mesh.edges()[eid].other_face(f.face_id) {
+                            let n_idx = face_owner[other_f];
+                            if n_idx != usize::MAX && n_idx != s_idx {
+                                shared_by_nbr.entry(n_idx).or_default().insert(eid);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut best: Option<(f64, usize, RawIsland, Vec<usize>)> = None;
+
+            for (n_idx, shared_set) in shared_by_nbr {
+                let pair_key = ordered_ver_pair(s_ver, versions[n_idx]);
+                if failed_pairs.contains(&pair_key) {
+                    continue;
+                }
+                let shared_eids: Vec<usize> = shared_set.into_iter().collect();
+                // Try the longest and flattest shared edges first (up to 3 candidates).
+                let mut cand_edges = shared_eids.clone();
+                cand_edges.sort_by(|&a, &b| {
+                    mesh.edges()[b]
+                        .length
+                        .total_cmp(&mesh.edges()[a].length)
+                        .then_with(|| {
+                            mesh.edges()[a]
+                                .dihedral_angle_rad
+                                .abs()
+                                .total_cmp(&mesh.edges()[b].dihedral_angle_rad.abs())
+                        })
+                });
+                cand_edges.truncate(3);
+
+                let (n_area, n_span, _) = stats[n_idx];
+                let mut nbr_best: Option<(f64, RawIsland, Vec<usize>)> = None;
+                for hinge_eid in cand_edges {
+                    if let Some((merged, newly_joined, _)) = try_rigid_merge_raw_islands(
+                        &raw_islands[n_idx],
+                        &raw_islands[s_idx],
+                        hinge_eid,
+                        &shared_eids,
+                        mesh,
+                        config,
+                        forced_cuts,
+                        false,
+                    ) {
+                        let (_, merged_span, _) = raw_island_size_stats(&merged, cell_of);
+                        let span_growth = (merged_span - n_span).max(0.0);
+                        let larger_bonus = if n_area > s_area * 2.0 {
+                            300.0 + n_area.min(2000.0) * 0.15
+                        } else {
+                            n_area * 0.15
+                        };
+                        let edge = &mesh.edges()[hinge_eid];
+                        let score = larger_bonus
+                            + edge.length * scale * 25.0
+                            + (newly_joined.len() as f64) * 40.0
+                            - edge.dihedral_angle_rad.abs() * 15.0
+                            - span_growth * 3.0;
+                        if nbr_best.as_ref().is_none_or(|b| score > b.0) {
+                            nbr_best = Some((score, merged, newly_joined));
+                        }
+                    }
+                }
+
+                if let Some((score, merged, newly_joined)) = nbr_best {
+                    if best.as_ref().is_none_or(|b| score > b.0) {
+                        best = Some((score, n_idx, merged, newly_joined));
+                    }
+                } else {
+                    failed_pairs.insert(pair_key);
+                }
+            }
+
+            if let Some((_, n_idx, merged, newly_joined)) = best {
+                stats[n_idx] = raw_island_size_stats(&merged, cell_of);
+                raw_islands[n_idx] = merged;
+                next_ver += 1;
+                versions[n_idx] = next_ver;
+                for f in &raw_islands[n_idx].faces {
+                    face_owner[f.face_id] = n_idx;
+                }
+                raw_islands.swap_remove(s_idx);
+                versions.swap_remove(s_idx);
+                stats.swap_remove(s_idx);
+                if s_idx < raw_islands.len() {
+                    for f in &raw_islands[s_idx].faces {
+                        face_owner[f.face_id] = s_idx;
+                    }
+                }
+                for eid in newly_joined {
+                    joined_edges.insert(eid);
+                }
+                attached_any = true;
+                break;
+            }
+        }
+
+        if !attached_any {
             break;
         }
     }
@@ -4327,13 +4635,18 @@ fn compute_adjacency_order(
         placed[seed] = true;
         order.push(seed);
         let mut recent: Vec<usize> = vec![seed];
+        let mut frontier: BTreeSet<usize> = adj[seed]
+            .keys()
+            .copied()
+            .filter(|&nbr| !placed[nbr])
+            .collect();
         let mut remaining = comp.len() - 1;
 
         while remaining > 0 {
             let last = *recent.last().unwrap_or(&seed);
             let mut best: Option<(f64, usize)> = None;
 
-            for &cand in &comp {
+            for &cand in &frontier {
                 if placed[cand] {
                     continue;
                 }
@@ -4369,6 +4682,12 @@ fn compute_adjacency_order(
                 break;
             };
             placed[chosen] = true;
+            frontier.remove(&chosen);
+            for &nbr in adj[chosen].keys() {
+                if !placed[nbr] {
+                    frontier.insert(nbr);
+                }
+            }
             order.push(chosen);
             recent.push(chosen);
             remaining -= 1;
@@ -4418,16 +4737,20 @@ impl MaxRectsPage {
                 let max_x = (fr.max.x - w).max(fr.min.x);
                 let max_y = (fr.max.y - h).max(fr.min.y);
 
-                let mut candidates: Vec<Vec2> = vec![Vec2::new(fr.min.x, fr.min.y)];
-                if let Some(target) = neighbor_target {
+                let mut candidates = [Vec2::ZERO; 6];
+                candidates[0] = Vec2::new(fr.min.x, fr.min.y);
+                let cand_count = if let Some(target) = neighbor_target {
                     let cx = (target.x - w * 0.5).clamp(fr.min.x, max_x);
                     let cy = (target.y - h * 0.5).clamp(fr.min.y, max_y);
-                    candidates.push(Vec2::new(max_x, fr.min.y));
-                    candidates.push(Vec2::new(fr.min.x, max_y));
-                    candidates.push(Vec2::new(max_x, max_y));
-                    candidates.push(Vec2::new(cx, fr.min.y));
-                    candidates.push(Vec2::new(fr.min.x, cy));
-                }
+                    candidates[1] = Vec2::new(max_x, fr.min.y);
+                    candidates[2] = Vec2::new(fr.min.x, max_y);
+                    candidates[3] = Vec2::new(max_x, max_y);
+                    candidates[4] = Vec2::new(cx, fr.min.y);
+                    candidates[5] = Vec2::new(fr.min.x, cy);
+                    6
+                } else {
+                    1
+                };
 
                 let rot_penalty = match preferred_rot_90 {
                     Some(pref) if pref != rot_90 => 28.0,
@@ -4436,7 +4759,7 @@ impl MaxRectsPage {
                 };
                 let short_side_fit = (fw - w).min(fh - h).max(0.0);
 
-                for pos in candidates {
+                for &pos in &candidates[..cand_count] {
                     let center = Vec2::new(pos.x + w * 0.5, pos.y + h * 0.5);
                     let dist_cost = neighbor_target.map_or(0.0, |t| center.distance(t) * 3.0);
                     let score =
@@ -4508,11 +4831,11 @@ impl MaxRectsPage {
                 pruned.push(*a);
             }
         }
-        if pruned.len() > 128 {
+        if pruned.len() > 64 {
             pruned.sort_by(|a, b| {
                 (b.width() * b.height()).total_cmp(&(a.width() * a.height()))
             });
-            pruned.truncate(128);
+            pruned.truncate(64);
         }
         self.free_rects = pruned;
     }
