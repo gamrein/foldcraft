@@ -128,7 +128,7 @@ pub fn build_scene_3d_cached(
             camera,
             viewport,
             *options,
-            *interaction,
+            interaction,
         );
         if options.show_dimensions {
             build_dimension_annotations(
@@ -340,7 +340,7 @@ fn project_mesh(
     camera: &OrbitCamera3D,
     viewport: Rect2,
     options: View3DOptions,
-    interaction: InteractionState,
+    interaction: &InteractionState,
 ) {
     let Some(frame) = CamFrame::new(camera, viewport) else {
         return;
@@ -546,6 +546,182 @@ fn project_mesh(
             None
         },
     );
+
+    if let Some(pat) = pattern {
+        push_3d_flap_arrows(scene, mesh, pat, &frame, interaction);
+    }
+}
+
+/// Draws Pepakura-style 3D surface arrows from hovered/selected cut seams onto the face/island
+/// that currently owns the glue flap (or a crisp 'x' if the flap is turned off).
+#[allow(clippy::too_many_lines)]
+fn push_3d_flap_arrows(
+    scene: &mut Scene3D,
+    mesh: &Mesh,
+    pattern: &UnfoldedPattern,
+    frame: &CamFrame,
+    interaction: &InteractionState,
+) {
+    let in_flap_mode = interaction.tool == ToolMode::EditFlaps;
+    if !in_flap_mode && interaction.selected_flap_edges.is_empty() {
+        return;
+    }
+
+    let mut targets: Vec<(usize, bool)> = Vec::new();
+    for &eid in &interaction.selected_flap_edges {
+        targets.push((eid, true));
+    }
+    if in_flap_mode
+        && let Some(hov_eid) = interaction.hovered_edge
+        && !interaction.selected_flap_edges.contains(&hov_eid)
+    {
+        targets.push((hov_eid, false));
+    }
+    if targets.is_empty() {
+        return;
+    }
+
+    let verts = mesh.vertices();
+    let faces = mesh.faces();
+    let edges = mesh.edges();
+
+    for (eid, is_selected) in targets {
+        let Some(edge) = edges.get(eid) else {
+            continue;
+        };
+        if !pattern.cut_edges.contains(&eid) {
+            continue;
+        }
+        let v0 = verts[edge.v0];
+        let v1 = verts[edge.v1];
+        let mid_3d = (v0 + v1) * 0.5;
+        let Some(mid_proj) = frame.project_cam(frame.world_to_cam(mid_3d)) else {
+            continue;
+        };
+
+        // Determine which 3D face (face_a or face_b) carries this edge's glue flap (works for both
+        // inter-island seams and self-seams on a single island).
+        let mut owning_face: Option<usize> = None;
+        for island in &pattern.islands {
+            let Some(flap) = island.flaps.iter().find(|f| f.mesh_edge_id == eid) else {
+                continue;
+            };
+            let first_face = island.faces.iter().find(|f| f.face_id == edge.face_a);
+            let second_face = edge
+                .face_b
+                .and_then(|fb| island.faces.iter().find(|f| f.face_id == fb));
+            match (first_face, second_face) {
+                (Some(_), None) => {
+                    owning_face = Some(edge.face_a);
+                }
+                (None, Some(_)) => {
+                    owning_face = edge.face_b;
+                }
+                (Some(_), Some(fb_u)) => {
+                    let b0 = flap.polygon[0];
+                    let b1 = flap.polygon[3];
+                    let tol_sq = (b0.distance(b1) * 1e-3).max(1e-2).powi(2);
+                    let fb_has_b0 = fb_u
+                        .vertices_2d
+                        .iter()
+                        .any(|&v| (v - b0).length_sq() <= tol_sq);
+                    let fb_has_b1 = fb_u
+                        .vertices_2d
+                        .iter()
+                        .any(|&v| (v - b1).length_sq() <= tol_sq);
+                    owning_face = if fb_has_b0 && fb_has_b1 {
+                        edge.face_b
+                    } else {
+                        Some(edge.face_a)
+                    };
+                }
+                (None, None) => {}
+            }
+            if owning_face.is_some() {
+                break;
+            }
+        }
+
+        let Some(owner_fid) = owning_face else {
+            // Flap is turned Off on this cut seam -> draw crisp 'x' marker at the 3D seam midpoint.
+            let c = mid_proj.screen;
+            let r = 5.0;
+            scene.highlight_lines.push(DrawLine {
+                p0: Vec2::new(c.x - r, c.y - r),
+                p1: Vec2::new(c.x + r, c.y + r),
+                color: palette::ACTION_CUT_PREVIEW,
+                width_px: 2.4,
+                style: LineStyle::Solid,
+            });
+            scene.highlight_lines.push(DrawLine {
+                p0: Vec2::new(c.x - r, c.y + r),
+                p1: Vec2::new(c.x + r, c.y - r),
+                color: palette::ACTION_CUT_PREVIEW,
+                width_px: 2.4,
+                style: LineStyle::Solid,
+            });
+            continue;
+        };
+
+        let tri = faces[owner_fid];
+        let Some(opp_vid) = tri.into_iter().find(|&v| v != edge.v0 && v != edge.v1) else {
+            continue;
+        };
+        let edge_vec = v1 - v0;
+        let Some(e_dir) = edge_vec.normalized() else {
+            continue;
+        };
+        let to_opp = verts[opp_vid] - mid_3d;
+        let perp = to_opp - e_dir * to_opp.dot(e_dir);
+        let alt = perp.length();
+        let Some(inward_dir) = perp.normalized() else {
+            continue;
+        };
+        let step_3d = (alt * 0.6).min(edge_vec.length() * 0.5).max(1e-3);
+        let tip_3d = mid_3d + inward_dir * step_3d;
+        let Some(tip_proj) = frame.project_cam(frame.world_to_cam(tip_3d)) else {
+            continue;
+        };
+
+        let screen_delta = tip_proj.screen - mid_proj.screen;
+        let Some(s_dir) = screen_delta.normalized() else {
+            continue;
+        };
+        let arrow_len = screen_delta.length().clamp(16.0, 34.0);
+        let start = mid_proj.screen;
+        let tip = start + s_dir * arrow_len;
+        let s_perp = Vec2::new(-s_dir.y, s_dir.x);
+        let head_len = (arrow_len * 0.38).clamp(5.5, 10.0);
+        let wing_w = head_len * 0.62;
+        let wing_base = tip - s_dir * head_len;
+        let color = if is_selected {
+            palette::FLAP_SELECTED
+        } else {
+            palette::FLAP_ARROW_ACTIVE
+        };
+
+        scene.highlight_lines.push(DrawLine {
+            p0: start,
+            p1: tip,
+            color,
+            width_px: 2.8,
+            style: LineStyle::Solid,
+        });
+        scene.highlight_lines.push(DrawLine {
+            p0: tip,
+            p1: wing_base + s_perp * wing_w,
+            color,
+            width_px: 2.8,
+            style: LineStyle::Solid,
+        });
+        scene.highlight_lines.push(DrawLine {
+            p0: tip,
+            p1: wing_base - s_perp * wing_w,
+            color,
+            width_px: 2.8,
+            style: LineStyle::Solid,
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -557,7 +733,7 @@ fn project_mesh_edges(
     face_visible: &[bool],
     selected_face_mask: &[bool],
     options: View3DOptions,
-    interaction: InteractionState,
+    interaction: &InteractionState,
     occluder_grid: Option<&ScreenTriGrid>,
 ) {
     let effective_cull = options.backface_culling && options.opacity >= 0.995;
@@ -575,7 +751,8 @@ fn project_mesh_edges(
         let vis_a = face_visible[edge.face_a];
         let vis_b = edge.face_b.is_some_and(|fb| face_visible[fb]);
         let is_hovered = interaction.hovered_edge == Some(edge.id);
-        if !is_hovered && effective_cull && !vis_a && !vis_b {
+        let is_flap_selected = interaction.selected_flap_edges.contains(&edge.id);
+        if !is_hovered && !is_flap_selected && effective_cull && !vis_a && !vis_b {
             continue;
         }
 
@@ -585,7 +762,7 @@ fn project_mesh_edges(
         let sel_b = edge.face_b.is_some_and(|fb| selected_face_mask[fb]);
         let is_selected_border = is_open_cut && (sel_a || sel_b);
 
-        if is_hovered {
+        if is_hovered || is_flap_selected {
             let hover_pts = if is_open_cut {
                 projected.unsplit_edge(edge.v0, edge.v1)
             } else {
@@ -594,21 +771,26 @@ fn project_mesh_edges(
                     .or_else(|| projected.unsplit_edge(edge.v0, edge.v1))
             };
             if let Some((p0, p1)) = hover_pts {
-                let color = match interaction.tool {
-                    ToolMode::CutJoin if !edge.is_boundary() => {
-                        if is_cut {
-                            palette::ACTION_JOIN_PREVIEW
-                        } else {
-                            palette::ACTION_CUT_PREVIEW
+                let color = if is_flap_selected {
+                    palette::FLAP_SELECTED
+                } else {
+                    match interaction.tool {
+                        ToolMode::CutJoin if !edge.is_boundary() => {
+                            if is_cut {
+                                palette::ACTION_JOIN_PREVIEW
+                            } else {
+                                palette::ACTION_CUT_PREVIEW
+                            }
                         }
+                        ToolMode::EditFlaps => palette::FLAP_ARROW_ACTIVE,
+                        _ => palette::HOVER_EDGE,
                     }
-                    _ => palette::HOVER_EDGE,
                 };
                 scene.highlight_lines.push(DrawLine {
                     p0: p0.screen,
                     p1: p1.screen,
                     color,
-                    width_px: 3.8,
+                    width_px: if is_hovered { 3.8 } else { 3.2 },
                     style: LineStyle::Solid,
                 });
             }

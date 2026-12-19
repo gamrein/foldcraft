@@ -2,8 +2,9 @@ use foldcraft_math::{Transform2D, Vec2};
 
 use crate::flaps::collect_cut_occurrences;
 use crate::{
-    CoreError, Document, FlapConfig, FlapPlacement, IslandFlapAction, Mesh, ScaleAxis,
-    UnfoldConfig, edge_sheet_outward_normal, find_edge_loop, find_seam_chain, pack_islands_shelf,
+    CoreError, Document, FlapConfig, FlapPlacement, IslandFlapAction, Mesh, MultiFlapAction,
+    ScaleAxis, UnfoldConfig, edge_sheet_outward_normal, find_edge_loop, find_seam_chain,
+    pack_islands_shelf,
 };
 
 /// Metadata describing an engine command in the ArtCraft-style command registry.
@@ -76,6 +77,12 @@ pub const COMMAND_REGISTRY: &[CommandSpec] = &[
         label: "Naht-Kette Laschen umschalten",
         shortcut: Some("Shift+Klick"),
         description: "Schaltet alle zusammenhängenden Klebelaschen entlang einer Naht gemeinsam um",
+    },
+    CommandSpec {
+        id: "flap.multi_action",
+        label: "Ausgewählte Laschen wechseln",
+        shortcut: Some("Space"),
+        description: "Wechselt, schaltet oder deaktiviert alle mehrfach ausgewählten Klebelaschen gemeinsam",
     },
     CommandSpec {
         id: "flap.island_action",
@@ -152,6 +159,11 @@ pub enum Command {
     CycleEdgeFlap(usize),
     /// Cycle glue flap placement for the entire contiguous seam chain containing `edge_id`.
     CycleSeamChainFlaps(usize),
+    /// Batch-update glue flaps for a multi-selected set of cut edge IDs in one atomic Undo step.
+    ApplyMultiFlapAction {
+        edge_ids: Vec<usize>,
+        action: MultiFlapAction,
+    },
     /// Batch-update all paired cut flaps belonging to `island_id` (all on/off/flip/one side).
     SetIslandFlaps {
         island_id: usize,
@@ -192,6 +204,7 @@ impl Command {
             Self::ResetSeams => "seam.reset",
             Self::CycleEdgeFlap(_) => "flap.cycle",
             Self::CycleSeamChainFlaps(_) => "flap.cycle_chain",
+            Self::ApplyMultiFlapAction { .. } => "flap.multi_action",
             Self::SetIslandFlaps { .. } => "flap.island_action",
             Self::UpdateFlapConfig(_) => "flap.config",
             Self::ResetFlaps => "flap.reset",
@@ -216,6 +229,7 @@ impl Command {
             Self::ResetSeams => "Nähte zurücksetzen",
             Self::CycleEdgeFlap(_) => "Klebelasche umschalten",
             Self::CycleSeamChainFlaps(_) => "Naht-Kette Laschen",
+            Self::ApplyMultiFlapAction { .. } => "Ausgewählte Laschen",
             Self::SetIslandFlaps { .. } => "Insel-Laschen anpassen",
             Self::UpdateFlapConfig(_) => "Klebelaschen-Stil",
             Self::ResetFlaps => "Laschen zurücksetzen",
@@ -389,6 +403,9 @@ fn apply_command(doc: &mut Document, cmd: Command) -> Result<(), CoreError> {
         }
         Command::CycleEdgeFlap(edge_id) => apply_cycle_edge_flap(doc, edge_id),
         Command::CycleSeamChainFlaps(edge_id) => apply_cycle_seam_chain_flaps(doc, edge_id),
+        Command::ApplyMultiFlapAction { edge_ids, action } => {
+            apply_multi_flap_action(doc, &edge_ids, action)
+        }
         Command::SetIslandFlaps { island_id, action } => {
             apply_island_flap_action(doc, island_id, action)
         }
@@ -610,6 +627,64 @@ fn apply_cycle_seam_chain_flaps(doc: &mut Document, edge_id: usize) -> Result<()
             doc.flap_overrides.remove(&eid);
         } else {
             doc.flap_overrides.insert(eid, next);
+        }
+    }
+    doc.regenerate_flaps_in_place()?;
+    Ok(())
+}
+
+fn apply_multi_flap_action(
+    doc: &mut Document,
+    edge_ids: &[usize],
+    action: MultiFlapAction,
+) -> Result<(), CoreError> {
+    let mesh = doc.mesh.as_ref().ok_or(CoreError::NoMeshLoaded)?;
+    let edge_count = mesh.edges().len();
+    let Some(pattern) = doc.pattern.as_ref() else {
+        return Err(CoreError::NoMeshLoaded);
+    };
+    let cut_occurrences = collect_cut_occurrences(&pattern.islands);
+
+    let mut updates: Vec<(usize, FlapPlacement)> = Vec::with_capacity(edge_ids.len());
+    for &eid in edge_ids {
+        if eid >= edge_count {
+            continue;
+        }
+        let Some(occs) = cut_occurrences.get(&eid) else {
+            continue;
+        };
+        if occs.len() != 2 {
+            continue;
+        }
+        let has_a = pattern.islands[occs[0].0].edges[occs[0].1].has_flap;
+
+        let desired = match action {
+            MultiFlapAction::SwapSide => {
+                if has_a {
+                    FlapPlacement::SideB
+                } else {
+                    FlapPlacement::SideA
+                }
+            }
+            MultiFlapAction::Cycle => {
+                let current = doc
+                    .flap_overrides
+                    .get(&eid)
+                    .copied()
+                    .unwrap_or(FlapPlacement::Auto);
+                current.next_cycle()
+            }
+            MultiFlapAction::TurnOff => FlapPlacement::None,
+            MultiFlapAction::ResetAuto => FlapPlacement::Auto,
+        };
+        updates.push((eid, desired));
+    }
+
+    for (eid, placement) in updates {
+        if placement == FlapPlacement::Auto {
+            doc.flap_overrides.remove(&eid);
+        } else {
+            doc.flap_overrides.insert(eid, placement);
         }
     }
     doc.regenerate_flaps_in_place()?;
@@ -1521,6 +1596,138 @@ mod tests {
                     "local Join must not move untouched island face {fid}!"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn dynamic_flap_height_adapts_to_part_size_and_respects_max_height() {
+        let flap_height = |flap: &crate::GlueFlap| -> f64 {
+            let b0 = flap.polygon[0];
+            let b1 = flap.polygon[3];
+            let tip = (flap.polygon[1] + flap.polygon[2]) * 0.5;
+            let dir = (b1 - b0).normalized().expect("edge dir");
+            (tip - b0).perp_dot(dir).abs()
+        };
+
+        // Small 8 mm cube vs large 50 mm cube with max flap height = 8.0 mm
+        let mut small_eng = CommandEngine::default();
+        small_eng
+            .execute(Command::LoadMesh {
+                name: "small".to_string(),
+                mesh: primitives::cube(8.0).expect("small cube"),
+            })
+            .expect("load");
+        let mut cfg = UnfoldConfig::default();
+        cfg.flaps.width_mm = 8.0;
+        cfg.flaps.dynamic_height = true;
+        small_eng.execute(Command::UpdateConfig(cfg)).expect("unfold");
+
+        let small_pat = small_eng.document().pattern.as_ref().expect("small pat");
+        let small_max_h = small_pat
+            .islands
+            .iter()
+            .flat_map(|i| &i.flaps)
+            .map(flap_height)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            small_max_h > 1.5 && small_max_h <= 3.0,
+            "8mm cube dynamic flap height should scale down to ~2.8mm (got {small_max_h:.2}mm)"
+        );
+
+        let mut large_eng = CommandEngine::default();
+        large_eng
+            .execute(Command::LoadMesh {
+                name: "large".to_string(),
+                mesh: primitives::cube(50.0).expect("large cube"),
+            })
+            .expect("load");
+        large_eng.execute(Command::UpdateConfig(cfg)).expect("unfold");
+
+        let large_pat = large_eng.document().pattern.as_ref().expect("large pat");
+        let large_max_h = large_pat
+            .islands
+            .iter()
+            .flat_map(|i| &i.flaps)
+            .map(flap_height)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            (large_max_h - 8.0).abs() < 0.05,
+            "50mm cube should reach configured max height 8.0mm (got {large_max_h:.2}mm)"
+        );
+        assert!(
+            small_max_h < large_max_h * 0.5,
+            "small part flaps must be dynamically smaller than large part flaps"
+        );
+    }
+
+    #[test]
+    fn multi_flap_selection_swaps_all_selected_flaps_in_single_undo_step() {
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "ico".to_string(),
+                mesh: primitives::icosahedron(35.0).expect("ico"),
+            })
+            .expect("load");
+        let cfg = UnfoldConfig {
+            strategy: crate::UnfoldStrategy::Strips,
+            ..UnfoldConfig::default()
+        };
+        engine.execute(Command::UpdateConfig(cfg)).expect("unfold");
+
+        let pat0 = engine.document().pattern.as_ref().expect("pat");
+        let occs0 = collect_cut_occurrences(&pat0.islands);
+        let target_edges: Vec<usize> = occs0
+            .iter()
+            .filter(|(_, o)| o.len() == 2 && o[0].0 != o[1].0)
+            .take(3)
+            .map(|(&eid, _)| eid)
+            .collect();
+        assert_eq!(target_edges.len(), 3);
+
+        let owner_before: Vec<Option<usize>> = target_edges
+            .iter()
+            .map(|&eid| {
+                pat0.islands
+                    .iter()
+                    .find(|i| i.flaps.iter().any(|f| f.mesh_edge_id == eid))
+                    .map(|i| i.id)
+            })
+            .collect();
+
+        let undo_before = engine.undo_labels().len();
+        engine
+            .execute(Command::ApplyMultiFlapAction {
+                edge_ids: target_edges.clone(),
+                action: MultiFlapAction::SwapSide,
+            })
+            .expect("multi swap");
+        assert_eq!(engine.undo_labels().len(), undo_before + 1);
+
+        let pat1 = engine.document().pattern.as_ref().expect("pat1");
+        for (&eid, &prev_owner) in target_edges.iter().zip(&owner_before) {
+            let new_owner = pat1
+                .islands
+                .iter()
+                .find(|i| i.flaps.iter().any(|f| f.mesh_edge_id == eid))
+                .map(|i| i.id);
+            assert!(new_owner.is_some());
+            assert_ne!(
+                new_owner, prev_owner,
+                "SwapSide must move flap for edge {eid} to the opposite island"
+            );
+        }
+
+        // Undo restores all 3 flaps atomically
+        engine.undo().expect("undo");
+        let pat_undo = engine.document().pattern.as_ref().expect("pat_undo");
+        for (&eid, &prev_owner) in target_edges.iter().zip(&owner_before) {
+            let restored = pat_undo
+                .islands
+                .iter()
+                .find(|i| i.flaps.iter().any(|f| f.mesh_edge_id == eid))
+                .map(|i| i.id);
+            assert_eq!(restored, prev_owner);
         }
     }
 }

@@ -20,7 +20,7 @@ pub use document::{Document, ScaleAxis};
 pub use error::CoreError;
 pub use flaps::{
     FlapConfig, FlapPlacement, FlapSideRule, FlapStyle, GlueFlap, IslandFlapAction,
-    edge_sheet_outward_normal, find_seam_chain, generate_flaps_and_pair_ids,
+    MultiFlapAction, edge_sheet_outward_normal, find_seam_chain, generate_flaps_and_pair_ids,
 };
 pub use material::{Material, TextureImage, generate_craft_dice_atlas};
 pub use mesh::{FoldKind, Mesh, MeshEdge, MeshStats};

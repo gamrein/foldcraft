@@ -50,14 +50,15 @@ pub fn serialize_project(doc: &Document) -> String {
     };
     let _ = writeln!(
         out,
-        "FLAPS {} {} {:.6} {:.6} {:.6} {} {}",
+        "FLAPS {} {} {:.6} {:.6} {:.6} {} {} {}",
         u8::from(f.enabled),
         style_str,
         f.width_mm,
         f.angle_deg,
         f.min_edge_length_mm,
         u8::from(f.color_flaps),
-        f.side_rule.as_str()
+        f.side_rule.as_str(),
+        u8::from(f.dynamic_height)
     );
 
     for &eid in &doc.forced_cuts {
@@ -237,6 +238,7 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
                     .next()
                     .and_then(FlapSideRule::from_str_opt)
                     .unwrap_or(FlapSideRule::Auto);
+                let dynamic_height = parts.next() != Some("0");
                 config.flaps = FlapConfig {
                     enabled,
                     style,
@@ -245,6 +247,7 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
                     min_edge_length_mm,
                     color_flaps,
                     side_rule,
+                    dynamic_height,
                 };
             }
             "FORCED_CUT" => {

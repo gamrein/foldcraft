@@ -19,8 +19,8 @@ pub use camera2d::SheetCamera2D;
 pub use camera3d::{OrbitCamera3D, ProjectedPoint};
 pub use controller::{AppController, SampleModel};
 pub use picking::{
-    pick_2d_edge, pick_2d_face_and_island, pick_3d_edge, pick_3d_face, point_in_triangle,
-    point_to_segment_distance,
+    pick_2d_cut_edges_in_rect, pick_2d_edge, pick_2d_face_and_island, pick_2d_flap, pick_3d_edge,
+    pick_3d_face, point_in_triangle, point_to_segment_distance,
 };
 pub use preview::render_split_preview_svg;
 pub use render2d::{

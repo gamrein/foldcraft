@@ -307,6 +307,133 @@ pub fn pick_2d_face_and_island(
     None
 }
 
+/// Picks a 2D glue flap whose trapezoid polygon contains `cursor_px`.
+///
+/// Returns `(island_id, mesh_edge_id)` so clicking or hovering directly inside a flap works seamlessly.
+pub fn pick_2d_flap(
+    pattern: &UnfoldedPattern,
+    camera_2d: &SheetCamera2D,
+    viewport_2d: Rect2,
+    cursor_px: Vec2,
+    live_override: Option<(usize, Transform2D)>,
+) -> Option<(usize, usize)> {
+    if !viewport_2d.contains(cursor_px) {
+        return None;
+    }
+
+    let cursor_mm = camera_2d.screen_to_mm(cursor_px, viewport_2d);
+    for island in pattern.islands.iter().rev() {
+        if live_override.is_none_or(|(id, _)| id != island.id) {
+            let bb = island.sheet_bbox();
+            if cursor_mm.x < bb.min.x - 1.0
+                || cursor_mm.x > bb.max.x + 1.0
+                || cursor_mm.y < bb.min.y - 1.0
+                || cursor_mm.y > bb.max.y + 1.0
+            {
+                continue;
+            }
+        }
+        let transform = effective_transform(island.id, island.transform, live_override);
+        for flap in &island.flaps {
+            for tri in flap.triangles() {
+                let s_tri = [
+                    camera_2d.mm_to_screen(transform.apply(tri[0]), viewport_2d),
+                    camera_2d.mm_to_screen(transform.apply(tri[1]), viewport_2d),
+                    camera_2d.mm_to_screen(transform.apply(tri[2]), viewport_2d),
+                ];
+                if point_in_triangle(cursor_px, s_tri) {
+                    return Some((island.id, flap.mesh_edge_id));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Collects all unique cut seam `mesh_edge_id`s whose 2D cut edge or glue flap touches `selection_rect_px`.
+pub fn pick_2d_cut_edges_in_rect(
+    pattern: &UnfoldedPattern,
+    camera_2d: &SheetCamera2D,
+    viewport_2d: Rect2,
+    selection_rect_px: Rect2,
+    live_override: Option<(usize, Transform2D)>,
+) -> Vec<usize> {
+    use std::collections::BTreeSet;
+
+    let mut selected = BTreeSet::new();
+    for island in &pattern.islands {
+        let transform = effective_transform(island.id, island.transform, live_override);
+        for edge in &island.edges {
+            if edge.kind != foldcraft_core::PatternEdgeKind::Cut {
+                continue;
+            }
+            let p0 = camera_2d.mm_to_screen(transform.apply(edge.p0), viewport_2d);
+            let p1 = camera_2d.mm_to_screen(transform.apply(edge.p1), viewport_2d);
+            let mid = (p0 + p1) * 0.5;
+            if selection_rect_px.contains(mid)
+                || selection_rect_px.contains(p0)
+                || selection_rect_px.contains(p1)
+                || segment_intersects_rect(p0, p1, selection_rect_px)
+            {
+                selected.insert(edge.mesh_edge_id);
+            }
+        }
+        for flap in &island.flaps {
+            let mut center = Vec2::ZERO;
+            let mut hit = false;
+            for &corner in &flap.polygon {
+                let sp = camera_2d.mm_to_screen(transform.apply(corner), viewport_2d);
+                center += sp;
+                if selection_rect_px.contains(sp) {
+                    hit = true;
+                }
+            }
+            if hit || selection_rect_px.contains(center * 0.25) {
+                selected.insert(flap.mesh_edge_id);
+            }
+        }
+    }
+    selected.into_iter().collect()
+}
+
+fn segment_intersects_rect(p0: Vec2, p1: Vec2, r: Rect2) -> bool {
+    let min_x = p0.x.min(p1.x);
+    let max_x = p0.x.max(p1.x);
+    let min_y = p0.y.min(p1.y);
+    let max_y = p0.y.max(p1.y);
+    if max_x < r.x || min_x > r.max_x() || max_y < r.y || min_y > r.max_y() {
+        return false;
+    }
+    // Liang-Barsky clip test
+    let dx = p1.x - p0.x;
+    let dy = p1.y - p0.y;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    for (p, q) in [
+        (-dx, p0.x - r.x),
+        (dx, r.max_x() - p0.x),
+        (-dy, p0.y - r.y),
+        (dy, r.max_y() - p0.y),
+    ] {
+        if p.abs() <= 1e-12 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+            if t0 > t1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub(crate) fn effective_transform(
     island_id: usize,
     base: Transform2D,

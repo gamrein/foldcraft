@@ -1,6 +1,8 @@
 //! Renderer-agnostic geometric primitives, colors, tool modes, and interaction state
 //! shared by both the native `egui`/`wgpu` desktop app and the headless SVG previewer.
 
+use std::collections::BTreeSet;
+
 use foldcraft_math::{Transform2D, Vec2};
 
 /// Active interactive tool in the FoldCraft desktop workspace.
@@ -41,13 +43,15 @@ impl ToolMode {
             }
             Self::CutJoin => "Klick: Kante trennen/verbinden · Shift+Klick: ganze Kanten-Schleife (Loop) · Rechts-Drag: Kamera",
             Self::MoveRotateIsland => "2D: Links-Drag auf Insel = Verschieben · Shift+Drag / Rechts-Drag = Drehen · Q/E = ±15°",
-            Self::EditFlaps => "Klick: Lasche umschalten · Shift+Klick: ganze Naht-Kette umschalten",
+            Self::EditFlaps => {
+                "Klick=Lasche wechseln · Ctrl+Klick / 2D-Rahmen=Mehrfachauswahl · Space=Auswahl wechseln · Shift+Klick=Naht-Kette · Rechts=Pan"
+            }
         }
     }
 }
 
 /// Live hover, selection, and in-progress drag preview state synchronized between 3D and 2D.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct InteractionState {
     pub tool: ToolMode,
     /// Currently hovered 3D mesh edge ID (highlighted in both 3D and all matching 2D segments).
@@ -58,6 +62,10 @@ pub struct InteractionState {
     pub hovered_island: Option<usize>,
     /// Currently selected 2D island ID.
     pub selected_island: Option<usize>,
+    /// Multi-selected cut seam edge IDs (`mesh_edge_id`) for batch flap switching.
+    pub selected_flap_edges: BTreeSet<usize>,
+    /// Active 2D screen-space marquee box while drag-selecting multiple flaps.
+    pub marquee_rect_2d: Option<Rect2>,
     /// Temporary transform override while interactively dragging/rotating an island.
     pub live_island_override: Option<(usize, Transform2D)>,
 }
@@ -302,6 +310,10 @@ pub mod palette {
     pub const HOVER_EDGE: Color = Color::rgb(6, 182, 212);
     pub const ACTION_CUT_PREVIEW: Color = Color::rgb(244, 63, 94);
     pub const ACTION_JOIN_PREVIEW: Color = Color::rgb(16, 185, 129);
+    pub const FLAP_ARROW_ACTIVE: Color = Color::rgb(16, 185, 129);
+    pub const FLAP_ARROW_SUBTLE: Color = Color::rgba(5, 150, 105, 195);
+    pub const FLAP_SELECTED: Color = Color::rgb(245, 158, 11);
+    pub const MARQUEE_FILL: Color = Color::rgba(245, 158, 11, 45);
     pub const SELECTION_BORDER: Color = Color::rgb(2, 132, 199);
     pub const OVERLAP_WARNING: Color = Color::rgb(220, 38, 38);
     pub const MARGIN_WARNING: Color = Color::rgb(217, 119, 6);

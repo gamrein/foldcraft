@@ -455,4 +455,87 @@ mod tests {
             "island should have moved on the 2D sheet"
         );
     }
+
+    #[test]
+    fn edit_flaps_renders_pepakura_arrows_and_supports_marquee_multi_select_swap() {
+        let mut ctrl = AppController::default();
+        ctrl.load_sample(SampleModel::Icosahedron);
+        ctrl.set_unfold_strategy(foldcraft_core::UnfoldStrategy::Strips);
+        ctrl.set_tool(crate::ToolMode::EditFlaps);
+
+        let vp_3d = Rect2::new(0.0, 0.0, 600.0, 600.0);
+        let vp_2d = Rect2::new(600.0, 0.0, 600.0, 600.0);
+        ctrl.fit_2d_camera(vp_2d);
+
+        // 1. Hovering directly inside a 2D glue flap trapezoid picks its cut seam and renders
+        //    Pepakura directional arrows in BOTH 2D and 3D!
+        let (flap_center_px, flap_eid) = {
+            let pat = ctrl.document().pattern.as_ref().expect("pattern");
+            let (island, flap) = pat
+                .islands
+                .iter()
+                .find_map(|i| i.flaps.first().map(|f| (i, f)))
+                .expect("at least one flap");
+            let c_mm = (flap.polygon[0] + flap.polygon[1] + flap.polygon[2] + flap.polygon[3]) * 0.25;
+            (
+                ctrl.camera_2d.mm_to_screen(island.to_sheet(c_mm), vp_2d),
+                flap.mesh_edge_id,
+            )
+        };
+
+        ctrl.hover_2d(flap_center_px, vp_2d);
+        assert_eq!(ctrl.interaction.hovered_edge, Some(flap_eid));
+
+        let (scene_3d, scene_2d) = ctrl.build_scenes(vp_3d, vp_2d);
+        // 3D highlight_lines must include the hovered edge (1) + 3-segment directional arrow (3) = 4 lines
+        assert!(
+            scene_3d
+                .highlight_lines
+                .iter()
+                .filter(|l| l.color == crate::palette::FLAP_ARROW_ACTIVE)
+                .count()
+                >= 4,
+            "3D EditFlaps hover must render edge highlight + 3-segment Pepakura arrow"
+        );
+        // 2D highlight_lines must include the active directional arrow on the hovered flap
+        assert!(
+            scene_2d
+                .highlight_lines
+                .iter()
+                .filter(|l| l.color == crate::palette::FLAP_ARROW_ACTIVE)
+                .count()
+                >= 3,
+            "2D EditFlaps hover must render directional flap arrow"
+        );
+
+        // 2. Dragging a 2D marquee box across the entire 2D viewport multi-selects multiple flaps
+        ctrl.begin_flap_marquee(foldcraft_math::Vec2::new(605.0, 5.0));
+        ctrl.update_flap_marquee(foldcraft_math::Vec2::new(1195.0, 595.0));
+        assert!(ctrl.interaction.marquee_rect_2d.is_some());
+        ctrl.commit_flap_marquee(vp_2d, false);
+        assert!(
+            ctrl.interaction.selected_flap_edges.len() >= 2,
+            "2D marquee box should select multiple cut seams/flaps"
+        );
+
+        // Both 3D and 2D scenes must render amber FLAP_SELECTED highlights & arrows
+        let (sel_3d, sel_2d) = ctrl.build_scenes(vp_3d, vp_2d);
+        assert!(
+            sel_3d
+                .highlight_lines
+                .iter()
+                .any(|l| l.color == crate::palette::FLAP_SELECTED)
+        );
+        assert!(
+            sel_2d
+                .highlight_lines
+                .iter()
+                .any(|l| l.color == crate::palette::FLAP_SELECTED)
+        );
+
+        // 3. Applying SwapSide swaps all selected flaps in one Undo step
+        let undo_before = ctrl.engine.undo_labels().len();
+        ctrl.apply_multi_flap_action(foldcraft_core::MultiFlapAction::SwapSide);
+        assert_eq!(ctrl.engine.undo_labels().len(), undo_before + 1);
+    }
 }

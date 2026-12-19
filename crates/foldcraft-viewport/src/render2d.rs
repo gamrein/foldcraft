@@ -175,10 +175,10 @@ pub fn build_scene_2d_full(
         camera,
         viewport,
         *options,
-        *interaction,
+        interaction,
     );
-    push_pattern_edges(&mut scene, pat, camera, viewport, *options, *interaction);
-    push_pattern_overlays(&mut scene, pat, camera, viewport, *options, *interaction);
+    push_pattern_edges(&mut scene, pat, camera, viewport, *options, interaction);
+    push_pattern_overlays(&mut scene, pat, camera, viewport, *options, interaction);
     scene
 }
 
@@ -252,7 +252,7 @@ fn push_island_fills(
     camera: &SheetCamera2D,
     viewport: Rect2,
     options: View2DOptions,
-    interaction: InteractionState,
+    interaction: &InteractionState,
 ) {
     if !options.fill_islands {
         return;
@@ -265,13 +265,20 @@ fn push_island_fills(
         // Glue flaps first (warm parchment or lightly tinted fill behind main faces)
         if options.show_flaps {
             for flap in &island.flaps {
-                let flap_fill = if color_flaps
+                let mut flap_fill = if color_flaps
                     && let Some(rgb) = flap.color_hint
                 {
                     Color::rgb(rgb[0], rgb[1], rgb[2]).blend(Color::rgb(255, 255, 255), 0.42)
                 } else {
                     palette::FLAP_FILL
                 };
+                if interaction.selected_flap_edges.contains(&flap.mesh_edge_id) {
+                    flap_fill = flap_fill.blend(palette::FLAP_SELECTED, 0.55);
+                } else if interaction.tool == ToolMode::EditFlaps
+                    && interaction.hovered_edge == Some(flap.mesh_edge_id)
+                {
+                    flap_fill = flap_fill.blend(palette::FLAP_ARROW_ACTIVE, 0.42);
+                }
                 for tri in flap.triangles() {
                     let p0 = camera.mm_to_screen(transform.apply(tri[0]), viewport);
                     let p1 = camera.mm_to_screen(transform.apply(tri[1]), viewport);
@@ -380,7 +387,7 @@ fn push_pattern_edges(
     camera: &SheetCamera2D,
     viewport: Rect2,
     options: View2DOptions,
-    interaction: InteractionState,
+    interaction: &InteractionState,
 ) {
     let draw_order = [
         PatternEdgeKind::Flat,
@@ -470,7 +477,7 @@ fn push_hovered_edge_highlights(
     pattern: &UnfoldedPattern,
     camera: &SheetCamera2D,
     viewport: Rect2,
-    interaction: InteractionState,
+    interaction: &InteractionState,
 ) {
     let Some(hovered_eid) = interaction.hovered_edge else {
         return;
@@ -506,6 +513,208 @@ fn push_hovered_edge_highlights(
     }
 }
 
+/// Draws a crisp 2D directional arrow (shaft + chevron wings) from `start` to `tip`.
+fn push_arrow_2d(
+    lines: &mut Vec<DrawLine>,
+    start: Vec2,
+    tip: Vec2,
+    color: Color,
+    width_px: f64,
+) {
+    let delta = tip - start;
+    let len = delta.length();
+    if len < 2.0 {
+        return;
+    }
+    let dir = delta * (1.0 / len);
+    let perp = Vec2::new(-dir.y, dir.x);
+    let head_len = (len * 0.42).clamp(4.0, 9.0);
+    let wing_w = head_len * 0.62;
+    let base = tip - dir * head_len;
+
+    lines.push(DrawLine {
+        p0: start,
+        p1: tip,
+        color,
+        width_px,
+        style: LineStyle::Solid,
+    });
+    lines.push(DrawLine {
+        p0: tip,
+        p1: base + perp * wing_w,
+        color,
+        width_px,
+        style: LineStyle::Solid,
+    });
+    lines.push(DrawLine {
+        p0: tip,
+        p1: base - perp * wing_w,
+        color,
+        width_px,
+        style: LineStyle::Solid,
+    });
+}
+
+fn push_cross_marker_2d(lines: &mut Vec<DrawLine>, center: Vec2, radius_px: f64, color: Color) {
+    lines.push(DrawLine {
+        p0: Vec2::new(center.x - radius_px, center.y - radius_px),
+        p1: Vec2::new(center.x + radius_px, center.y + radius_px),
+        color,
+        width_px: 2.2,
+        style: LineStyle::Solid,
+    });
+    lines.push(DrawLine {
+        p0: Vec2::new(center.x - radius_px, center.y + radius_px),
+        p1: Vec2::new(center.x + radius_px, center.y - radius_px),
+        color,
+        width_px: 2.2,
+        style: LineStyle::Solid,
+    });
+}
+
+/// Renders Pepakura-style directional arrows indicating which island owns each glue flap,
+/// plus multi-selected flap outlines and the active 2D marquee selection box.
+#[allow(clippy::too_many_lines)]
+fn push_flap_arrows_and_selection(
+    scene: &mut Scene2D,
+    pattern: &UnfoldedPattern,
+    camera: &SheetCamera2D,
+    viewport: Rect2,
+    options: View2DOptions,
+    interaction: &InteractionState,
+) {
+    let in_flap_mode = interaction.tool == ToolMode::EditFlaps;
+    let has_selection = !interaction.selected_flap_edges.is_empty();
+
+    if in_flap_mode || has_selection {
+        // Track which mesh edge IDs currently carry an active flap anywhere in the pattern.
+        let mut edges_with_flap = std::collections::BTreeSet::new();
+        for island in &pattern.islands {
+            for flap in &island.flaps {
+                edges_with_flap.insert(flap.mesh_edge_id);
+            }
+        }
+
+        for island in &pattern.islands {
+            let transform =
+                effective_transform(island.id, island.transform, interaction.live_island_override);
+
+            // Highlight both partner edges of any multi-selected flap seam in bright amber.
+            if has_selection {
+                for edge in &island.edges {
+                    if edge.kind == PatternEdgeKind::Cut
+                        && interaction.selected_flap_edges.contains(&edge.mesh_edge_id)
+                    {
+                        let p0 = camera.mm_to_screen(transform.apply(edge.p0), viewport);
+                        let p1 = camera.mm_to_screen(transform.apply(edge.p1), viewport);
+                        scene.highlight_lines.push(DrawLine {
+                            p0,
+                            p1,
+                            color: palette::FLAP_SELECTED,
+                            width_px: 3.0,
+                            style: LineStyle::Solid,
+                        });
+                    }
+                }
+            }
+
+            // Draw directional Pepakura arrows pointing outward into each owning glue flap.
+            if options.show_flaps {
+                for flap in &island.flaps {
+                    let is_sel = interaction.selected_flap_edges.contains(&flap.mesh_edge_id);
+                    let is_hov = interaction.hovered_edge == Some(flap.mesh_edge_id);
+                    if !in_flap_mode && !is_sel {
+                        continue;
+                    }
+
+                    let b0 = camera.mm_to_screen(transform.apply(flap.polygon[0]), viewport);
+                    let q0 = camera.mm_to_screen(transform.apply(flap.polygon[1]), viewport);
+                    let q1 = camera.mm_to_screen(transform.apply(flap.polygon[2]), viewport);
+                    let b1 = camera.mm_to_screen(transform.apply(flap.polygon[3]), viewport);
+
+                    if is_sel {
+                        let pts = [b0, q0, q1, b1];
+                        for seg in 0..3 {
+                            scene.highlight_lines.push(DrawLine {
+                                p0: pts[seg],
+                                p1: pts[seg + 1],
+                                color: palette::FLAP_SELECTED,
+                                width_px: 2.2,
+                                style: LineStyle::Solid,
+                            });
+                        }
+                    }
+
+                    let hinge_mid = (b0 + b1) * 0.5;
+                    let tip_mid = (q0 + q1) * 0.5;
+                    let out_vec = tip_mid - hinge_mid;
+                    let flap_h_px = out_vec.length();
+                    let edge_len_px = b0.distance(b1);
+                    if !is_sel && !is_hov && (edge_len_px < 12.0 || flap_h_px < 3.0) {
+                        continue;
+                    }
+                    let Some(out_dir) = out_vec.normalized() else {
+                        continue;
+                    };
+
+                    let tail_len = if is_sel || is_hov {
+                        (flap_h_px * 0.7).clamp(6.0, 12.0)
+                    } else {
+                        (flap_h_px * 0.5).clamp(4.0, 8.0)
+                    };
+                    let head_len = if is_sel || is_hov {
+                        (flap_h_px * 1.15).clamp(9.0, 18.0)
+                    } else {
+                        (flap_h_px * 0.95).clamp(6.5, 13.0)
+                    };
+                    let arrow_start = hinge_mid - out_dir * tail_len;
+                    let arrow_tip = hinge_mid + out_dir * head_len;
+                    let (arrow_color, arrow_w) = if is_sel {
+                        (palette::FLAP_SELECTED, 2.5)
+                    } else if is_hov {
+                        (palette::FLAP_ARROW_ACTIVE, 2.6)
+                    } else {
+                        (palette::FLAP_ARROW_SUBTLE, 1.6)
+                    };
+                    let target_lines = if is_sel || is_hov {
+                        &mut scene.highlight_lines
+                    } else {
+                        &mut scene.lines
+                    };
+                    push_arrow_2d(target_lines, arrow_start, arrow_tip, arrow_color, arrow_w);
+                }
+            }
+
+            // Show a crisp 'x' marker on hovered or selected cut seams whose flap is turned Off.
+            for edge in &island.edges {
+                if edge.kind != PatternEdgeKind::Cut {
+                    continue;
+                }
+                let is_sel = interaction.selected_flap_edges.contains(&edge.mesh_edge_id);
+                let is_hov = in_flap_mode && interaction.hovered_edge == Some(edge.mesh_edge_id);
+                if (is_sel || is_hov) && !edges_with_flap.contains(&edge.mesh_edge_id) {
+                    let p0 = camera.mm_to_screen(transform.apply(edge.p0), viewport);
+                    let p1 = camera.mm_to_screen(transform.apply(edge.p1), viewport);
+                    push_cross_marker_2d(
+                        &mut scene.highlight_lines,
+                        (p0 + p1) * 0.5,
+                        4.5,
+                        palette::ACTION_CUT_PREVIEW,
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(marquee) = interaction.marquee_rect_2d {
+        scene.overlay_rects.push(DrawRect {
+            rect: marquee,
+            fill: Some(palette::MARQUEE_FILL),
+            stroke: Some((palette::FLAP_SELECTED, 1.8, LineStyle::Dashed)),
+        });
+    }
+}
+
 fn transformed_island_bboxes(
     island: &foldcraft_core::UnfoldedIsland,
     transform: foldcraft_math::Transform2D,
@@ -533,9 +742,10 @@ fn push_pattern_overlays(
     camera: &SheetCamera2D,
     viewport: Rect2,
     options: View2DOptions,
-    interaction: InteractionState,
+    interaction: &InteractionState,
 ) {
     push_hovered_edge_highlights(scene, pattern, camera, viewport, interaction);
+    push_flap_arrows_and_selection(scene, pattern, camera, viewport, options, interaction);
 
     for island in &pattern.islands {
         let transform =
@@ -623,7 +833,7 @@ fn push_edge_pair_labels(
     island: &foldcraft_core::UnfoldedIsland,
     camera: &SheetCamera2D,
     viewport: Rect2,
-    interaction: InteractionState,
+    interaction: &InteractionState,
 ) {
     let transform =
         effective_transform(island.id, island.transform, interaction.live_island_override);

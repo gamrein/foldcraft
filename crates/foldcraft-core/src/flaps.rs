@@ -118,12 +118,38 @@ impl IslandFlapAction {
     }
 }
 
+/// Batch action applied atomically to a multi-selected set of cut edges (`mesh_edge_id`s).
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultiFlapAction {
+    /// Switch each selected seam's flap to the opposite island (Side A <-> Side B; Off -> Side A).
+    SwapSide,
+    /// Cycle each selected seam (`Auto -> SideB -> None -> SideA`).
+    Cycle,
+    /// Turn flaps off (`FlapPlacement::None`) for all selected seams.
+    TurnOff,
+    /// Reset selected seams back to automatic placement (`FlapPlacement::Auto`).
+    ResetAuto,
+}
+
+impl MultiFlapAction {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SwapSide => "Seite wechseln",
+            Self::Cycle => "Zyklus (A/B/Aus)",
+            Self::TurnOff => "Ausblenden",
+            Self::ResetAuto => "Auto",
+        }
+    }
+}
+
 /// Configuration for automatic glue flap generation.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FlapConfig {
     pub enabled: bool,
     pub style: FlapStyle,
-    /// Desired flap height (perpendicular to edge) in millimeters.
+    /// Desired (or maximum, when `dynamic_height` is true) flap height in millimeters.
     pub width_mm: f64,
     /// Bevel angle at the flap corners in degrees (typically 35°–60°).
     pub angle_deg: f64,
@@ -133,6 +159,9 @@ pub struct FlapConfig {
     pub color_flaps: bool,
     /// Rule deciding which side of each cut seam receives the glue flap.
     pub side_rule: FlapSideRule,
+    /// When true, dynamically scales each flap's height to its edge length, parent face depth,
+    /// and gluing partner face depth (capped by `width_mm`).
+    pub dynamic_height: bool,
 }
 
 impl Default for FlapConfig {
@@ -145,6 +174,7 @@ impl Default for FlapConfig {
             min_edge_length_mm: 4.0,
             color_flaps: false,
             side_rule: FlapSideRule::Auto,
+            dynamic_height: true,
         }
     }
 }
@@ -640,7 +670,8 @@ fn choose_flap_for_pair(
     config: &FlapConfig,
     overlap_eps_mm: f64,
 ) -> Option<(usize, usize, GlueFlap)> {
-    let try_side = |side: (usize, usize), shrink: bool| {
+    let try_side = |side: (usize, usize), partner: (usize, usize), shrink: bool| {
+        let partner_alt = face_altitude_from_edge(&islands[partner.0], partner.1);
         try_build_flap_for_side(
             mesh,
             &islands[side.0],
@@ -650,14 +681,15 @@ fn choose_flap_for_pair(
             config,
             overlap_eps_mm,
             shrink,
+            partner_alt,
         )
         .map(|flap| (side.0, side.1, flap))
     };
 
     match placement {
         FlapPlacement::None => None,
-        FlapPlacement::SideA => try_side(side_a, true),
-        FlapPlacement::SideB => try_side(side_b, true),
+        FlapPlacement::SideA => try_side(side_a, side_b, true),
+        FlapPlacement::SideB => try_side(side_b, side_a, true),
         FlapPlacement::Auto => {
             let (primary, secondary) = if prefer_side_a {
                 (side_a, side_b)
@@ -665,18 +697,55 @@ fn choose_flap_for_pair(
                 (side_b, side_a)
             };
             if config.side_rule == FlapSideRule::Auto {
-                try_side(primary, false)
-                    .or_else(|| try_side(secondary, false))
-                    .or_else(|| try_side(primary, true))
-                    .or_else(|| try_side(secondary, true))
+                try_side(primary, secondary, false)
+                    .or_else(|| try_side(secondary, primary, false))
+                    .or_else(|| try_side(primary, secondary, true))
+                    .or_else(|| try_side(secondary, primary, true))
             } else {
-                try_side(primary, false)
-                    .or_else(|| try_side(primary, true))
-                    .or_else(|| try_side(secondary, false))
-                    .or_else(|| try_side(secondary, true))
+                try_side(primary, secondary, false)
+                    .or_else(|| try_side(primary, secondary, true))
+                    .or_else(|| try_side(secondary, primary, false))
+                    .or_else(|| try_side(secondary, primary, true))
             }
         }
     }
+}
+
+/// Computes the perpendicular altitude (in mm) of the unfolded triangle incident to `edge_idx`.
+///
+/// This measures the exact local depth of the part behind the cut edge, independent of island
+/// rotation, so thin strips and small detail faces automatically receive proportionally slimmer flaps.
+fn face_altitude_from_edge(island: &UnfoldedIsland, edge_idx: usize) -> Option<f64> {
+    let edge = island.edges.get(edge_idx)?;
+    let edge_vec = edge.p1 - edge.p0;
+    let edge_len = edge_vec.length();
+    if edge_len <= 1e-6 {
+        return None;
+    }
+    let dir = edge_vec * (1.0 / edge_len);
+    let tol_sq = (edge_len * 1e-3).max(1e-2).powi(2);
+
+    let mut best_alt: Option<f64> = None;
+    for face in &island.faces {
+        let mut match_count = 0usize;
+        let mut opp: Option<Vec2> = None;
+        for &v in &face.vertices_2d {
+            if (v - edge.p0).length_sq() <= tol_sq || (v - edge.p1).length_sq() <= tol_sq {
+                match_count += 1;
+            } else {
+                opp = Some(v);
+            }
+        }
+        if match_count == 2
+            && let Some(p_opp) = opp
+        {
+            let alt = (p_opp - edge.p0).perp_dot(dir).abs();
+            if alt > 1e-6 {
+                best_alt = Some(best_alt.map_or(alt, |prev| prev.max(alt)));
+            }
+        }
+    }
+    best_alt
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -689,6 +758,7 @@ fn try_build_flap_for_side(
     config: &FlapConfig,
     overlap_eps_mm: f64,
     allow_shrink: bool,
+    partner_altitude: Option<f64>,
 ) -> Option<GlueFlap> {
     let edge = island.edges.get(edge_idx)?;
     let edge_vec = edge.p1 - edge.p0;
@@ -711,6 +781,22 @@ fn try_build_flap_for_side(
 
     let color_hint = sample_flap_color_hint(mesh, island, mesh_edge_id);
 
+    let target_height = if config.dynamic_height {
+        let own_alt = face_altitude_from_edge(island, edge_idx);
+        let edge_cap = edge_len * 0.35;
+        let own_cap = own_alt.map_or(f64::INFINITY, |h| h * 0.52);
+        let partner_cap = partner_altitude.map_or(f64::INFINITY, |h| h * 0.62);
+        config
+            .width_mm
+            .min(edge_cap)
+            .min(own_cap)
+            .min(partner_cap)
+            .max(1.2)
+            .min(edge_len * 0.45)
+    } else {
+        config.width_mm.min(edge_len * 0.45)
+    };
+
     let height_factors: &[f64] = if allow_shrink {
         &[1.0, 0.65, 0.40]
     } else {
@@ -718,7 +804,7 @@ fn try_build_flap_for_side(
     };
 
     for &factor in height_factors {
-        let height = (config.width_mm * factor).min(edge_len * 0.45);
+        let height = (target_height * factor).min(edge_len * 0.45);
         if height < 1.2 {
             continue;
         }

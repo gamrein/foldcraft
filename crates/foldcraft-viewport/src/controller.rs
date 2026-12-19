@@ -6,7 +6,7 @@ use std::path::Path;
 
 use foldcraft_core::{
     Command, CommandEngine, Document, FlapConfig, FlapPlacement, FlapSideRule, IslandFlapAction,
-    ScaleAxis, UnfoldStrategy, find_edge_loop, find_seam_chain, primitives,
+    MultiFlapAction, ScaleAxis, UnfoldStrategy, find_edge_loop, find_seam_chain, primitives,
 };
 use foldcraft_io::{
     PdfExportOptions, PdfExportSummary, SvgExportOptions, load_mesh_file, load_project_file,
@@ -17,8 +17,8 @@ use foldcraft_math::{Transform2D, Vec2};
 use crate::{
     InteractionState, OrbitCamera3D, PaperPreset, Rect2, Scene2D, Scene3D, SheetCamera2D, ToolMode,
     UiTheme, View2DOptions, View3DOptions, build_scene_2d_full, build_scene_3d_cached,
-    compute_split_face_vertices, pick_2d_edge, pick_2d_face_and_island, pick_3d_edge,
-    pick_3d_face, sheet_pages_bbox,
+    compute_split_face_vertices, pick_2d_cut_edges_in_rect, pick_2d_edge,
+    pick_2d_face_and_island, pick_2d_flap, pick_3d_edge, pick_3d_face, sheet_pages_bbox,
 };
 
 /// Built-in 3D models available from the desktop File/Samples menu.
@@ -93,6 +93,7 @@ pub struct AppController {
     pub status_message: String,
     needs_fit_2d: bool,
     active_drag: Option<IslandDragSession>,
+    marquee_start_px: Option<Vec2>,
     split_verts_cache: Option<(SplitCacheKey, Vec<[foldcraft_math::Vec3; 3]>)>,
 }
 
@@ -114,6 +115,7 @@ impl Default for AppController {
             status_message: "Bereit".to_string(),
             needs_fit_2d: true,
             active_drag: None,
+            marquee_start_px: None,
             split_verts_cache: None,
         };
         ctrl.load_sample(SampleModel::Icosahedron);
@@ -136,10 +138,15 @@ impl AppController {
         self.active_drag.is_some()
     }
 
+    pub fn is_dragging_flap_marquee(&self) -> bool {
+        self.marquee_start_px.is_some()
+    }
+
     /// Loads one of the built-in procedural 3D models and unfolds it immediately.
     pub fn load_sample(&mut self, sample: SampleModel) {
         self.cancel_island_drag();
         self.interaction.selected_island = None;
+        self.interaction.selected_flap_edges.clear();
         self.clear_hover();
 
         let result = match sample {
@@ -180,6 +187,7 @@ impl AppController {
 
         self.cancel_island_drag();
         self.interaction.selected_island = None;
+        self.interaction.selected_flap_edges.clear();
         self.clear_hover();
 
         let mesh = load_mesh_file(path).map_err(|e| format!("Import fehlgeschlagen: {e}"))?;
@@ -227,6 +235,7 @@ impl AppController {
     pub fn open_project_file(&mut self, path: &Path) -> Result<(), String> {
         self.cancel_island_drag();
         self.interaction.selected_island = None;
+        self.interaction.selected_flap_edges.clear();
         self.clear_hover();
 
         let doc = load_project_file(path)
@@ -856,14 +865,28 @@ impl AppController {
         } else {
             7.5
         };
-        let picked_edge = pick_2d_edge(
-            pat,
-            &self.camera_2d,
-            vp_2d,
-            cursor_px,
-            edge_tol,
-            self.interaction.live_island_override,
-        );
+        let picked_flap = if self.interaction.tool == ToolMode::EditFlaps && self.view_2d.show_flaps
+        {
+            pick_2d_flap(
+                pat,
+                &self.camera_2d,
+                vp_2d,
+                cursor_px,
+                self.interaction.live_island_override,
+            )
+        } else {
+            None
+        };
+        let picked_edge = picked_flap.or_else(|| {
+            pick_2d_edge(
+                pat,
+                &self.camera_2d,
+                vp_2d,
+                cursor_px,
+                edge_tol,
+                self.interaction.live_island_override,
+            )
+        });
         let picked_face = pick_2d_face_and_island(
             pat,
             &self.camera_2d,
@@ -886,6 +909,152 @@ impl AppController {
         }
     }
 
+    /// Clears all multi-selected flap cut edges.
+    pub fn clear_flap_selection(&mut self) {
+        self.cancel_flap_marquee();
+        if !self.interaction.selected_flap_edges.is_empty() {
+            self.interaction.selected_flap_edges.clear();
+            self.status_message = "Klebelaschen-Auswahl aufgehoben".to_string();
+        }
+    }
+
+    /// Toggles a single cut seam edge in the multi-selected flap set.
+    pub fn toggle_flap_edge_selection(&mut self, edge_id: usize) {
+        let is_cut = self
+            .engine
+            .document()
+            .pattern
+            .as_ref()
+            .is_some_and(|p| p.cut_edges.contains(&edge_id));
+        if !is_cut {
+            return;
+        }
+        if !self.interaction.selected_flap_edges.remove(&edge_id) {
+            self.interaction.selected_flap_edges.insert(edge_id);
+        }
+        let count = self.interaction.selected_flap_edges.len();
+        self.status_message = if count == 0 {
+            "Klebelaschen-Auswahl aufgehoben".to_string()
+        } else {
+            format!("{count} Klebelasche(n) ausgewählt (Space = Seite wechseln)")
+        };
+    }
+
+    /// Toggles an entire contiguous seam chain in the multi-selected flap set.
+    pub fn toggle_seam_chain_selection(&mut self, edge_id: usize) {
+        let chain = self
+            .engine
+            .document()
+            .pattern
+            .as_ref()
+            .map_or_else(Vec::new, |p| find_seam_chain(&p.islands, edge_id));
+        if chain.is_empty() {
+            return;
+        }
+        let all_selected = chain
+            .iter()
+            .all(|eid| self.interaction.selected_flap_edges.contains(eid));
+        if all_selected {
+            for eid in chain {
+                self.interaction.selected_flap_edges.remove(&eid);
+            }
+        } else {
+            for eid in chain {
+                self.interaction.selected_flap_edges.insert(eid);
+            }
+        }
+        let count = self.interaction.selected_flap_edges.len();
+        self.status_message = if count == 0 {
+            "Klebelaschen-Auswahl aufgehoben".to_string()
+        } else {
+            format!("{count} Klebelasche(n) ausgewählt (Space = Seite wechseln)")
+        };
+    }
+
+    /// Starts a 2D marquee rectangle selection for multi-selecting flaps.
+    pub fn begin_flap_marquee(&mut self, start_px: Vec2) {
+        self.marquee_start_px = Some(start_px);
+        self.interaction.marquee_rect_2d = Some(Rect2::new(start_px.x, start_px.y, 0.0, 0.0));
+    }
+
+    /// Updates the live 2D marquee selection rectangle while dragging.
+    pub fn update_flap_marquee(&mut self, current_px: Vec2) {
+        let Some(start) = self.marquee_start_px else {
+            return;
+        };
+        let min_x = start.x.min(current_px.x);
+        let min_y = start.y.min(current_px.y);
+        let w = (current_px.x - start.x).abs();
+        let h = (current_px.y - start.y).abs();
+        self.interaction.marquee_rect_2d = Some(Rect2::new(min_x, min_y, w, h));
+    }
+
+    /// Finalizes the 2D marquee drag and selects all cut seams/flaps inside the rectangle.
+    pub fn commit_flap_marquee(&mut self, vp_2d: Rect2, additive: bool) {
+        self.marquee_start_px = None;
+        let Some(rect) = self.interaction.marquee_rect_2d.take() else {
+            return;
+        };
+        if rect.width < 3.0 && rect.height < 3.0 {
+            return;
+        }
+        let Some(pat) = self.engine.document().pattern.as_ref() else {
+            return;
+        };
+        let picked = pick_2d_cut_edges_in_rect(
+            pat,
+            &self.camera_2d,
+            vp_2d,
+            rect,
+            self.interaction.live_island_override,
+        );
+        if !additive {
+            self.interaction.selected_flap_edges.clear();
+        }
+        for eid in picked {
+            self.interaction.selected_flap_edges.insert(eid);
+        }
+        let count = self.interaction.selected_flap_edges.len();
+        self.status_message = if count == 0 {
+            "Keine Klebelaschen im Auswahlrahmen".to_string()
+        } else {
+            format!("{count} Klebelasche(n) ausgewählt (Space = Seite wechseln)")
+        };
+    }
+
+    pub fn cancel_flap_marquee(&mut self) {
+        self.marquee_start_px = None;
+        self.interaction.marquee_rect_2d = None;
+    }
+
+    /// Applies a batch flap action (`SwapSide`, `Cycle`, `TurnOff`, `ResetAuto`) to all
+    /// currently multi-selected cut edges in one atomic Undo/Redo step.
+    pub fn apply_multi_flap_action(&mut self, action: MultiFlapAction) {
+        if self.interaction.selected_flap_edges.is_empty() {
+            self.status_message = "Keine Klebelaschen ausgewählt".to_string();
+            return;
+        }
+        self.cancel_island_drag();
+        let edge_ids: Vec<usize> = self
+            .interaction
+            .selected_flap_edges
+            .iter()
+            .copied()
+            .collect();
+        let count = edge_ids.len();
+        match self.engine.execute(Command::ApplyMultiFlapAction {
+            edge_ids,
+            action,
+        }) {
+            Ok(()) => {
+                self.status_message = format!("{count} Klebelasche(n): {}", action.label());
+            }
+            Err(err) => {
+                self.status_message = format!("Laschen-Aktion fehlgeschlagen: {err}");
+            }
+        }
+    }
+
     fn select_island_from_hover(&mut self) {
         self.interaction.selected_island = self.interaction.hovered_island;
         if let Some(iid) = self.interaction.selected_island {
@@ -904,17 +1073,28 @@ impl AppController {
 
     /// Handles a primary click inside the 3D viewport according to the active tool.
     pub fn click_3d(&mut self, cursor_px: Vec2, vp_3d: Rect2, scene_3d: &Scene3D) {
-        self.click_3d_ex(cursor_px, vp_3d, scene_3d, false);
+        self.click_3d_with_mods(cursor_px, vp_3d, scene_3d, false, false);
     }
 
-    /// Handles a primary click inside the 3D viewport with optional `shift_held` modifier
-    /// (Shift+Click cuts/joins an entire 3D edge loop in `CutJoin`, or cycles a whole seam chain in `EditFlaps`).
+    /// Handles a primary click inside the 3D viewport with optional `shift_held` modifier.
     pub fn click_3d_ex(
         &mut self,
         cursor_px: Vec2,
         vp_3d: Rect2,
         scene_3d: &Scene3D,
         shift_held: bool,
+    ) {
+        self.click_3d_with_mods(cursor_px, vp_3d, scene_3d, shift_held, false);
+    }
+
+    /// Handles a primary click inside the 3D viewport with `shift_held` and `ctrl_held` modifiers.
+    pub fn click_3d_with_mods(
+        &mut self,
+        cursor_px: Vec2,
+        vp_3d: Rect2,
+        scene_3d: &Scene3D,
+        shift_held: bool,
+        ctrl_held: bool,
     ) {
         self.hover_3d(cursor_px, vp_3d, scene_3d);
         match self.interaction.tool {
@@ -929,11 +1109,19 @@ impl AppController {
             }
             ToolMode::EditFlaps => {
                 if let Some(eid) = self.interaction.hovered_edge {
-                    if shift_held {
+                    if ctrl_held {
+                        if shift_held {
+                            self.toggle_seam_chain_selection(eid);
+                        } else {
+                            self.toggle_flap_edge_selection(eid);
+                        }
+                    } else if shift_held {
                         self.cycle_seam_chain_flaps(eid);
                     } else {
                         self.cycle_edge_flap(eid);
                     }
+                } else if !ctrl_held {
+                    self.clear_flap_selection();
                 }
             }
             ToolMode::Navigate | ToolMode::MoveRotateIsland => {
@@ -944,11 +1132,22 @@ impl AppController {
 
     /// Handles a primary click inside the 2D viewport according to the active tool.
     pub fn click_2d(&mut self, cursor_px: Vec2, vp_2d: Rect2) {
-        self.click_2d_ex(cursor_px, vp_2d, false);
+        self.click_2d_with_mods(cursor_px, vp_2d, false, false);
     }
 
     /// Handles a primary click inside the 2D viewport with optional `shift_held` modifier.
     pub fn click_2d_ex(&mut self, cursor_px: Vec2, vp_2d: Rect2, shift_held: bool) {
+        self.click_2d_with_mods(cursor_px, vp_2d, shift_held, false);
+    }
+
+    /// Handles a primary click inside the 2D viewport with `shift_held` and `ctrl_held` modifiers.
+    pub fn click_2d_with_mods(
+        &mut self,
+        cursor_px: Vec2,
+        vp_2d: Rect2,
+        shift_held: bool,
+        ctrl_held: bool,
+    ) {
         self.hover_2d(cursor_px, vp_2d);
         match self.interaction.tool {
             ToolMode::CutJoin => {
@@ -962,11 +1161,19 @@ impl AppController {
             }
             ToolMode::EditFlaps => {
                 if let Some(eid) = self.interaction.hovered_edge {
-                    if shift_held {
+                    if ctrl_held {
+                        if shift_held {
+                            self.toggle_seam_chain_selection(eid);
+                        } else {
+                            self.toggle_flap_edge_selection(eid);
+                        }
+                    } else if shift_held {
                         self.cycle_seam_chain_flaps(eid);
                     } else {
                         self.cycle_edge_flap(eid);
                     }
+                } else if !ctrl_held {
+                    self.clear_flap_selection();
                 }
             }
             ToolMode::Navigate | ToolMode::MoveRotateIsland => {
@@ -1077,6 +1284,7 @@ impl AppController {
     pub fn cancel_island_drag(&mut self) {
         self.active_drag = None;
         self.interaction.live_island_override = None;
+        self.cancel_flap_marquee();
     }
 
     /// Fits the 3D camera to the currently loaded mesh bounding box.
@@ -1175,16 +1383,19 @@ impl AppController {
     }
 
     fn clamp_selected_island(&mut self) {
-        let count = self
-            .engine
-            .document()
-            .pattern
-            .as_ref()
-            .map_or(0, |p| p.islands.len());
+        let pat = self.engine.document().pattern.as_ref();
+        let count = pat.map_or(0, |p| p.islands.len());
         if let Some(sel) = self.interaction.selected_island
             && sel >= count
         {
             self.interaction.selected_island = None;
+        }
+        if let Some(p) = pat {
+            self.interaction
+                .selected_flap_edges
+                .retain(|eid| p.cut_edges.contains(eid));
+        } else {
+            self.interaction.selected_flap_edges.clear();
         }
     }
 }

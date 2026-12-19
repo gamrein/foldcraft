@@ -7,7 +7,8 @@ use std::path::Path;
 
 use eframe::egui::{self, Color32, Key, Modifiers, PointerButton, Sense, Vec2 as EguiVec2};
 use foldcraft_core::{
-    FlapConfig, FlapSideRule, FlapStyle, IslandFlapAction, ScaleAxis, UnfoldStrategy,
+    FlapConfig, FlapSideRule, FlapStyle, IslandFlapAction, MultiFlapAction, ScaleAxis,
+    UnfoldStrategy,
 };
 use foldcraft_math::Vec2;
 use foldcraft_viewport::{
@@ -223,9 +224,27 @@ impl FoldCraftApp {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::E)) {
                 self.ctrl.rotate_selected_island_deg(15.0);
             }
+            if !self.ctrl.interaction.selected_flap_edges.is_empty() {
+                if ctx.input_mut(|i| {
+                    i.consume_key(Modifiers::NONE, Key::Space)
+                        || i.consume_key(Modifiers::NONE, Key::Enter)
+                }) {
+                    self.ctrl.apply_multi_flap_action(MultiFlapAction::SwapSide);
+                }
+                if ctx.input_mut(|i| {
+                    i.consume_key(Modifiers::NONE, Key::Delete)
+                        || i.consume_key(Modifiers::NONE, Key::Backspace)
+                }) {
+                    self.ctrl.apply_multi_flap_action(MultiFlapAction::TurnOff);
+                }
+            }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 if self.ctrl.is_dragging_island() {
                     self.ctrl.cancel_island_drag();
+                } else if self.ctrl.is_dragging_flap_marquee() {
+                    self.ctrl.cancel_flap_marquee();
+                } else if !self.ctrl.interaction.selected_flap_edges.is_empty() {
+                    self.ctrl.clear_flap_selection();
                 } else if self.ctrl.interaction.tool != ToolMode::Navigate {
                     self.ctrl.set_tool(ToolMode::Navigate);
                 } else {
@@ -798,8 +817,24 @@ impl FoldCraftApp {
                                 }
                             }
                         });
+                    if ui
+                        .checkbox(
+                            &mut self.flap_draft.dynamic_height,
+                            "Dynamische Höhe (ans Teil)",
+                        )
+                        .on_hover_text(
+                            "Passt die Höhe jeder Klebelasche automatisch an Kantenlänge, Bauteil- und Partner-Tiefe an",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
                     ui.horizontal(|ui| {
-                        ui.label("Breite:");
+                        ui.label(if self.flap_draft.dynamic_height {
+                            "Max. Höhe:"
+                        } else {
+                            "Höhe:"
+                        });
                         ui.add(
                             egui::DragValue::new(&mut self.flap_draft.width_mm)
                                 .range(1.5..=25.0)
@@ -828,6 +863,37 @@ impl FoldCraftApp {
                     });
                     ui.checkbox(&mut self.ctrl.view_2d.show_edge_ids, "Kanten-Nummern (1, 2, …)");
                 });
+
+            // Multi-selected glue flaps batch switching panel
+            let sel_flap_count = self.ctrl.interaction.selected_flap_edges.len();
+            if sel_flap_count > 0 || self.ctrl.interaction.tool == ToolMode::EditFlaps {
+                ui.add_space(6.0);
+                ui.separator();
+                if sel_flap_count > 0 {
+                    ui.strong(format!("Ausgewählte Laschen ({sel_flap_count})"));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Seite wechseln (Space)").clicked() {
+                            self.ctrl.apply_multi_flap_action(MultiFlapAction::SwapSide);
+                        }
+                        if ui.button("Zyklus").clicked() {
+                            self.ctrl.apply_multi_flap_action(MultiFlapAction::Cycle);
+                        }
+                        if ui.button("Alle aus").clicked() {
+                            self.ctrl.apply_multi_flap_action(MultiFlapAction::TurnOff);
+                        }
+                        if ui.button("Auto").clicked() {
+                            self.ctrl.apply_multi_flap_action(MultiFlapAction::ResetAuto);
+                        }
+                        if ui.button("Leeren").clicked() {
+                            self.ctrl.clear_flap_selection();
+                        }
+                    });
+                } else {
+                    ui.small(
+                        "Tipp: Grüner Pfeil zeigt die Laschen-Insel. Ctrl+Klick (3D/2D) oder 2D-Rahmen ziehen für Mehrfachauswahl.",
+                    );
+                }
+            }
 
             // Print & multi-page PDF settings
             ui.add_space(6.0);
@@ -1197,9 +1263,12 @@ impl FoldCraftApp {
         if response.clicked_by(PointerButton::Primary)
             && let Some(pos) = response.interact_pointer_pos()
         {
-            let shift_held = ui.ctx().input(|i| i.modifiers.shift);
+            let (shift_held, ctrl_held) = ui
+                .ctx()
+                .input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
             let cursor = Vec2::new(f64::from(pos.x), f64::from(pos.y));
-            self.ctrl.click_3d_ex(cursor, vp, &scene_3d, shift_held);
+            self.ctrl
+                .click_3d_with_mods(cursor, vp, &scene_3d, shift_held, ctrl_held);
             scene_3d = self.ctrl.build_scene_3d_for_viewport(vp);
         }
 
@@ -1235,9 +1304,12 @@ impl FoldCraftApp {
             self.ctrl.interaction.hovered_island,
             self.ctrl.interaction.hovered_edge,
             self.ctrl.interaction.hovered_face,
+            self.ctrl.interaction.selected_flap_edges.len(),
         );
 
-        let shift_held = ui.ctx().input(|i| i.modifiers.shift);
+        let (shift_held, ctrl_held) = ui
+            .ctx()
+            .input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
         let pointer_pos = response
             .interact_pointer_pos()
             .or_else(|| response.hover_pos())
@@ -1248,8 +1320,9 @@ impl FoldCraftApp {
             .map(|p| Vec2::new(f64::from(p.x), f64::from(p.y)))
             .or(pointer_pos);
 
-        // Handle direct 2D island move/rotate dragging (in both Navigate & MoveRotateIsland)
-        // OR 2D camera panning when dragging empty background / using right or middle mouse button.
+        // Handle direct 2D island move/rotate dragging (Navigate & MoveRotateIsland),
+        // 2D marquee box selection of flaps (EditFlaps primary drag),
+        // OR 2D camera panning (empty background drag / right or middle mouse button).
         let allow_island_drag = matches!(
             self.ctrl.interaction.tool,
             ToolMode::Navigate | ToolMode::MoveRotateIsland
@@ -1279,6 +1352,28 @@ impl FoldCraftApp {
                     .camera_2d
                     .pan(Vec2::new(f64::from(d.x), f64::from(d.y)));
             }
+        } else if self.ctrl.interaction.tool == ToolMode::EditFlaps {
+            if response.drag_started_by(PointerButton::Primary)
+                && let Some(start_cursor) = press_origin
+            {
+                self.ctrl.begin_flap_marquee(start_cursor);
+            }
+            if self.ctrl.is_dragging_flap_marquee() {
+                if let Some(cursor) = pointer_pos {
+                    self.ctrl.update_flap_marquee(cursor);
+                }
+                if response.drag_stopped() {
+                    self.ctrl.commit_flap_marquee(vp, shift_held || ctrl_held);
+                    ui.ctx().request_repaint();
+                }
+            } else if response.dragged_by(PointerButton::Secondary)
+                || response.dragged_by(PointerButton::Middle)
+            {
+                let d = response.drag_delta();
+                self.ctrl
+                    .camera_2d
+                    .pan(Vec2::new(f64::from(d.x), f64::from(d.y)));
+            }
         } else if response.dragged() {
             let d = response.drag_delta();
             self.ctrl
@@ -1300,6 +1395,7 @@ impl FoldCraftApp {
                     .zoom_at(f64::from(scroll), cursor, vp);
             }
             if !self.ctrl.is_dragging_island()
+                && !self.ctrl.is_dragging_flap_marquee()
                 && let Some(p) = hover_pos
             {
                 self.ctrl
@@ -1310,7 +1406,9 @@ impl FoldCraftApp {
         if response.clicked_by(PointerButton::Primary)
             && let Some(cursor) = pointer_pos
         {
-            self.ctrl.click_2d_ex(cursor, vp, shift_held);
+            self.ctrl
+                .click_2d_with_mods(cursor, vp, shift_held, ctrl_held);
+            ui.ctx().request_repaint();
         }
 
         if response.double_clicked()
@@ -1328,6 +1426,11 @@ impl FoldCraftApp {
                 ui.ctx()
                     .output_mut(|o| o.cursor_icon = egui::CursorIcon::Grab);
             }
+        } else if self.ctrl.interaction.tool == ToolMode::EditFlaps
+            && self.ctrl.is_dragging_flap_marquee()
+        {
+            ui.ctx()
+                .output_mut(|o| o.cursor_icon = egui::CursorIcon::Crosshair);
         }
 
         // Request an immediate repaint so the 3D viewport (painted earlier in this frame)
@@ -1337,6 +1440,7 @@ impl FoldCraftApp {
             self.ctrl.interaction.hovered_island,
             self.ctrl.interaction.hovered_edge,
             self.ctrl.interaction.hovered_face,
+            self.ctrl.interaction.selected_flap_edges.len(),
         ) != prev_sync
         {
             ui.ctx().request_repaint();
@@ -1407,9 +1511,11 @@ impl FoldCraftApp {
                             ("1 / 2 / 3 / 4", "Werkzeug: Navigieren / Cut-Join / Insel / Laschen"),
                             ("Shift+Klick (Modus 2)", "Komplette Kanten-Schleife (Loop) trennen / verbinden"),
                             ("Shift+Klick (Modus 4)", "Ganze Naht-Kette (alle Laschen dazwischen) umschalten"),
+                            ("Ctrl+Klick / 2D-Rahmen (Modus 4)", "Mehrere Klebelaschen auswählen (+Shift = hinzufügen)"),
+                            ("Space / Entf (Laschen-Auswahl)", "Ausgewählte Klebelaschen auf andere Insel wechseln / ausblenden"),
                             ("Q / E", "Ausgewählte 2D-Insel um ±15° drehen"),
                             ("Shift+Drag / Rechts-Drag", "Insel im 2D-Bogen frei drehen (Modus 3)"),
-                            ("Esc", "Drag abbrechen / zurück zu Navigieren"),
+                            ("Esc", "Drag / Auswahl abbrechen oder zurück zu Navigieren"),
                             ("Drag & Drop", ".obj, .stl oder .foldcraft direkt ins Fenster ziehen"),
                         ] {
                             ui.strong(key);
