@@ -2,7 +2,8 @@
 //! 3D/2D viewport cameras, interactive Cut/Join, 2D island move/rotate drags,
 //! bidirectional hover synchronization, paper settings, file I/O, and status feedback.
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use foldcraft_core::{
     Command, CommandEngine, Document, FlapConfig, FlapPlacement, FlapSideRule, IslandFlapAction,
@@ -91,6 +92,13 @@ pub struct AppController {
     pub mesh_generation: u64,
     pub target_height_mm: f64,
     pub status_message: String,
+    /// Path of the currently open or last saved `.foldcraft` project (enables direct 1-click "Speichern").
+    pub current_project_path: Option<PathBuf>,
+    /// Most recently used folder for pre-populating Open/Save dialogs.
+    pub last_directory: Option<PathBuf>,
+    /// Recently saved or opened files (most recent first, persisted across sessions).
+    recent_files: Vec<PathBuf>,
+    recent_store_path: Option<PathBuf>,
     needs_fit_2d: bool,
     active_drag: Option<IslandDragSession>,
     marquee_start_px: Option<Vec2>,
@@ -99,6 +107,10 @@ pub struct AppController {
 
 impl Default for AppController {
     fn default() -> Self {
+        let store_path = default_recent_files_store_path();
+        let recent_files = store_path
+            .as_deref()
+            .map_or_default(load_recent_files_from_path);
         let mut ctrl = Self {
             engine: CommandEngine::default(),
             camera_3d: OrbitCamera3D::default(),
@@ -113,6 +125,13 @@ impl Default for AppController {
             mesh_generation: 0,
             target_height_mm: 70.0,
             status_message: "Bereit".to_string(),
+            current_project_path: None,
+            last_directory: recent_files
+                .first()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf),
+            recent_files,
+            recent_store_path: store_path,
             needs_fit_2d: true,
             active_drag: None,
             marquee_start_px: None,
@@ -148,6 +167,7 @@ impl AppController {
         self.interaction.selected_island = None;
         self.interaction.selected_flap_edges.clear();
         self.clear_hover();
+        self.current_project_path = None;
 
         let result = match sample {
             SampleModel::Cube => primitives::cube(40.0),
@@ -172,6 +192,57 @@ impl AppController {
             Err(err) => {
                 self.status_message = format!("Fehler beim Erzeugen des Beispiels: {err}");
             }
+        }
+    }
+
+    /// Returns the list of recently saved or opened files (most recent first).
+    pub fn recent_files(&self) -> &[PathBuf] {
+        &self.recent_files
+    }
+
+    /// Overrides the recent-files persistence file path (useful for deterministic tests).
+    pub fn set_recent_files_store_path(&mut self, store_path: Option<PathBuf>) {
+        self.recent_files = store_path
+            .as_deref()
+            .map_or_default(load_recent_files_from_path);
+        self.recent_store_path = store_path;
+    }
+
+    /// Records `path` at the top of the recent files list and persists it to disk.
+    pub fn record_recent_file(&mut self, path: &Path) {
+        let normalized = normalize_recent_path(path);
+        self.recent_files.retain(|p| p != &normalized && p != path);
+        self.recent_files.insert(0, normalized);
+        self.recent_files.truncate(MAX_RECENT_FILES);
+        self.persist_recent_files();
+    }
+
+    /// Removes a missing or unwanted entry from the recent files list and persists the change.
+    pub fn remove_recent_file(&mut self, path: &Path) {
+        self.recent_files.retain(|p| p != path);
+        self.persist_recent_files();
+    }
+
+    /// Clears all entries from the recent files list and persists the empty list.
+    pub fn clear_recent_files(&mut self) {
+        self.recent_files.clear();
+        self.persist_recent_files();
+    }
+
+    /// Opens a file from the recent-files list, automatically pruning it if it no longer exists.
+    pub fn open_recent_file(&mut self, path: &Path) -> Result<(), String> {
+        if !path.exists() {
+            self.remove_recent_file(path);
+            let msg = format!("Datei nicht gefunden (aus Liste entfernt): {}", path.display());
+            self.status_message.clone_from(&msg);
+            return Err(msg);
+        }
+        self.open_mesh_file(path)
+    }
+
+    fn persist_recent_files(&self) {
+        if let Some(store_path) = self.recent_store_path.as_deref() {
+            let _ = save_recent_files_to_path(store_path, &self.recent_files);
         }
     }
 
@@ -216,29 +287,58 @@ impl AppController {
             .execute(Command::UnfoldAll)
             .map_err(|e| e.to_string())?;
 
+        let normalized = normalize_recent_path(path);
+        self.current_project_path = None;
+        self.last_directory = normalized.parent().map(Path::to_path_buf);
+        self.record_recent_file(&normalized);
         self.mesh_generation = self.mesh_generation.wrapping_add(1);
         self.fit_3d_camera();
         self.needs_fit_2d = true;
-        self.status_message = format!("Geladen: {name}{mat_info} ({})", path.display());
+        self.status_message = format!("Geladen: {name}{mat_info} ({})", normalized.display());
         Ok(())
     }
 
-    /// Saves the complete current `Document` (mesh, textures, seams, flaps, transforms) to a `.foldcraft` file.
+    /// Saves the complete current `Document` (mesh, textures, exact unfolded islands, seams,
+    /// flaps, transforms) to a `.foldcraft` file and remembers it as the active project path.
     pub fn save_project_file(&mut self, path: &Path) -> Result<(), String> {
-        save_project_file(path, self.engine.document())
+        self.commit_island_drag();
+        let raw_target = if path.extension().is_none() {
+            path.with_extension("foldcraft")
+        } else {
+            path.to_path_buf()
+        };
+        let target = normalize_recent_path(&raw_target);
+        save_project_file(&target, self.engine.document())
             .map_err(|e| format!("Projekt speichern fehlgeschlagen: {e}"))?;
-        self.status_message = format!("Projekt gespeichert: {}", path.display());
+        self.current_project_path = Some(target.clone());
+        self.last_directory = target.parent().map(Path::to_path_buf);
+        self.record_recent_file(&target);
+        self.status_message = format!("Projekt gespeichert: {}", target.display());
         Ok(())
     }
 
-    /// Loads a `.foldcraft` project file, restoring mesh, textures, manual seams, flaps, and 2D layout.
+    /// Saves directly to `current_project_path` without opening a dialog.
+    ///
+    /// Returns `Ok(true)` if saved directly, or `Ok(false)` if no project path is set yet
+    /// (caller should then show a "Save As" file dialog).
+    pub fn save_current_project(&mut self) -> Result<bool, String> {
+        let Some(path) = self.current_project_path.clone() else {
+            return Ok(false);
+        };
+        self.save_project_file(&path)?;
+        Ok(true)
+    }
+
+    /// Loads a `.foldcraft` project file, restoring mesh, textures, exact unfolded islands,
+    /// manual seams, flaps, and 2D layout.
     pub fn open_project_file(&mut self, path: &Path) -> Result<(), String> {
         self.cancel_island_drag();
         self.interaction.selected_island = None;
         self.interaction.selected_flap_edges.clear();
         self.clear_hover();
 
-        let doc = load_project_file(path)
+        let normalized = normalize_recent_path(path);
+        let doc = load_project_file(&normalized)
             .map_err(|e| format!("Projekt laden fehlgeschlagen: {e}"))?;
         let name = doc.name.clone();
         if let Some(mesh) = doc.mesh.as_ref() {
@@ -249,13 +349,17 @@ impl AppController {
                 80.0
             };
         }
+        self.paper_preset = paper_preset_for_dims(doc.config.page_width_mm, doc.config.page_height_mm);
         self.pdf_options.bleed_mm = doc.config.texture_bleed_mm;
         self.pdf_options.color_flaps = doc.config.flaps.color_flaps;
         self.engine = CommandEngine::new(doc);
+        self.current_project_path = Some(normalized.clone());
+        self.last_directory = normalized.parent().map(Path::to_path_buf);
+        self.record_recent_file(&normalized);
         self.mesh_generation = self.mesh_generation.wrapping_add(1);
         self.fit_3d_camera();
         self.needs_fit_2d = true;
-        self.status_message = format!("Projekt geöffnet: {name} ({})", path.display());
+        self.status_message = format!("Projekt geöffnet: {name} ({})", normalized.display());
         Ok(())
     }
 
@@ -1466,3 +1570,96 @@ impl AppController {
         }
     }
 }
+
+const MAX_RECENT_FILES: usize = 10;
+
+fn paper_preset_for_dims(width_mm: f64, height_mm: f64) -> PaperPreset {
+    for preset in [PaperPreset::A4, PaperPreset::A3, PaperPreset::Letter] {
+        let (pw, ph) = preset.dimensions_mm();
+        if (width_mm - pw).abs() < 0.5 && (height_mm - ph).abs() < 0.5 {
+            return preset;
+        }
+    }
+    PaperPreset::Custom
+}
+
+fn normalize_recent_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn default_recent_files_store_path() -> Option<PathBuf> {
+    if cfg!(target_os = "windows") {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return Some(PathBuf::from(appdata).join("FoldCraft").join("recent_files.txt"));
+        }
+        return std::env::var_os("USERPROFILE")
+            .map(|home| PathBuf::from(home).join(".foldcraft_recent.txt"));
+    }
+    if cfg!(target_os = "macos") {
+        return std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("FoldCraft")
+                .join("recent_files.txt")
+        });
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("foldcraft").join("recent_files.txt"));
+    }
+    std::env::var_os("HOME").map(|home| {
+        PathBuf::from(home)
+            .join(".config")
+            .join("foldcraft")
+            .join("recent_files.txt")
+    })
+}
+
+fn load_recent_files_from_path(path: &Path) -> Vec<PathBuf> {
+    let Ok(content) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let pb = PathBuf::from(trimmed);
+        if !out.contains(&pb) {
+            out.push(pb);
+            if out.len() >= MAX_RECENT_FILES {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn save_recent_files_to_path(path: &Path, files: &[PathBuf]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut content = String::new();
+    for file in files.iter().take(MAX_RECENT_FILES) {
+        if let Some(s) = file.to_str()
+            && !s.contains('\n')
+            && !s.contains('\r')
+        {
+            content.push_str(s);
+            content.push('\n');
+        }
+    }
+    fs::write(path, content)
+}
+

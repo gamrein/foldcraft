@@ -4532,6 +4532,134 @@ fn build_island(
     }
 }
 
+/// Saved island payload `(island_id, transform, faces[(face_id, local_2d_verts)])`
+/// for lossless `.foldcraft` project restoration.
+pub type SavedIslandData = (usize, Transform2D, Vec<(usize, [Vec2; 3])>);
+
+/// Reconstructs an exact `UnfoldedPattern` from saved per-island local 2D face geometry,
+/// transforms, and `joined_edges` (used when loading `.foldcraft` project files so every
+/// manual Cut/Join, island drag/rotation, and flap override restores bit-for-bit without re-unfolding).
+#[allow(clippy::too_many_lines)]
+pub fn rebuild_pattern_from_saved_islands(
+    mesh: &Mesh,
+    config: &UnfoldConfig,
+    flap_overrides: &BTreeMap<usize, FlapPlacement>,
+    joined_edges: BTreeSet<usize>,
+    saved_islands: Vec<SavedIslandData>,
+) -> UnfoldedPattern {
+    let flat_threshold_rad = config.flat_angle_threshold_deg.to_radians();
+    let edge_count = mesh.edges().len();
+    let valid_joined: BTreeSet<usize> = joined_edges
+        .into_iter()
+        .filter(|&eid| eid < edge_count)
+        .collect();
+
+    let mut islands: Vec<UnfoldedIsland> = Vec::with_capacity(saved_islands.len());
+
+    for (island_id, transform, raw_faces) in saved_islands {
+        let mut faces: Vec<UnfoldedFace> = Vec::with_capacity(raw_faces.len());
+        let mut face_set: BTreeSet<usize> = BTreeSet::new();
+        for (face_id, vertices_2d) in raw_faces {
+            if face_id < mesh.faces().len() && face_set.insert(face_id) {
+                faces.push(UnfoldedFace {
+                    face_id,
+                    vertices_2d,
+                    material_id: mesh.face_material_index(face_id),
+                    uvs: mesh.face_uvs(face_id),
+                });
+            }
+        }
+        if faces.is_empty() {
+            continue;
+        }
+
+        let mut edges = Vec::new();
+        let mut emitted_joined = BTreeSet::new();
+        for f in &faces {
+            let Some(f_edge_ids) = mesh.face_edges(f.face_id) else {
+                continue;
+            };
+            for (slot, &edge_id) in f_edge_ids.iter().enumerate() {
+                let next = (slot + 1) % 3;
+                let p0 = f.vertices_2d[slot];
+                let p1 = f.vertices_2d[next];
+                let mesh_edge = &mesh.edges()[edge_id];
+                let is_internal_join = valid_joined.contains(&edge_id)
+                    && mesh_edge
+                        .other_face(f.face_id)
+                        .is_some_and(|other| face_set.contains(&other));
+
+                if is_internal_join {
+                    if emitted_joined.insert(edge_id) {
+                        let kind =
+                            match classify_fold(mesh_edge.dihedral_angle_rad, flat_threshold_rad) {
+                                FoldKind::Mountain => PatternEdgeKind::Mountain,
+                                FoldKind::Valley => PatternEdgeKind::Valley,
+                                FoldKind::Flat => PatternEdgeKind::Flat,
+                                FoldKind::Boundary => PatternEdgeKind::Cut,
+                            };
+                        edges.push(IslandEdge {
+                            mesh_edge_id: edge_id,
+                            p0,
+                            p1,
+                            kind,
+                            dihedral_angle_rad: mesh_edge.dihedral_angle_rad,
+                            pair_id: None,
+                            has_flap: false,
+                        });
+                    }
+                } else {
+                    edges.push(IslandEdge {
+                        mesh_edge_id: edge_id,
+                        p0,
+                        p1,
+                        kind: PatternEdgeKind::Cut,
+                        dihedral_angle_rad: mesh_edge.dihedral_angle_rad,
+                        pair_id: None,
+                        has_flap: false,
+                    });
+                }
+            }
+        }
+
+        let mut island = UnfoldedIsland {
+            id: island_id,
+            faces,
+            edges,
+            flaps: Vec::new(),
+            local_bbox: BBox2::empty(),
+            transform,
+        };
+        island.recompute_local_bbox();
+        islands.push(island);
+    }
+
+    generate_flaps_and_pair_ids(
+        mesh,
+        &mut islands,
+        &config.flaps,
+        flap_overrides,
+        flat_threshold_rad,
+        config.overlap_epsilon_mm,
+    );
+    for island in &mut islands {
+        island.recompute_local_bbox();
+    }
+
+    let cut_edges: BTreeSet<usize> = (0..edge_count)
+        .filter(|eid| !valid_joined.contains(eid))
+        .collect();
+
+    let mut pattern = UnfoldedPattern {
+        islands,
+        joined_edges: valid_joined,
+        cut_edges,
+        sheet_bbox: BBox2::empty(),
+    };
+    pattern.recompute_sheet_bbox();
+    pattern
+}
+
 /// Builds a symmetric gluing-adjacency graph across islands from shared cut edges (`mesh_edge_id`),
 /// weighted by total shared cut-seam length in millimeters.
 fn build_island_adjacency(islands: &[UnfoldedIsland]) -> Vec<BTreeMap<usize, f64>> {

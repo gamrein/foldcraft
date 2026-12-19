@@ -123,8 +123,28 @@ impl FoldCraftApp {
         self.uploaded_mesh_gen = self.ctrl.mesh_generation;
     }
 
+    fn new_file_dialog(&self) -> rfd::FileDialog {
+        let dialog = rfd::FileDialog::new();
+        if let Some(dir) = self.ctrl.last_directory.as_deref()
+            && dir.is_dir()
+        {
+            dialog.set_directory(dir)
+        } else {
+            dialog
+        }
+    }
+
+    fn open_recent_file(&mut self, path: &Path) {
+        if let Err(err) = self.ctrl.open_recent_file(path) {
+            self.ctrl.status_message = err;
+        } else {
+            self.sync_draft_from_document();
+        }
+    }
+
     fn open_file_dialog(&mut self) {
-        let picked = rfd::FileDialog::new()
+        let picked = self
+            .new_file_dialog()
             .set_title("3D-Modell oder Projekt öffnen")
             .add_filter(
                 "3D-Modelle & Projekte (OBJ, STL, FoldCraft)",
@@ -140,13 +160,28 @@ impl FoldCraftApp {
         }
     }
 
-    fn save_project_dialog(&mut self) {
-        let default_name = format!(
-            "{}.foldcraft",
-            self.ctrl.document().name.replace(' ', "_")
-        );
-        let picked = rfd::FileDialog::new()
-            .set_title("FoldCraft-Projekt speichern")
+    fn save_project_direct(&mut self) {
+        match self.ctrl.save_current_project() {
+            Ok(true) => {}
+            Ok(false) => self.save_project_as_dialog(),
+            Err(err) => self.ctrl.status_message = err,
+        }
+    }
+
+    fn save_project_as_dialog(&mut self) {
+        let default_name = self
+            .ctrl
+            .current_project_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map_or_else(
+                || format!("{}.foldcraft", self.ctrl.document().name.replace(' ', "_")),
+                str::to_string,
+            );
+        let picked = self
+            .new_file_dialog()
+            .set_title("FoldCraft-Projekt speichern unter")
             .set_file_name(&default_name)
             .add_filter("FoldCraft-Projekt", &["foldcraft"])
             .save_file();
@@ -157,9 +192,38 @@ impl FoldCraftApp {
         }
     }
 
+    fn render_recent_files_menu(&mut self, ui: &mut egui::Ui) {
+        let recent: Vec<std::path::PathBuf> = self.ctrl.recent_files().to_vec();
+        if recent.is_empty() {
+            ui.add_enabled(false, egui::Button::new("Keine zuletzt verwendeten Dateien"));
+            return;
+        }
+        for (idx, path) in recent.iter().enumerate() {
+            let file_label = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map_or_else(|| path.display().to_string(), str::to_string);
+            let label = format!("{}. {file_label}", idx + 1);
+            if ui
+                .button(label)
+                .on_hover_text(path.display().to_string())
+                .clicked()
+            {
+                ui.close();
+                self.open_recent_file(path);
+            }
+        }
+        ui.separator();
+        if ui.button("Liste leeren").clicked() {
+            self.ctrl.clear_recent_files();
+            ui.close();
+        }
+    }
+
     fn export_svg_dialog(&mut self) {
         let default_name = format!("{}.svg", self.ctrl.document().name.replace(' ', "_"));
-        let picked = rfd::FileDialog::new()
+        let picked = self
+            .new_file_dialog()
             .set_title("Schnittmuster als SVG exportieren")
             .set_file_name(&default_name)
             .add_filter("SVG Vektorgrafik", &["svg"])
@@ -173,7 +237,8 @@ impl FoldCraftApp {
 
     fn export_pdf_dialog(&mut self) {
         let default_name = format!("{}.pdf", self.ctrl.document().name.replace(' ', "_"));
-        let picked = rfd::FileDialog::new()
+        let picked = self
+            .new_file_dialog()
             .set_title("Schnittmuster als mehrseitiges PDF exportieren (1:1 mm)")
             .set_file_name(&default_name)
             .add_filter("PDF-Dokument", &["pdf"])
@@ -200,8 +265,11 @@ impl FoldCraftApp {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
             self.open_file_dialog();
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S)) {
+            self.save_project_as_dialog();
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
-            self.save_project_dialog();
+            self.save_project_direct();
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::E)) {
             self.export_svg_dialog();
@@ -280,10 +348,25 @@ impl FoldCraftApp {
                     ui.close();
                     self.open_file_dialog();
                 }
-                if ui.button("Projekt speichern… (Ctrl+S)").clicked() {
+                let save_tooltip = self.ctrl.current_project_path.as_deref().map_or_else(
+                    || "FoldCraft-Projekt speichern (Ctrl+S)".to_string(),
+                    |p| format!("Direkt speichern in:\n{}", p.display()),
+                );
+                if ui
+                    .button("Speichern (Ctrl+S)")
+                    .on_hover_text(save_tooltip)
+                    .clicked()
+                {
                     ui.close();
-                    self.save_project_dialog();
+                    self.save_project_direct();
                 }
+                if ui.button("Speichern unter… (Ctrl+Shift+S)").clicked() {
+                    ui.close();
+                    self.save_project_as_dialog();
+                }
+                ui.menu_button("Zuletzt verwendet", |ui| {
+                    self.render_recent_files_menu(ui);
+                });
                 ui.menu_button("Beispielmodelle", |ui| {
                     for sample in SampleModel::ALL {
                         if ui.button(sample.label()).clicked() {
@@ -418,6 +501,17 @@ impl FoldCraftApp {
                     ui.close();
                 }
             });
+
+            if let Some(proj_path) = self.ctrl.current_project_path.as_deref() {
+                let file_name = proj_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map_or_else(|| proj_path.display().to_string(), str::to_string);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.weak(format!("Projekt: {file_name}"))
+                        .on_hover_text(proj_path.display().to_string());
+                });
+            }
         });
 
         ui.separator();
@@ -427,9 +521,20 @@ impl FoldCraftApp {
             if ui.button("Öffnen…").clicked() {
                 self.open_file_dialog();
             }
-            if ui.button("Speichern…").clicked() {
-                self.save_project_dialog();
+            let save_tooltip = self.ctrl.current_project_path.as_deref().map_or_else(
+                || "Projekt speichern (Ctrl+S)".to_string(),
+                |p| format!("Direkt speichern in:\n{} (Ctrl+S)", p.display()),
+            );
+            if ui
+                .button("Speichern")
+                .on_hover_text(save_tooltip)
+                .clicked()
+            {
+                self.save_project_direct();
             }
+            ui.menu_button("Zuletzt ▾", |ui| {
+                self.render_recent_files_menu(ui);
+            });
             if ui.button("PDF…").clicked() {
                 self.export_pdf_dialog();
             }
@@ -1587,7 +1692,8 @@ impl FoldCraftApp {
                     .show(ui, |ui| {
                         for (key, desc) in [
                             ("Ctrl+O", "3D-Modell (.obj/.stl) oder .foldcraft-Projekt öffnen"),
-                            ("Ctrl+S", "FoldCraft-Projekt (.foldcraft) speichern"),
+                            ("Ctrl+S", "Projekt direkt speichern (überschreibt aktuelle .foldcraft-Datei)"),
+                            ("Ctrl+Shift+S", "Projekt unter neuem Namen speichern…"),
                             ("Ctrl+P", "Mehrseitiges 1:1 Druck-PDF exportieren"),
                             ("Ctrl+E", "1:1 Millimeter-SVG exportieren"),
                             ("Ctrl+U", "Modell neu abwickeln"),

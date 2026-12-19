@@ -534,4 +534,74 @@ mod tests {
         ctrl.apply_multi_flap_action(foldcraft_core::MultiFlapAction::SwapSide);
         assert_eq!(ctrl.engine.undo_labels().len(), undo_before + 1);
     }
+
+    #[test]
+    fn direct_save_overwrites_with_latest_edits_and_persists_recent_files() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("foldcraft_save_test_{unique}"));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let recent_store = tmp_dir.join("recent_files.txt");
+        let proj_a = tmp_dir.join("alpha.foldcraft");
+        let proj_b = tmp_dir.join("beta.foldcraft");
+
+        let mut ctrl = AppController::default();
+        ctrl.set_recent_files_store_path(Some(recent_store.clone()));
+        assert_eq!(ctrl.recent_files(), &[] as &[std::path::PathBuf]);
+        // Before saving anywhere, save_current_project reports Ok(false) (needs Save As)
+        assert_eq!(ctrl.save_current_project(), Ok(false));
+
+        // Initial Save As sets current_project_path and records recent file
+        ctrl.save_project_file(&proj_a).expect("save alpha");
+        assert_eq!(ctrl.current_project_path.as_deref(), Some(proj_a.as_path()));
+        assert_eq!(ctrl.recent_files(), std::slice::from_ref(&proj_a));
+
+        // Make new edits AFTER initial save (local Cut + island rotate)
+        let joined_edge = *ctrl
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pat")
+            .joined_edges
+            .iter()
+            .next()
+            .expect("joined");
+        ctrl.toggle_edge_seam(joined_edge);
+        ctrl.interaction.selected_island = Some(0);
+        ctrl.rotate_selected_island_deg(30.0);
+        let expected_islands = ctrl.document().pattern.as_ref().expect("pat").islands.len();
+        let expected_rot = ctrl.document().pattern.as_ref().expect("pat").islands[0]
+            .transform
+            .rotation_rad;
+
+        // Direct "Speichern" (save_current_project) must overwrite proj_a without dialog
+        assert_eq!(ctrl.save_current_project(), Ok(true));
+
+        // Save a second file so MRU ordering has [proj_b, proj_a]
+        ctrl.save_project_file(&proj_b).expect("save beta");
+        assert_eq!(ctrl.recent_files(), &[proj_b.clone(), proj_a.clone()]);
+
+        // Fresh controller loads recent files from disk and reopens proj_a with latest edits!
+        let mut ctrl2 = AppController::default();
+        ctrl2.set_recent_files_store_path(Some(recent_store.clone()));
+        assert_eq!(ctrl2.recent_files(), &[proj_b.clone(), proj_a.clone()]);
+
+        ctrl2.open_recent_file(&proj_a).expect("open alpha");
+        let pat2 = ctrl2.document().pattern.as_ref().expect("reloaded pat");
+        assert_eq!(pat2.islands.len(), expected_islands);
+        assert!(pat2.cut_edges.contains(&joined_edge));
+        assert!((pat2.islands[0].transform.rotation_rad - expected_rot).abs() < 1e-6);
+        // Opening alpha moved it back to top of MRU
+        assert_eq!(ctrl2.recent_files(), &[proj_a.clone(), proj_b.clone()]);
+
+        // Deleting beta and trying to open it from recent auto-prunes it cleanly
+        std::fs::remove_file(&proj_b).expect("remove beta");
+        assert!(ctrl2.open_recent_file(&proj_b).is_err());
+        assert_eq!(ctrl2.recent_files(), std::slice::from_ref(&proj_a));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
+

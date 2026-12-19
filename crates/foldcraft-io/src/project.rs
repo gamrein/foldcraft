@@ -9,8 +9,8 @@ use std::fs;
 use std::path::Path;
 
 use foldcraft_core::{
-    Document, FlapConfig, FlapPlacement, FlapSideRule, FlapStyle, Material, Mesh, UnfoldConfig,
-    UnfoldStrategy,
+    Document, FlapConfig, FlapPlacement, FlapSideRule, FlapStyle, Material, Mesh, SavedIslandData,
+    UnfoldConfig, UnfoldStrategy, rebuild_pattern_from_saved_islands,
 };
 use foldcraft_math::{Transform2D, Vec2, Vec3};
 
@@ -79,13 +79,24 @@ pub fn serialize_project(doc: &Document) -> String {
     }
 
     if let Some(pat) = doc.pattern.as_ref() {
+        for &eid in &pat.joined_edges {
+            let _ = writeln!(out, "JOINED_EDGE {eid}");
+        }
         for island in &pat.islands {
             let t = island.transform;
             let _ = writeln!(
                 out,
-                "ISLAND_TRANSFORM {} {:.9} {:.9} {:.9}",
+                "ISLAND {} {:.9} {:.9} {:.9}",
                 island.id, t.translation.x, t.translation.y, t.rotation_rad
             );
+            for face in &island.faces {
+                let [p0, p1, p2] = face.vertices_2d;
+                let _ = writeln!(
+                    out,
+                    "IFACE {} {:.9} {:.9} {:.9} {:.9} {:.9} {:.9}",
+                    face.face_id, p0.x, p0.y, p1.x, p1.y, p2.x, p2.y
+                );
+            }
         }
     }
 
@@ -178,6 +189,8 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
     let mut preferred_joins = BTreeSet::new();
     let mut flap_overrides = BTreeMap::new();
     let mut island_transforms: BTreeMap<usize, Transform2D> = BTreeMap::new();
+    let mut saved_joined_edges: BTreeSet<usize> = BTreeSet::new();
+    let mut saved_islands: Vec<SavedIslandData> = Vec::new();
 
     let mut materials: Vec<Material> = Vec::new();
     let mut vertices: Vec<Vec3> = Vec::new();
@@ -290,6 +303,38 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
                     },
                 );
             }
+            "JOINED_EDGE" => {
+                saved_joined_edges.insert(next_usize(&mut parts, line_num)?);
+            }
+            "ISLAND" => {
+                let id = next_usize(&mut parts, line_num)?;
+                let tx = next_f64(&mut parts, line_num)?;
+                let ty = next_f64(&mut parts, line_num)?;
+                let rot = next_f64(&mut parts, line_num)?;
+                saved_islands.push((
+                    id,
+                    Transform2D {
+                        translation: Vec2::new(tx, ty),
+                        rotation_rad: rot,
+                    },
+                    Vec::new(),
+                ));
+            }
+            "IFACE" => {
+                let face_id = next_usize(&mut parts, line_num)?;
+                let x0 = next_f64(&mut parts, line_num)?;
+                let y0 = next_f64(&mut parts, line_num)?;
+                let x1 = next_f64(&mut parts, line_num)?;
+                let y1 = next_f64(&mut parts, line_num)?;
+                let x2 = next_f64(&mut parts, line_num)?;
+                let y2 = next_f64(&mut parts, line_num)?;
+                if let Some((_, _, island_faces)) = saved_islands.last_mut() {
+                    island_faces.push((
+                        face_id,
+                        [Vec2::new(x0, y0), Vec2::new(x1, y1), Vec2::new(x2, y2)],
+                    ));
+                }
+            }
             "MATERIAL" => {
                 let mat_name = parts
                     .next()
@@ -368,18 +413,33 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
             &face_uvs,
             &quad_pairs,
         )?;
-        doc.mesh = Some(mesh);
-        doc.recompute_unfold()?;
+        let expected_faces = mesh.faces().len();
+        let saved_face_total: usize = saved_islands.iter().map(|(_, _, fs)| fs.len()).sum();
 
-        if let Some(pat) = doc.pattern.as_mut()
-            && !island_transforms.is_empty()
-        {
-            for island in &mut pat.islands {
-                if let Some(&tr) = island_transforms.get(&island.id) {
-                    island.transform = tr;
+        if !saved_islands.is_empty() && saved_face_total == expected_faces {
+            let pattern = rebuild_pattern_from_saved_islands(
+                &mesh,
+                &doc.config,
+                &doc.flap_overrides,
+                saved_joined_edges,
+                saved_islands,
+            );
+            doc.mesh = Some(mesh);
+            doc.pattern = Some(pattern);
+        } else {
+            doc.mesh = Some(mesh);
+            doc.recompute_unfold()?;
+
+            if let Some(pat) = doc.pattern.as_mut()
+                && !island_transforms.is_empty()
+            {
+                for island in &mut pat.islands {
+                    if let Some(&tr) = island_transforms.get(&island.id) {
+                        island.transform = tr;
+                    }
                 }
+                pat.recompute_sheet_bbox();
             }
-            pat.recompute_sheet_bbox();
         }
     }
 
@@ -467,4 +527,90 @@ mod tests {
         assert!((tr.translation.x - 42.5).abs() < 1e-6);
         assert!((tr.rotation_rad - 0.5).abs() < 1e-6);
     }
+
+    #[test]
+    fn project_round_trip_preserves_exact_local_edits_and_flaps() {
+        let mesh = primitives::icosahedron(35.0).expect("icosahedron");
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "IcoEdit".to_string(),
+                mesh,
+            })
+            .expect("load");
+        let mut cfg = engine.document().config;
+        cfg.strategy = UnfoldStrategy::Strips;
+        cfg.strip_max_bend_deg = 22.0;
+        cfg.min_strip_width_mm = 11.5;
+        engine.execute(Command::UpdateConfig(cfg)).expect("config");
+
+        // Perform multiple local Cut/Join edits + move/rotate islands + cycle a flap
+        let first_joined = *engine
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pat")
+            .joined_edges
+            .iter()
+            .next()
+            .expect("joined");
+        engine
+            .execute(Command::ToggleCutEdge(first_joined))
+            .expect("local cut");
+
+        let last_island_id = engine
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pat")
+            .islands
+            .len()
+            - 1;
+        engine
+            .execute(Command::SetIslandTransform {
+                island_id: last_island_id,
+                transform: Transform2D {
+                    translation: Vec2::new(123.45, 67.89),
+                    rotation_rad: 0.75,
+                },
+            })
+            .expect("move last island");
+
+        engine
+            .execute(Command::CycleEdgeFlap(first_joined))
+            .expect("cycle flap");
+
+        let orig_pat = engine.document().pattern.as_ref().expect("orig pat").clone();
+        let serialized = serialize_project(engine.document());
+        let loaded = parse_project(&serialized).expect("parse");
+
+        assert_eq!(loaded.config.strategy, UnfoldStrategy::Strips);
+        assert!((loaded.config.strip_max_bend_deg - 22.0).abs() < 1e-3);
+        assert!((loaded.config.min_strip_width_mm - 11.5).abs() < 1e-3);
+
+        let loaded_pat = loaded.pattern.as_ref().expect("loaded pat");
+        assert_eq!(loaded_pat.islands.len(), orig_pat.islands.len());
+        assert_eq!(loaded_pat.joined_edges, orig_pat.joined_edges);
+        assert_eq!(loaded_pat.cut_edges, orig_pat.cut_edges);
+
+        // Verify every single face lands at the exact same 2D sheet coordinates
+        for (orig_i, load_i) in orig_pat.islands.iter().zip(&loaded_pat.islands) {
+            assert_eq!(orig_i.id, load_i.id);
+            assert_eq!(orig_i.faces.len(), load_i.faces.len());
+            assert_eq!(orig_i.flaps.len(), load_i.flaps.len());
+            for (of, lf) in orig_i.faces.iter().zip(&load_i.faces) {
+                assert_eq!(of.face_id, lf.face_id);
+                for k in 0..3 {
+                    let op = orig_i.to_sheet(of.vertices_2d[k]);
+                    let lp = load_i.to_sheet(lf.vertices_2d[k]);
+                    assert!(
+                        (op - lp).length() < 1e-5,
+                        "face {} vertex {k} shifted: orig={op:?}, loaded={lp:?}",
+                        of.face_id
+                    );
+                }
+            }
+        }
+    }
 }
+

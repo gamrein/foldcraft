@@ -25,7 +25,8 @@ pub use flaps::{
 pub use material::{Material, TextureImage, generate_craft_dice_atlas};
 pub use mesh::{FoldKind, Mesh, MeshEdge, MeshStats};
 pub use unfolder::{
-    IslandEdge, PatternEdgeKind, UnfoldConfig, UnfoldStrategy, UnfoldedFace, UnfoldedIsland,
-    UnfoldedPattern, apply_local_cut_edge, apply_local_join_edge, find_edge_loop,
-    pack_islands_shelf, unfold_mesh, unfold_mesh_full, unfold_mesh_with_preferences,
+    IslandEdge, PatternEdgeKind, SavedIslandData, UnfoldConfig, UnfoldStrategy, UnfoldedFace,
+    UnfoldedIsland, UnfoldedPattern, apply_local_cut_edge, apply_local_join_edge, find_edge_loop,
+    pack_islands_shelf, rebuild_pattern_from_saved_islands, unfold_mesh, unfold_mesh_full,
+    unfold_mesh_with_preferences,
 };
