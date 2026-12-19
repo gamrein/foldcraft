@@ -29,7 +29,7 @@ pub fn serialize_project(doc: &Document) -> String {
     let c = doc.config;
     let _ = writeln!(
         out,
-        "CONFIG {:.9} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {} {} {:.3}",
+        "CONFIG {:.9} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {} {} {:.3} {:.3}",
         c.scale,
         c.flat_angle_threshold_deg,
         c.island_spacing_mm,
@@ -39,7 +39,8 @@ pub fn serialize_project(doc: &Document) -> String {
         c.texture_bleed_mm,
         c.strategy.as_str(),
         u8::from(c.auto_align_islands),
-        c.strip_max_bend_deg
+        c.strip_max_bend_deg,
+        c.min_strip_width_mm
     );
 
     let f = c.flaps;
@@ -224,6 +225,11 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
                     && let Ok(bend_deg) = bend_tok.parse::<f64>()
                 {
                     config.strip_max_bend_deg = bend_deg.clamp(0.0, 180.0);
+                }
+                if let Some(min_w_tok) = parts.next()
+                    && let Ok(min_w) = min_w_tok.parse::<f64>()
+                {
+                    config.min_strip_width_mm = min_w.clamp(0.0, 100.0);
                 }
             }
             "FLAPS" => {

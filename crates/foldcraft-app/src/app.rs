@@ -702,6 +702,25 @@ impl FoldCraftApp {
                         }
                     });
 
+                    let mut min_width = self.ctrl.document().config.min_strip_width_mm;
+                    ui.horizontal(|ui| {
+                        ui.label("Min. Breite:");
+                        let resp = ui
+                            .add(
+                                egui::DragValue::new(&mut min_width)
+                                    .range(0.0..=40.0)
+                                    .speed(0.5)
+                                    .suffix(" mm")
+                                    .max_decimals(0),
+                            )
+                            .on_hover_text(
+                                "Fügt schmalere parallele Streifen automatisch seitlich zusammen (bei starker Biegung inkl. Knie-Teilung). 0 mm = aus, Standard 8 mm.",
+                            );
+                        if resp.changed() {
+                            self.ctrl.set_min_strip_width_mm(min_width);
+                        }
+                    });
+
                     ui.horizontal(|ui| {
                         let mut auto_align = self.ctrl.document().config.auto_align_islands;
                         if ui.checkbox(&mut auto_align, "Auto-Ausrichten").changed() {

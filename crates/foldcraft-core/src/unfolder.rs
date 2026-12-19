@@ -117,6 +117,9 @@ pub struct UnfoldConfig {
     pub strategy: UnfoldStrategy,
     /// Maximum allowed 2D bend ("Knick") angle in degrees along a strip/ring (default 25°).
     pub strip_max_bend_deg: f64,
+    /// Minimum target strip ribbon width in mm: narrower adjacent parallel strips are automatically
+    /// merged side-by-side (and split at strong knee bends if needed) up to this width (`0.0` = off, default `8.0`).
+    pub min_strip_width_mm: f64,
     /// When true, rotate each unfolded island horizontally along its longest bounding axis before flap generation.
     pub auto_align_islands: bool,
     /// Glue flap (Klebelaschen) settings.
@@ -136,6 +139,7 @@ impl Default for UnfoldConfig {
             texture_bleed_mm: 1.5,
             strategy: UnfoldStrategy::Compact,
             strip_max_bend_deg: 25.0,
+            min_strip_width_mm: 8.0,
             auto_align_islands: true,
             flaps: FlapConfig::default(),
         }
@@ -1214,6 +1218,18 @@ pub fn unfold_mesh_full(
 
         // 4. Multi-stage orphan elimination: absorb single-cell tiles onto adjacent strips without kinks.
         eliminate_singleton_islands(
+            &mut raw_islands,
+            mesh,
+            config,
+            forced_cuts,
+            preferred_joins,
+            cell_of,
+            &mut joined_edges,
+        );
+
+        // 5. Thin-strip side-merge (+ synchronized knee-bend split for strongly curved legs):
+        //    merge parallel strips narrower than `min_strip_width_mm` into sturdy, easy-to-cut bands.
+        merge_thin_parallel_strips(
             &mut raw_islands,
             mesh,
             config,
@@ -2965,6 +2981,990 @@ fn eliminate_singleton_islands(
         }
 
         if !made_progress {
+            break;
+        }
+    }
+}
+
+/// Computes the physical `(effective_width_mm, arc_length_mm)` of an unfolded strip island
+/// directly from its 2D area and exterior perimeter via `W * (P/2 - W) = A`, remaining exact even
+/// on strongly curved or S-shaped leg strips and tight multi-strip bands with tiny dart slits.
+fn raw_island_ribbon_metrics(island: &RawIsland, mesh: &Mesh) -> (f64, f64) {
+    let mut area_mm2 = 0.0_f64;
+    let mut perimeter_mm = 0.0_f64;
+    let island_faces: BTreeSet<usize> = island.faces.iter().map(|f| f.face_id).collect();
+
+    for face in &island.faces {
+        let [p0, p1, p2] = face.vertices_2d;
+        area_mm2 += 0.5 * (p1 - p0).perp_dot(p2 - p0).abs();
+
+        if let Some(f_edges) = mesh.face_edges(face.face_id) {
+            for (slot, eid) in f_edges.into_iter().enumerate() {
+                let internal_to_island = island.joined.contains(&eid)
+                    || mesh.edges()[eid]
+                        .other_face(face.face_id)
+                        .is_some_and(|other| island_faces.contains(&other));
+                if !internal_to_island {
+                    let a = face.vertices_2d[slot];
+                    let b = face.vertices_2d[(slot + 1) % 3];
+                    perimeter_mm += a.distance(b);
+                }
+            }
+        }
+    }
+
+    if area_mm2 <= 1e-9 || perimeter_mm <= 1e-9 {
+        return (0.0, 0.0);
+    }
+    let half_p = perimeter_mm * 0.5;
+    let disc = (half_p * half_p - 4.0 * area_mm2).max(0.0);
+    let width_mm = ((half_p - disc.sqrt()) * 0.5).max(0.0);
+    let length_mm = (half_p - width_mm).max(width_mm);
+    (width_mm, length_mm)
+}
+
+fn find_vertex_2d_in_face(tri_v: [usize; 3], tri_2d: [Vec2; 3], vid: usize) -> Option<Vec2> {
+    tri_v
+        .iter()
+        .position(|&v| v == vid)
+        .map(|slot| tri_2d[slot])
+}
+
+/// Attempts to rigidly align and merge island `donor` onto island `host` across shared `hinge_eid`,
+/// checking strict 2D non-overlap, printable page bounds, and automatically promoting any
+/// flush-coincident shared edges (`<= 0.02 mm`) to internal fold lines.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn try_rigid_merge_raw_islands(
+    host: &RawIsland,
+    donor: &RawIsland,
+    hinge_eid: usize,
+    shared_edges: &[usize],
+    mesh: &Mesh,
+    config: &UnfoldConfig,
+    forced_cuts: &BTreeSet<usize>,
+) -> Option<(RawIsland, Vec<usize>, f64)> {
+    let edge = &mesh.edges()[hinge_eid];
+    let fb = edge.face_b?;
+
+    let host_idx: HashMap<usize, usize> = host
+        .faces
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.face_id, i))
+        .collect();
+    let donor_idx: HashMap<usize, usize> = donor
+        .faces
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.face_id, i))
+        .collect();
+
+    let (host_face_id, donor_face_id) =
+        if host_idx.contains_key(&edge.face_a) && donor_idx.contains_key(&fb) {
+            (edge.face_a, fb)
+        } else if host_idx.contains_key(&fb) && donor_idx.contains_key(&edge.face_a) {
+            (fb, edge.face_a)
+        } else {
+            return None;
+        };
+
+    let host_f = host.faces[*host_idx.get(&host_face_id)?];
+    let donor_f = donor.faces[*donor_idx.get(&donor_face_id)?];
+    let u_host = find_vertex_2d_in_face(mesh.faces()[host_face_id], host_f.vertices_2d, edge.v0)?;
+    let v_host = find_vertex_2d_in_face(mesh.faces()[host_face_id], host_f.vertices_2d, edge.v1)?;
+    let u_donor =
+        find_vertex_2d_in_face(mesh.faces()[donor_face_id], donor_f.vertices_2d, edge.v0)?;
+    let v_donor =
+        find_vertex_2d_in_face(mesh.faces()[donor_face_id], donor_f.vertices_2d, edge.v1)?;
+
+    let dir_host = (v_host - u_host).normalized()?;
+    let dir_donor = (v_donor - u_donor).normalized()?;
+    let cos_r = dir_donor.dot(dir_host);
+    let sin_r = dir_donor.perp_dot(dir_host);
+
+    let transform_pt = |pt: Vec2| -> Vec2 {
+        let d = pt - u_donor;
+        Vec2::new(
+            u_host.x + d.x * cos_r - d.y * sin_r,
+            u_host.y + d.x * sin_r + d.y * cos_r,
+        )
+    };
+
+    let mut donor_transformed: Vec<UnfoldedFace> = Vec::with_capacity(donor.faces.len());
+    let mut donor_bboxes: Vec<BBox2> = Vec::with_capacity(donor.faces.len());
+    for f in &donor.faces {
+        let verts_2d = [
+            transform_pt(f.vertices_2d[0]),
+            transform_pt(f.vertices_2d[1]),
+            transform_pt(f.vertices_2d[2]),
+        ];
+        donor_bboxes.push(tri_bbox_2d(verts_2d));
+        donor_transformed.push(UnfoldedFace {
+            face_id: f.face_id,
+            vertices_2d: verts_2d,
+            material_id: f.material_id,
+            uvs: f.uvs,
+        });
+    }
+
+    let eps = config.overlap_epsilon_mm;
+    let host_bboxes: Vec<BBox2> = host
+        .faces
+        .iter()
+        .map(|f| tri_bbox_2d(f.vertices_2d))
+        .collect();
+
+    for (hf, hbb) in host.faces.iter().zip(host_bboxes.iter()) {
+        for (df, dbb) in donor_transformed.iter().zip(donor_bboxes.iter()) {
+            if hbb.intersects(*dbb, eps)
+                && triangles_strictly_overlap(hf.vertices_2d, df.vertices_2d, eps)
+            {
+                return None;
+            }
+        }
+    }
+
+    let mut combined_faces = Vec::with_capacity(host.faces.len() + donor_transformed.len());
+    combined_faces.extend_from_slice(&host.faces);
+    combined_faces.extend_from_slice(&donor_transformed);
+
+    let (long_ext, short_ext) = raw_faces_aligned_extents(&combined_faces);
+    if long_ext > strip_page_length_cap_mm(config) || short_ext > strip_page_short_cap_mm(config) {
+        return None;
+    }
+
+    // Measure 2D seam tightness across all shared edges between `host` and `donor`:
+    // reject merges that splay open into wide X-shapes so Phase 2 splits at the knee bend instead,
+    // and promote flush-coincident edges (<= 0.02 mm) to clean internal fold lines.
+    let mut newly_joined = vec![hinge_eid];
+    let mut total_seam_len = 0.0_f64;
+    let mut gap_sum = 0.0_f64;
+    let mut gap_count = 0usize;
+    let mut max_gap = 0.0_f64;
+
+    for &eid in shared_edges {
+        if forced_cuts.contains(&eid) {
+            continue;
+        }
+        let se = &mesh.edges()[eid];
+        total_seam_len += se.length * config.scale;
+        if eid == hinge_eid {
+            gap_count += 1;
+            continue;
+        }
+        let Some(sfb) = se.face_b else {
+            continue;
+        };
+        let (h_fid, d_fid) = if host_idx.contains_key(&se.face_a) && donor_idx.contains_key(&sfb) {
+            (se.face_a, sfb)
+        } else if host_idx.contains_key(&sfb) && donor_idx.contains_key(&se.face_a) {
+            (sfb, se.face_a)
+        } else {
+            continue;
+        };
+        let hf = host.faces[*host_idx.get(&h_fid)?];
+        let df = donor_transformed[*donor_idx.get(&d_fid)?];
+        if let (Some(hp0), Some(hp1), Some(dp0), Some(dp1)) = (
+            find_vertex_2d_in_face(mesh.faces()[h_fid], hf.vertices_2d, se.v0),
+            find_vertex_2d_in_face(mesh.faces()[h_fid], hf.vertices_2d, se.v1),
+            find_vertex_2d_in_face(mesh.faces()[d_fid], df.vertices_2d, se.v0),
+            find_vertex_2d_in_face(mesh.faces()[d_fid], df.vertices_2d, se.v1),
+        ) {
+            let d0 = hp0.distance(dp0);
+            let d1 = hp1.distance(dp1);
+            let edge_max = d0.max(d1);
+            let edge_avg = f64::midpoint(d0, d1);
+            gap_sum += edge_avg;
+            gap_count += 1;
+            max_gap = max_gap.max(edge_max);
+            if d0 <= 0.02 && d1 <= 0.02 {
+                newly_joined.push(eid);
+            }
+        }
+    }
+
+    if gap_count >= 2 {
+        let avg_gap = gap_sum / (gap_count as f64);
+        let max_allowed_gap = (total_seam_len * 0.10).clamp(1.4, 3.6);
+        let max_allowed_avg = (total_seam_len * 0.04).clamp(0.6, 1.4);
+        if max_gap > max_allowed_gap || avg_gap > max_allowed_avg {
+            return None;
+        }
+    }
+
+    let mut combined_joined = host.joined.clone();
+    combined_joined.extend(&donor.joined);
+    for &eid in &newly_joined {
+        combined_joined.insert(eid);
+    }
+
+    Some((
+        RawIsland {
+            faces: combined_faces,
+            joined: combined_joined,
+        },
+        newly_joined,
+        short_ext + max_gap * 2.0,
+    ))
+}
+
+/// Collects non-`forced_cuts` shared mesh edges between `host` and `donor`.
+fn collect_shared_edges_between(
+    host: &RawIsland,
+    donor: &RawIsland,
+    mesh: &Mesh,
+    forced_cuts: &BTreeSet<usize>,
+) -> Vec<usize> {
+    let donor_faces: BTreeSet<usize> = donor.faces.iter().map(|f| f.face_id).collect();
+    let mut shared = BTreeSet::new();
+    for f in &host.faces {
+        if let Some(f_edges) = mesh.face_edges(f.face_id) {
+            for eid in f_edges {
+                if forced_cuts.contains(&eid) {
+                    continue;
+                }
+                if let Some(other) = mesh.edges()[eid].other_face(f.face_id)
+                    && donor_faces.contains(&other)
+                {
+                    shared.insert(eid);
+                }
+            }
+        }
+    }
+    shared.into_iter().collect()
+}
+
+/// Picks candidate hinge edges along a shared seam — including BOTH endpoints (essential on
+/// concave inner curves where middle hinges collide) as well as middle, quartiles, and flattest.
+fn select_hinge_candidates(shared_edges: &[usize], mesh: &Mesh) -> Vec<usize> {
+    if shared_edges.len() <= 8 {
+        return shared_edges.to_vec();
+    }
+    let len = shared_edges.len();
+    let mut picks = vec![
+        shared_edges[len / 2],
+        shared_edges[0],
+        shared_edges[len - 1],
+        shared_edges[len / 4],
+        shared_edges[(len * 3) / 4],
+    ];
+    if let Some(&flattest) = shared_edges.iter().min_by(|&&a, &&b| {
+        mesh.edges()[a]
+            .dihedral_angle_rad
+            .abs()
+            .total_cmp(&mesh.edges()[b].dihedral_angle_rad.abs())
+    }) && !picks.contains(&flattest)
+    {
+        picks.push(flattest);
+    }
+    picks
+}
+
+/// Tests merging `host` and `donor` across the best candidate hinge edge along `shared_edges`.
+fn best_rigid_merge_between(
+    host: &RawIsland,
+    donor: &RawIsland,
+    shared_edges: &[usize],
+    mesh: &Mesh,
+    config: &UnfoldConfig,
+    forced_cuts: &BTreeSet<usize>,
+) -> Option<(RawIsland, Vec<usize>, f64)> {
+    let candidates = select_hinge_candidates(shared_edges, mesh);
+    let mut best: Option<(f64, RawIsland, Vec<usize>, f64)> = None;
+    for hinge_eid in candidates {
+        if let Some((merged, newly_joined, short_ext)) = try_rigid_merge_raw_islands(
+            host,
+            donor,
+            hinge_eid,
+            shared_edges,
+            mesh,
+            config,
+            forced_cuts,
+        ) {
+            let flush_bonus = (newly_joined.len() as f64) * 35.0;
+            let dihedral_pen = mesh.edges()[hinge_eid].dihedral_angle_rad.abs() * 12.0;
+            let score = flush_bonus - short_ext * 0.8 - dihedral_pen;
+            if best.as_ref().is_none_or(|b| score > b.0) {
+                best = Some((score, merged, newly_joined, short_ext));
+            }
+        }
+    }
+    best.map(|(_, merged, newly_joined, short_ext)| (merged, newly_joined, short_ext))
+}
+
+/// Phase 1: Greedily merges parallel thin strips (`effective_width < min_strip_width_mm`)
+/// side-by-side with adjacent parallel neighbors until `min_strip_width_mm` is reached or
+/// no overlap-free side merge remains.
+#[allow(clippy::too_many_lines)]
+fn merge_thin_strips_direct(
+    raw_islands: &mut Vec<RawIsland>,
+    mesh: &Mesh,
+    config: &UnfoldConfig,
+    forced_cuts: &BTreeSet<usize>,
+    joined_edges: &mut BTreeSet<usize>,
+) -> bool {
+    let min_width = config.min_strip_width_mm;
+    let scale = config.scale;
+    let mut any_merged = false;
+    let max_iters = raw_islands.len().saturating_mul(2).max(2);
+
+    for _ in 0..max_iters {
+        let count = raw_islands.len();
+        if count <= 1 {
+            break;
+        }
+        let mut face_owner = vec![usize::MAX; mesh.faces().len()];
+        let mut metrics: Vec<(f64, f64)> = Vec::with_capacity(count);
+        for (idx, isl) in raw_islands.iter().enumerate() {
+            for f in &isl.faces {
+                face_owner[f.face_id] = idx;
+            }
+            metrics.push(raw_island_ribbon_metrics(isl, mesh));
+        }
+
+        let mut thin_indices: Vec<usize> = (0..count)
+            .filter(|&i| metrics[i].0 > 1e-3 && metrics[i].0 < min_width)
+            .collect();
+        if thin_indices.is_empty() {
+            break;
+        }
+        // Merge the skinniest strips together first so narrow leg needles bundle with each other.
+        thin_indices.sort_by(|&a, &b| metrics[a].0.total_cmp(&metrics[b].0).then_with(|| a.cmp(&b)));
+
+        let mut best_global: Option<(f64, usize, usize, RawIsland, Vec<usize>)> = None;
+
+        for a_idx in thin_indices {
+            let (w_a, len_a) = metrics[a_idx];
+            let mut shared_by_nbr: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+            for f in &raw_islands[a_idx].faces {
+                if let Some(f_edges) = mesh.face_edges(f.face_id) {
+                    for eid in f_edges {
+                        if forced_cuts.contains(&eid) {
+                            continue;
+                        }
+                        if let Some(other_f) = mesh.edges()[eid].other_face(f.face_id) {
+                            let b_idx = face_owner[other_f];
+                            if b_idx != usize::MAX && b_idx != a_idx {
+                                shared_by_nbr.entry(b_idx).or_default().insert(eid);
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (b_idx, shared_set) in shared_by_nbr {
+                let (w_b, len_b) = metrics[b_idx];
+                // Never glue a thin leg strip onto an already-wide shell panel (>= 1.8x target width).
+                if w_b >= min_width * 1.8 {
+                    continue;
+                }
+                let shared_eids: Vec<usize> = shared_set.into_iter().collect();
+                let shared_len_mm: f64 = shared_eids
+                    .iter()
+                    .map(|&eid| mesh.edges()[eid].length * scale)
+                    .sum();
+                // Require genuine parallel side-by-side contact of comparable-length strips
+                // (prevents sticking a short stub onto a long strip as a lollipop ear).
+                let min_len = len_a.min(len_b).max(1e-3);
+                let max_len = len_a.max(len_b);
+                if (shared_eids.len() < 2 && shared_len_mm < min_len * 0.45)
+                    || (max_len > min_len * 1.65 && shared_len_mm < max_len * 0.55)
+                {
+                    continue;
+                }
+
+                let Some((merged, newly_joined, new_short)) = best_rigid_merge_between(
+                    &raw_islands[a_idx],
+                    &raw_islands[b_idx],
+                    &shared_eids,
+                    mesh,
+                    config,
+                    forced_cuts,
+                ) else {
+                    continue;
+                };
+
+                let both_thin_bonus = if w_b < min_width {
+                    500.0
+                } else if w_b < min_width * 1.35 {
+                    250.0
+                } else {
+                    0.0
+                };
+                let target_sum = (w_a + w_b).max(1.0);
+                let splay_penalty = ((new_short / target_sum) - 1.0).max(0.0) * 35.0;
+                let score = both_thin_bonus
+                    + shared_len_mm * 3.0
+                    + (newly_joined.len() as f64) * 35.0
+                    - splay_penalty;
+
+                if best_global.as_ref().is_none_or(|g| score > g.0) {
+                    best_global = Some((score, a_idx, b_idx, merged, newly_joined));
+                }
+            }
+            // Commit greedily for the thinnest strip as soon as it finds a clean parallel partner.
+            if best_global.is_some() {
+                break;
+            }
+        }
+
+        if let Some((_, a_idx, b_idx, merged, newly_joined)) = best_global {
+            let (keep, drop) = if a_idx < b_idx {
+                (a_idx, b_idx)
+            } else {
+                (b_idx, a_idx)
+            };
+            raw_islands[keep] = merged;
+            raw_islands.remove(drop);
+            for eid in newly_joined {
+                joined_edges.insert(eid);
+            }
+            any_merged = true;
+        } else {
+            break;
+        }
+    }
+
+    any_merged
+}
+
+/// Extracts an ordered linear cell chain `(cells, inter_cell_join_edges)` from a strip island
+/// if it forms a non-branching chain of at least 4 logical cells.
+fn extract_linear_cell_chain(
+    island: &RawIsland,
+    mesh: &Mesh,
+    cell_of: &[usize],
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    let mut cells_set: BTreeSet<usize> = BTreeSet::new();
+    for f in &island.faces {
+        cells_set.insert(cell_of[f.face_id]);
+    }
+    if cells_set.len() < 4 {
+        return None;
+    }
+
+    let mut adj: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    for &c in &cells_set {
+        adj.insert(c, Vec::new());
+    }
+    for &eid in &island.joined {
+        let e = &mesh.edges()[eid];
+        let Some(fb) = e.face_b else {
+            continue;
+        };
+        let ca = cell_of[e.face_a];
+        let cb = cell_of[fb];
+        if ca != cb && cells_set.contains(&ca) && cells_set.contains(&cb) {
+            if let Some(v) = adj.get_mut(&ca)
+                && !v.iter().any(|&(nbr, _)| nbr == cb)
+            {
+                v.push((cb, eid));
+            }
+            if let Some(v) = adj.get_mut(&cb)
+                && !v.iter().any(|&(nbr, _)| nbr == ca)
+            {
+                v.push((ca, eid));
+            }
+        }
+    }
+
+    let mut endpoints = Vec::new();
+    for (&c, nbrs) in &adj {
+        if nbrs.len() > 2 {
+            return None;
+        }
+        if nbrs.len() == 1 {
+            endpoints.push(c);
+        }
+    }
+    if endpoints.len() != 2 {
+        return None;
+    }
+    endpoints.sort_unstable();
+
+    let mut ordered_cells = Vec::with_capacity(cells_set.len());
+    let mut join_edges = Vec::with_capacity(cells_set.len() - 1);
+    let mut prev = usize::MAX;
+    let mut cur = endpoints[0];
+    ordered_cells.push(cur);
+
+    while ordered_cells.len() < cells_set.len() {
+        let next_step = adj
+            .get(&cur)?
+            .iter()
+            .copied()
+            .find(|&(nbr, _)| nbr != prev)?;
+        join_edges.push(next_step.1);
+        prev = cur;
+        cur = next_step.0;
+        ordered_cells.push(cur);
+    }
+
+    Some((ordered_cells, join_edges))
+}
+
+/// Splits a `RawIsland` into two disconnected `RawIsland`s by cutting a single interior edge.
+fn split_raw_island_at_edge(
+    island: &RawIsland,
+    cut_eid: usize,
+    mesh: &Mesh,
+) -> Option<(RawIsland, RawIsland)> {
+    if !island.joined.contains(&cut_eid) {
+        return None;
+    }
+    let mut remaining_joined = island.joined.clone();
+    remaining_joined.remove(&cut_eid);
+
+    let face_map: HashMap<usize, UnfoldedFace> =
+        island.faces.iter().map(|f| (f.face_id, *f)).collect();
+    let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
+    for &eid in &remaining_joined {
+        let e = &mesh.edges()[eid];
+        if let Some(fb) = e.face_b
+            && face_map.contains_key(&e.face_a)
+            && face_map.contains_key(&fb)
+        {
+            adj.entry(e.face_a).or_default().push(fb);
+            adj.entry(fb).or_default().push(e.face_a);
+        }
+    }
+
+    let start_face = island.faces.first()?.face_id;
+    let mut comp_a: BTreeSet<usize> = BTreeSet::new();
+    let mut stack = vec![start_face];
+    comp_a.insert(start_face);
+    while let Some(cur) = stack.pop() {
+        if let Some(nbrs) = adj.get(&cur) {
+            for &nxt in nbrs {
+                if comp_a.insert(nxt) {
+                    stack.push(nxt);
+                }
+            }
+        }
+    }
+
+    if comp_a.is_empty() || comp_a.len() == island.faces.len() {
+        return None;
+    }
+
+    let mut faces_a = Vec::new();
+    let mut faces_b = Vec::new();
+    for f in &island.faces {
+        if comp_a.contains(&f.face_id) {
+            faces_a.push(*f);
+        } else {
+            faces_b.push(*f);
+        }
+    }
+
+    let mut joined_a = BTreeSet::new();
+    let mut joined_b = BTreeSet::new();
+    for &eid in &remaining_joined {
+        let e = &mesh.edges()[eid];
+        let in_a = comp_a.contains(&e.face_a) && e.face_b.is_some_and(|fb| comp_a.contains(&fb));
+        if in_a {
+            joined_a.insert(eid);
+        } else if !comp_a.contains(&e.face_a) && e.face_b.is_some_and(|fb| !comp_a.contains(&fb)) {
+            joined_b.insert(eid);
+        }
+    }
+
+    Some((
+        RawIsland {
+            faces: faces_a,
+            joined: joined_a,
+        },
+        RawIsland {
+            faces: faces_b,
+            joined: joined_b,
+        },
+    ))
+}
+
+/// Picks the strongest interior knee-bend cut edge in a linear strip (`>= 4` cells), leaving
+/// at least 2 cells on each side so splitting never creates 1-cell orphans.
+fn best_knee_split_edge(
+    island: &RawIsland,
+    cells: &[usize],
+    join_edges: &[usize],
+    mesh: &Mesh,
+    cell_of: &[usize],
+    preferred_joins: &BTreeSet<usize>,
+) -> Option<usize> {
+    let k = cells.len();
+    if k < 4 {
+        return None;
+    }
+
+    // Compute 2D centroid for each logical cell in this strip.
+    let mut cell_sum: HashMap<usize, (Vec2, usize)> = HashMap::new();
+    for f in &island.faces {
+        let cid = cell_of[f.face_id];
+        let c = tri_centroid_2d(f.vertices_2d);
+        let entry = cell_sum.entry(cid).or_insert((Vec2::ZERO, 0));
+        entry.0 += c;
+        entry.1 += 1;
+    }
+    let centroid = |cid: usize| -> Vec2 {
+        cell_sum
+            .get(&cid)
+            .map_or(Vec2::ZERO, |(sum, cnt)| *sum * (1.0 / (*cnt as f64)))
+    };
+
+    let mut best: Option<(f64, usize)> = None;
+    for split_idx in 2..=(k - 2) {
+        let cut_eid = join_edges[split_idx - 1];
+        if preferred_joins.contains(&cut_eid) {
+            continue;
+        }
+        let p_prev = centroid(cells[split_idx - 2]);
+        let p_mid = centroid(cells[split_idx - 1]);
+        let p_next = centroid(cells[split_idx]);
+        let bend_2d = match (
+            (p_mid - p_prev).normalized(),
+            (p_next - p_mid).normalized(),
+        ) {
+            (Some(d0), Some(d1)) => d0.dot(d1).clamp(-1.0, 1.0).acos(),
+            _ => 0.0,
+        };
+        let fold_3d = mesh.edges()[cut_eid].dihedral_angle_rad.abs();
+        let ratio = (split_idx as f64) / (k as f64);
+        let balance = (1.0 - (ratio - 0.5).abs() * 1.4).clamp(0.2, 1.0);
+        let score = (bend_2d * 2.5 + fold_3d * 0.8 + 0.15) * balance;
+        if best.as_ref().is_none_or(|b| score > b.0) {
+            best = Some((score, cut_eid));
+        }
+    }
+    best.map(|(_, eid)| eid)
+}
+
+/// Phase 2: For strongly curved thin strips where full-length side-merging collided in 2D,
+/// performs a synchronized cut at the strongest knee bend and immediately merges the resulting
+/// straighter halves side-by-side (strictly monotonic: only commits if a merge succeeds).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn split_curved_thin_strips_for_merge(
+    raw_islands: &mut Vec<RawIsland>,
+    mesh: &Mesh,
+    config: &UnfoldConfig,
+    forced_cuts: &BTreeSet<usize>,
+    preferred_joins: &BTreeSet<usize>,
+    cell_of: &[usize],
+    joined_edges: &mut BTreeSet<usize>,
+) -> bool {
+    let min_width = config.min_strip_width_mm;
+    let count = raw_islands.len();
+    if count <= 1 {
+        return false;
+    }
+
+    let mut face_owner = vec![usize::MAX; mesh.faces().len()];
+    let mut widths = Vec::with_capacity(count);
+    for (idx, isl) in raw_islands.iter().enumerate() {
+        for f in &isl.faces {
+            face_owner[f.face_id] = idx;
+        }
+        widths.push(raw_island_ribbon_metrics(isl, mesh).0);
+    }
+
+    let mut thin_indices: Vec<usize> = (0..count)
+        .filter(|&i| widths[i] > 1e-3 && widths[i] < min_width)
+        .collect();
+    thin_indices.sort_by(|&a, &b| widths[a].total_cmp(&widths[b]).then_with(|| a.cmp(&b)));
+
+    for a_idx in thin_indices {
+        let Some((cells_a, edges_a)) =
+            extract_linear_cell_chain(&raw_islands[a_idx], mesh, cell_of)
+        else {
+            continue;
+        };
+        let Some(cut_eid_a) = best_knee_split_edge(
+            &raw_islands[a_idx],
+            &cells_a,
+            &edges_a,
+            mesh,
+            cell_of,
+            preferred_joins,
+        ) else {
+            continue;
+        };
+
+        // Find parallel thin neighbors sharing >= 3 edges with `a_idx`.
+        let mut shared_by_nbr: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for f in &raw_islands[a_idx].faces {
+            if let Some(f_edges) = mesh.face_edges(f.face_id) {
+                for eid in f_edges {
+                    if forced_cuts.contains(&eid) {
+                        continue;
+                    }
+                    if let Some(other_f) = mesh.edges()[eid].other_face(f.face_id) {
+                        let b_idx = face_owner[other_f];
+                        if b_idx != usize::MAX
+                            && b_idx != a_idx
+                            && widths[b_idx] < min_width * 1.35
+                        {
+                            shared_by_nbr.entry(b_idx).or_default().insert(eid);
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some((a_part1, a_part2)) =
+            split_raw_island_at_edge(&raw_islands[a_idx], cut_eid_a, mesh)
+        else {
+            continue;
+        };
+        let cut_a_verts = (mesh.edges()[cut_eid_a].v0, mesh.edges()[cut_eid_a].v1);
+
+        for (b_idx, shared_set) in shared_by_nbr {
+            if shared_set.len() < 3 {
+                continue;
+            }
+
+            // Try synchronized knee split on `b_idx` across an inter-cell edge sharing a vertex with `cut_eid_a`.
+            if let Some((cells_b, edges_b)) =
+                extract_linear_cell_chain(&raw_islands[b_idx], mesh, cell_of)
+            {
+                let matching_cut_b = (2..=(cells_b.len() - 2))
+                    .map(|s| edges_b[s - 1])
+                    .find(|&beid| {
+                        if preferred_joins.contains(&beid) {
+                            return false;
+                        }
+                        let be = &mesh.edges()[beid];
+                        be.v0 == cut_a_verts.0
+                            || be.v0 == cut_a_verts.1
+                            || be.v1 == cut_a_verts.0
+                            || be.v1 == cut_a_verts.1
+                    });
+
+                if let Some(cut_eid_b) = matching_cut_b
+                    && let Some((b_part1, b_part2)) =
+                        split_raw_island_at_edge(&raw_islands[b_idx], cut_eid_b, mesh)
+                {
+                    // Pair halves that share the longer seam (a1 with b1/b2, a2 with the other).
+                    let s11 = collect_shared_edges_between(&a_part1, &b_part1, mesh, forced_cuts);
+                    let s12 = collect_shared_edges_between(&a_part1, &b_part2, mesh, forced_cuts);
+                    let (b_for_1, b_for_2) = if s11.len() >= s12.len() {
+                        (b_part1, b_part2)
+                    } else {
+                        (b_part2, b_part1)
+                    };
+
+                    let shared1 =
+                        collect_shared_edges_between(&a_part1, &b_for_1, mesh, forced_cuts);
+                    let shared2 =
+                        collect_shared_edges_between(&a_part2, &b_for_2, mesh, forced_cuts);
+                    let m1 = if shared1.is_empty() {
+                        None
+                    } else {
+                        best_rigid_merge_between(
+                            &a_part1,
+                            &b_for_1,
+                            &shared1,
+                            mesh,
+                            config,
+                            forced_cuts,
+                        )
+                    };
+                    let m2 = if shared2.is_empty() {
+                        None
+                    } else {
+                        best_rigid_merge_between(
+                            &a_part2,
+                            &b_for_2,
+                            &shared2,
+                            mesh,
+                            config,
+                            forced_cuts,
+                        )
+                    };
+
+                    if m1.is_some() || m2.is_some() {
+                        joined_edges.remove(&cut_eid_a);
+                        joined_edges.remove(&cut_eid_b);
+                        let (hi, lo) = if a_idx > b_idx {
+                            (a_idx, b_idx)
+                        } else {
+                            (b_idx, a_idx)
+                        };
+                        raw_islands.remove(hi);
+                        raw_islands.remove(lo);
+
+                        if let Some((merged1, new_j1, _)) = m1 {
+                            for eid in new_j1 {
+                                joined_edges.insert(eid);
+                            }
+                            raw_islands.push(merged1);
+                        } else {
+                            raw_islands.push(a_part1);
+                            raw_islands.push(b_for_1);
+                        }
+                        if let Some((merged2, new_j2, _)) = m2 {
+                            for eid in new_j2 {
+                                joined_edges.insert(eid);
+                            }
+                            raw_islands.push(merged2);
+                        } else {
+                            raw_islands.push(a_part2);
+                            raw_islands.push(b_for_2);
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Case 2B: `a_idx` is an unsplit thin strip running alongside TWO already-split neighbor
+        // cuffs (`b1` and `b2`): split `a_idx` at the exact cross-section separating `b1` and `b2`
+        // so each half aligns cleanly with its matching-length neighbor cuff (no lollipop ears!).
+        let mut cell_neighbors: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); cells_a.len()];
+        let cell_pos: HashMap<usize, usize> = cells_a
+            .iter()
+            .enumerate()
+            .map(|(pos, &cid)| (cid, pos))
+            .collect();
+        for f in &raw_islands[a_idx].faces {
+            let Some(&pos) = cell_pos.get(&cell_of[f.face_id]) else {
+                continue;
+            };
+            if let Some(f_edges) = mesh.face_edges(f.face_id) {
+                for eid in f_edges {
+                    if forced_cuts.contains(&eid) {
+                        continue;
+                    }
+                    if let Some(other_f) = mesh.edges()[eid].other_face(f.face_id) {
+                        let nbr = face_owner[other_f];
+                        if nbr != usize::MAX && nbr != a_idx && widths[nbr] < min_width * 1.5 {
+                            cell_neighbors[pos].insert(nbr);
+                        }
+                    }
+                }
+            }
+        }
+
+        for split_idx in 2..=(cells_a.len() - 2) {
+            let cut_eid = edges_a[split_idx - 1];
+            if preferred_joins.contains(&cut_eid) {
+                continue;
+            }
+            let left_nbr = cell_neighbors[split_idx - 1]
+                .iter()
+                .copied()
+                .find(|&n| !cell_neighbors[split_idx].contains(&n));
+            let right_nbr = cell_neighbors[split_idx]
+                .iter()
+                .copied()
+                .find(|&n| !cell_neighbors[split_idx - 1].contains(&n));
+            let (Some(b1_idx), Some(b2_idx)) = (left_nbr, right_nbr) else {
+                continue;
+            };
+            if b1_idx == b2_idx {
+                continue;
+            }
+            let Some((part1, part2)) =
+                split_raw_island_at_edge(&raw_islands[a_idx], cut_eid, mesh)
+            else {
+                continue;
+            };
+            let s1_b1 = collect_shared_edges_between(&part1, &raw_islands[b1_idx], mesh, forced_cuts);
+            let s1_b2 = collect_shared_edges_between(&part1, &raw_islands[b2_idx], mesh, forced_cuts);
+            let (target1, target2) = if s1_b1.len() >= s1_b2.len() {
+                (b1_idx, b2_idx)
+            } else {
+                (b2_idx, b1_idx)
+            };
+            let shared1 =
+                collect_shared_edges_between(&part1, &raw_islands[target1], mesh, forced_cuts);
+            let shared2 =
+                collect_shared_edges_between(&part2, &raw_islands[target2], mesh, forced_cuts);
+            if shared1.len() < 2 || shared2.len() < 2 {
+                continue;
+            }
+            let (_, part1_len) = raw_island_ribbon_metrics(&part1, mesh);
+            let (_, part2_len) = raw_island_ribbon_metrics(&part2, mesh);
+            let (_, cuff1_len) = raw_island_ribbon_metrics(&raw_islands[target1], mesh);
+            let (_, cuff2_len) = raw_island_ribbon_metrics(&raw_islands[target2], mesh);
+            let balanced1 = part1_len.max(cuff1_len) <= part1_len.min(cuff1_len).max(1e-3) * 1.65;
+            let balanced2 = part2_len.max(cuff2_len) <= part2_len.min(cuff2_len).max(1e-3) * 1.65;
+
+            let m1 = if balanced1 {
+                best_rigid_merge_between(
+                    &raw_islands[target1],
+                    &part1,
+                    &shared1,
+                    mesh,
+                    config,
+                    forced_cuts,
+                )
+            } else {
+                None
+            };
+            let m2 = if balanced2 {
+                best_rigid_merge_between(
+                    &raw_islands[target2],
+                    &part2,
+                    &shared2,
+                    mesh,
+                    config,
+                    forced_cuts,
+                )
+            } else {
+                None
+            };
+
+            if m1.is_some() && m2.is_some() {
+                joined_edges.remove(&cut_eid);
+                if let Some((merged1, new_j1, _)) = m1 {
+                    for eid in new_j1 {
+                        joined_edges.insert(eid);
+                    }
+                    raw_islands[target1] = merged1;
+                }
+                if let Some((merged2, new_j2, _)) = m2 {
+                    for eid in new_j2 {
+                        joined_edges.insert(eid);
+                    }
+                    raw_islands[target2] = merged2;
+                }
+                raw_islands.remove(a_idx);
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Automatically merges thin parallel strips (`effective_width < min_strip_width_mm`) side-by-side
+/// into sturdy multi-quad ribbons, performing synchronized knee-bend splits when strongly curved
+/// limbs would otherwise self-overlap over their full length.
+#[allow(clippy::too_many_arguments)]
+fn merge_thin_parallel_strips(
+    raw_islands: &mut Vec<RawIsland>,
+    mesh: &Mesh,
+    config: &UnfoldConfig,
+    forced_cuts: &BTreeSet<usize>,
+    preferred_joins: &BTreeSet<usize>,
+    cell_of: &[usize],
+    joined_edges: &mut BTreeSet<usize>,
+) {
+    if config.min_strip_width_mm <= 0.1 || raw_islands.len() <= 1 {
+        return;
+    }
+    let max_rounds = raw_islands.len().clamp(4, 32);
+    for _ in 0..max_rounds {
+        let merged = merge_thin_strips_direct(raw_islands, mesh, config, forced_cuts, joined_edges);
+        let split_merged = split_curved_thin_strips_for_merge(
+            raw_islands,
+            mesh,
+            config,
+            forced_cuts,
+            preferred_joins,
+            cell_of,
+            joined_edges,
+        );
+        if !merged && !split_merged {
             break;
         }
     }

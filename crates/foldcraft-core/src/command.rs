@@ -1985,4 +1985,112 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn thin_parallel_leg_strips_auto_merge_while_wide_carapace_stays_untouched() {
+        use foldcraft_math::Vec3;
+
+        // Build a slender, arched 8-sided x 10-long crab leg (individual strip width ~2.5 mm)
+        let length_segs = 10usize;
+        let radial_segs = 8usize;
+        let p_at = |s: f64| {
+            Vec3::new(
+                s * 85.0,
+                4.0 * (s * std::f64::consts::PI).sin(),
+                10.0 * (s * std::f64::consts::PI * 0.8).sin() - 8.0 * s * s,
+            )
+        };
+        let mut verts = Vec::new();
+        for i in 0..=length_segs {
+            let t = i as f64 / length_segs as f64;
+            let c = p_at(t);
+            let tang = (p_at((t + 0.01).min(1.0)) - p_at((t - 0.01).max(0.0)))
+                .normalized()
+                .expect("tang");
+            let side = tang.cross(Vec3::new(0.0, 0.0, 1.0)).normalized().expect("side");
+            let binorm = side.cross(tang).normalized().expect("binorm");
+            let rad = 4.2 - 2.0 * t;
+            for j in 0..radial_segs {
+                let a = (j as f64 / radial_segs as f64) * std::f64::consts::TAU;
+                verts.push(c + side * (rad * a.cos()) + binorm * (rad * a.sin()));
+            }
+        }
+        let mut faces = Vec::new();
+        let mut quad_pairs = Vec::new();
+        for i in 0..length_segs {
+            for j in 0..radial_segs {
+                let jn = (j + 1) % radial_segs;
+                let v0 = i * radial_segs + j;
+                let v1 = i * radial_segs + jn;
+                let v2 = (i + 1) * radial_segs + jn;
+                let v3 = (i + 1) * radial_segs + j;
+                let f0 = faces.len();
+                faces.push([v0, v1, v2]);
+                faces.push([v0, v2, v3]);
+                quad_pairs.push([f0, f0 + 1]);
+            }
+        }
+        let thin_leg = crate::Mesh::from_indexed_with_materials_and_quads(
+            verts,
+            faces,
+            Vec::new(),
+            &[],
+            &[],
+            &quad_pairs,
+        )
+        .expect("thin leg mesh");
+
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "ThinLeg".to_string(),
+                mesh: thin_leg.clone(),
+            })
+            .expect("load");
+
+        // 1. With min_strip_width_mm = 0.0 (disabled): 8 separate thin 1-quad strips.
+        let mut cfg = engine.document().config;
+        cfg.strategy = crate::UnfoldStrategy::Strips;
+        cfg.strip_max_bend_deg = 25.0;
+        cfg.min_strip_width_mm = 0.0;
+        engine.execute(Command::UpdateConfig(cfg)).expect("unfold 0");
+        assert_isometric_and_overlap_free(&thin_leg, engine.document());
+        let pat0 = engine.document().pattern.as_ref().expect("pat0");
+        assert_eq!(pat0.islands.len(), 8);
+
+        // 2. With min_strip_width_mm = 9.0: thin 2.5mm strips automatically merge side-by-side
+        //    (with knee-bend splits where needed), reducing island count / widening strips cleanly.
+        cfg.min_strip_width_mm = 9.0;
+        engine.execute(Command::UpdateConfig(cfg)).expect("unfold 9");
+        assert_isometric_and_overlap_free(&thin_leg, engine.document());
+        let pat9 = engine.document().pattern.as_ref().expect("pat9");
+        let merged_face_counts: Vec<usize> = pat9.islands.iter().map(|i| i.faces.len()).collect();
+        let multi_strip_islands = pat9.islands.iter().filter(|i| i.faces.len() > 20).count();
+        assert!(
+            pat9.islands.len() < 8 && multi_strip_islands >= 2,
+            "thin 2.5mm leg strips should merge side-by-side into wider bands (got {} islands, face counts: {:?})",
+            pat9.islands.len(),
+            merged_face_counts
+        );
+
+        // 3. Wide carapace (~16 mm strips) stays completely untouched by min_strip_width_mm = 9.0!
+        let (carapace, _) = build_curved_quad_carapace(6, 8, true);
+        engine
+            .execute(Command::LoadMesh {
+                name: "WideCarapace".to_string(),
+                mesh: carapace.clone(),
+            })
+            .expect("load carapace");
+        cfg.min_strip_width_mm = 0.0;
+        engine.execute(Command::UpdateConfig(cfg)).expect("unfold cap 0");
+        let cap_count_0 = engine.document().pattern.as_ref().expect("p").islands.len();
+        cfg.min_strip_width_mm = 9.0;
+        engine.execute(Command::UpdateConfig(cfg)).expect("unfold cap 9");
+        assert_isometric_and_overlap_free(&carapace, engine.document());
+        let cap_count_9 = engine.document().pattern.as_ref().expect("p").islands.len();
+        assert_eq!(
+            cap_count_0, cap_count_9,
+            "wide carapace strips (>= 15mm) must remain untouched when min_strip_width_mm = 9mm"
+        );
+    }
 }

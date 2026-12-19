@@ -511,6 +511,37 @@ impl AppController {
         }
     }
 
+    /// Sets the minimum target ribbon width (mm) for automatically merging thin parallel strips.
+    pub fn set_min_strip_width_mm(&mut self, min_width_mm: f64) {
+        self.cancel_island_drag();
+        let clamped = min_width_mm.clamp(0.0, 100.0);
+        let mut cfg = self.engine.document().config;
+        if (cfg.min_strip_width_mm - clamped).abs() < 1e-6 {
+            return;
+        }
+        cfg.min_strip_width_mm = clamped;
+        match self.engine.execute(Command::UpdateConfig(cfg)) {
+            Ok(()) => {
+                self.clamp_selected_island();
+                self.needs_fit_2d = true;
+                let islands = self
+                    .engine
+                    .document()
+                    .pattern
+                    .as_ref()
+                    .map_or(0, |p| p.islands.len());
+                self.status_message = if clamped <= 0.1 {
+                    format!("Auto-Merge dünner Streifen deaktiviert → {islands} Insel(n)")
+                } else {
+                    format!("Mindest-Streifenbreite: {clamped:.0} mm → {islands} Insel(n)")
+                };
+            }
+            Err(err) => {
+                self.status_message = format!("Streifenbreiten-Fehler: {err}");
+            }
+        }
+    }
+
     /// One-click preset for productive papercraft: Strips + Auto-Align + One-Sided Top Flaps.
     pub fn apply_strip_one_side_preset(&mut self) {
         self.cancel_island_drag();

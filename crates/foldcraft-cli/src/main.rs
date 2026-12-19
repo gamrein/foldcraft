@@ -66,6 +66,7 @@ struct ExportCliParams {
     color_flaps: bool,
     strategy: UnfoldStrategy,
     max_bend_deg: Option<f64>,
+    min_strip_width_mm: Option<f64>,
     flap_side: FlapSideRule,
     auto_align: bool,
     svg_opts: SvgExportOptions,
@@ -85,6 +86,7 @@ impl Default for ExportCliParams {
             color_flaps: false,
             strategy: UnfoldStrategy::Compact,
             max_bend_deg: None,
+            min_strip_width_mm: None,
             flap_side: FlapSideRule::Auto,
             auto_align: true,
             svg_opts: SvgExportOptions::default(),
@@ -384,6 +386,11 @@ fn parse_common_export_flag(
             params.max_bend_deg = Some(deg.clamp(0.0, 180.0));
             Ok(Some(2))
         }
+        "--min-strip-width" => {
+            let mm = parse_f64_arg(args, idx + 1, "--min-strip-width")?;
+            params.min_strip_width_mm = Some(mm.clamp(0.0, 100.0));
+            Ok(Some(2))
+        }
         "--flap-side" => {
             let val = args
                 .get(idx + 1)
@@ -462,6 +469,9 @@ fn unfold_and_export(
     cfg.strategy = params.strategy;
     if let Some(bend) = params.max_bend_deg {
         cfg.strip_max_bend_deg = bend;
+    }
+    if let Some(min_w) = params.min_strip_width_mm {
+        cfg.min_strip_width_mm = min_w;
     }
     cfg.auto_align_islands = params.auto_align;
     cfg.flaps.enabled = params.svg_opts.show_flaps;
@@ -635,6 +645,7 @@ OPTIONS:
     --margin-mm <MM>             Printable page margin in mm (default: 12)
     --strategy <MODE>            Unfold strategy: compact, strips, rings-z, rings-y, rings-x
     --max-bend-deg <DEG>         Max allowed 2D bend (Knick) angle in strips (default: 25)
+    --min-strip-width <MM>       Auto-merge parallel strips narrower than MM (0 = off, default: 8)
     --flap-side <RULE>           Glue flap side rule: auto, top, bottom, per-seam
     --no-align                   Disable automatic horizontal alignment of unfolded strips
     --flap-width <MM>            Glue flap height in mm (default: 6)
