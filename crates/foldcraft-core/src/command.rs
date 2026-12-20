@@ -138,6 +138,12 @@ pub const COMMAND_REGISTRY: &[CommandSpec] = &[
         shortcut: Some("5"),
         description: "Schneidet zu große 2D-Flächen entlang einer freien Schnittlinie (inkl. 3D-Mesh, UVs & Klebelaschen)",
     },
+    CommandSpec {
+        id: "island.auto_split",
+        label: "Auto-Split für Druckseite",
+        shortcut: None,
+        description: "Teilt übergroße Inseln automatisch so auf, dass jede Hälfte inkl. Klebelaschen auf eine Druckseite passt",
+    },
 ];
 
 /// Every state-mutating user or CLI action is represented as a typed `Command`.
@@ -200,6 +206,8 @@ pub enum Command {
         end_mm: Vec2,
         island_id: Option<usize>,
     },
+    /// Automatically bisect oversized island(s) until each piece fits on one printable page.
+    AutoSplitForPage(Option<usize>),
 }
 
 impl Command {
@@ -230,6 +238,7 @@ impl Command {
             Self::AlignIslands => "island.align",
             Self::AutoPackIslands => "island.auto_pack",
             Self::KnifeCut2D { .. } => "island.knife_cut",
+            Self::AutoSplitForPage(_) => "island.auto_split",
         }
     }
 
@@ -257,9 +266,13 @@ impl Command {
             Self::AlignIslands => "Streifen ausrichten",
             Self::AutoPackIslands => "Inseln anordnen",
             Self::KnifeCut2D { .. } => "Fläche schneiden",
+            Self::AutoSplitForPage(_) => "Auto-Split für Seite",
         }
     }
 }
+
+/// Maximum number of Undo snapshots retained in memory (older entries are dropped automatically).
+const MAX_UNDO_STEPS: usize = 80;
 
 /// Entry stored in the command engine's undo/redo history.
 #[derive(Debug, Clone)]
@@ -267,14 +280,17 @@ pub struct CommandRecord {
     pub id: &'static str,
     pub label: &'static str,
     previous_state: Document,
+    previous_revision: u64,
 }
 
-/// Engine-first state controller providing deterministic execution and unlimited Undo/Redo.
+/// Engine-first state controller providing deterministic execution, dirty tracking, and bounded Undo/Redo.
 #[derive(Debug, Clone, Default)]
 pub struct CommandEngine {
     document: Document,
     undo_stack: Vec<CommandRecord>,
     redo_stack: Vec<CommandRecord>,
+    revision: u64,
+    saved_revision: u64,
 }
 
 impl CommandEngine {
@@ -283,11 +299,28 @@ impl CommandEngine {
             document,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            revision: 0,
+            saved_revision: 0,
         }
     }
 
     pub fn document(&self) -> &Document {
         &self.document
+    }
+
+    /// Current monotonically incremented document revision counter.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Returns `true` if the document has unsaved modifications since the last `mark_saved()`.
+    pub fn is_dirty(&self) -> bool {
+        self.revision != self.saved_revision
+    }
+
+    /// Marks the current document revision as cleanly saved (clears the dirty indicator).
+    pub fn mark_saved(&mut self) {
+        self.saved_revision = self.revision;
     }
 
     pub fn can_undo(&self) -> bool {
@@ -313,34 +346,47 @@ impl CommandEngine {
         let mut next = self.document.clone();
         apply_command(&mut next, cmd)?;
 
+        let prev_rev = self.revision;
+        self.revision = self.revision.wrapping_add(1);
         let previous = std::mem::replace(&mut self.document, next);
         self.undo_stack.push(CommandRecord {
             id,
             label,
             previous_state: previous,
+            previous_revision: prev_rev,
         });
+        if self.undo_stack.len() > MAX_UNDO_STEPS {
+            let drop_count = self.undo_stack.len() - MAX_UNDO_STEPS;
+            self.undo_stack.drain(0..drop_count);
+        }
         self.redo_stack.clear();
         Ok(())
     }
 
     pub fn undo(&mut self) -> Result<&'static str, CoreError> {
         let record = self.undo_stack.pop().ok_or(CoreError::NothingToUndo)?;
+        let cur_rev = self.revision;
+        self.revision = record.previous_revision;
         let current = std::mem::replace(&mut self.document, record.previous_state);
         self.redo_stack.push(CommandRecord {
             id: record.id,
             label: record.label,
             previous_state: current,
+            previous_revision: cur_rev,
         });
         Ok(record.label)
     }
 
     pub fn redo(&mut self) -> Result<&'static str, CoreError> {
         let record = self.redo_stack.pop().ok_or(CoreError::NothingToRedo)?;
+        let cur_rev = self.revision;
+        self.revision = record.previous_revision;
         let current = std::mem::replace(&mut self.document, record.previous_state);
         self.undo_stack.push(CommandRecord {
             id: record.id,
             label: record.label,
             previous_state: current,
+            previous_revision: cur_rev,
         });
         Ok(record.label)
     }
@@ -367,7 +413,7 @@ fn apply_command(doc: &mut Document, cmd: Command) -> Result<(), CoreError> {
     match cmd {
         Command::LoadMesh { name, mesh } => {
             doc.name = name;
-            doc.mesh = Some(mesh);
+            doc.mesh = Some(std::sync::Arc::new(mesh));
             doc.forced_cuts.clear();
             doc.preferred_joins.clear();
             doc.flap_overrides.clear();
@@ -522,7 +568,29 @@ fn apply_command(doc: &mut Document, cmd: Command) -> Result<(), CoreError> {
             else {
                 return Err(CoreError::NoCutIntersection);
             };
-            doc.mesh = Some(res.mesh);
+            doc.mesh = Some(std::sync::Arc::new(res.mesh));
+            doc.pattern = Some(res.pattern);
+            doc.forced_cuts = res.forced_cuts;
+            doc.preferred_joins = res.preferred_joins;
+            doc.flap_overrides = res.flap_overrides;
+            Ok(())
+        }
+        Command::AutoSplitForPage(only_island_id) => {
+            let mesh = doc.mesh.as_ref().ok_or(CoreError::NoMeshLoaded)?;
+            let pattern = doc.pattern.as_ref().ok_or(CoreError::NoMeshLoaded)?;
+            let Some((res, _cuts)) = crate::auto_split_oversized_islands_for_page(
+                mesh,
+                pattern,
+                &doc.config,
+                &doc.forced_cuts,
+                &doc.preferred_joins,
+                &doc.flap_overrides,
+                only_island_id,
+            )?
+            else {
+                return Err(CoreError::NoCutIntersection);
+            };
+            doc.mesh = Some(std::sync::Arc::new(res.mesh));
             doc.pattern = Some(res.pattern);
             doc.forced_cuts = res.forced_cuts;
             doc.preferred_joins = res.preferred_joins;
@@ -2377,5 +2445,89 @@ mod tests {
             before_islands
         );
     }
+
+    #[test]
+    fn dirty_tracking_undo_cap_and_arc_mesh_sharing_work() {
+        let mesh = primitives::cube(40.0).expect("cube");
+        let mut engine = CommandEngine::default();
+        assert!(!engine.is_dirty());
+
+        engine
+            .execute(Command::LoadMesh {
+                name: "DirtyTest".to_string(),
+                mesh,
+            })
+            .expect("load");
+        engine.execute(Command::UnfoldAll).expect("unfold");
+        assert!(engine.is_dirty());
+
+        engine.mark_saved();
+        assert!(!engine.is_dirty());
+
+        let mesh_ptr_before = std::sync::Arc::as_ptr(engine.document().mesh.as_ref().expect("mesh"));
+
+        // Perform 95 island moves -> dirty becomes true, undo stack is capped at 80, Arc<Mesh> is NEVER cloned
+        for _ in 0..95 {
+            engine
+                .execute(Command::MoveIsland {
+                    island_id: 0,
+                    delta_mm: Vec2::new(1.0, 0.5),
+                })
+                .expect("move");
+        }
+        assert!(engine.is_dirty());
+        assert!(
+            engine.undo_labels().len() <= 80,
+            "undo stack must be capped at MAX_UNDO_STEPS (got {})",
+            engine.undo_labels().len()
+        );
+        let mesh_ptr_after = std::sync::Arc::as_ptr(engine.document().mesh.as_ref().expect("mesh"));
+        assert_eq!(
+            mesh_ptr_before, mesh_ptr_after,
+            "non-topology edits must share the same Arc<Mesh> allocation"
+        );
+    }
+
+    #[test]
+    fn auto_split_for_page_slices_oversized_island_until_pieces_fit_a4() {
+        let mesh = primitives::cube(360.0).expect("huge cube");
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "HugeCube".to_string(),
+                mesh,
+            })
+            .expect("load");
+        engine.execute(Command::UnfoldAll).expect("unfold");
+
+        let cfg = engine.document().config;
+        let printable_w = cfg.page_width_mm - 2.0 * cfg.page_margin_mm;
+        let printable_h = cfg.page_height_mm - 2.0 * cfg.page_margin_mm;
+
+        let before = engine.document().pattern.as_ref().expect("pat").islands.len();
+        engine
+            .execute(Command::AutoSplitForPage(None))
+            .expect("auto split");
+        let pat = engine.document().pattern.as_ref().expect("pat");
+        assert!(
+            pat.islands.len() > before,
+            "auto split should break oversized cube into more parts"
+        );
+        for island in &pat.islands {
+            let bb = island.sheet_bbox();
+            let fits = (bb.width() <= printable_w + 1.0 && bb.height() <= printable_h + 1.0)
+                || (bb.height() <= printable_w + 1.0 && bb.width() <= printable_h + 1.0);
+            assert!(
+                fits,
+                "island {} ({:.1}x{:.1} mm) still exceeds printable area ({:.1}x{:.1} mm)",
+                island.id,
+                bb.width(),
+                bb.height(),
+                printable_w,
+                printable_h
+            );
+        }
+    }
 }
+
 

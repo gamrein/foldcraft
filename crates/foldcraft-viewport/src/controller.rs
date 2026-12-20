@@ -16,9 +16,9 @@ use foldcraft_io::{
 use foldcraft_math::{Transform2D, Vec2};
 
 use crate::{
-    InteractionState, OrbitCamera3D, PaperPreset, Rect2, Scene2D, Scene3D, SheetCamera2D, ToolMode,
-    UiTheme, View2DOptions, View3DOptions, build_scene_2d_full, build_scene_3d_cached,
-    compute_split_face_vertices, pick_2d_cut_edges_in_rect, pick_2d_edge,
+    InteractionState, IslandAlignMode, OrbitCamera3D, PaperPreset, Rect2, Scene2D, Scene3D,
+    SheetCamera2D, ToolMode, UiTheme, View2DOptions, View3DOptions, build_scene_2d_full,
+    build_scene_3d_cached, compute_split_face_vertices, pick_2d_cut_edges_in_rect, pick_2d_edge,
     pick_2d_face_and_island, pick_2d_flap, pick_2d_islands_in_rect, pick_2d_rotation_handle,
     pick_3d_edge, pick_3d_face, sheet_pages_bbox,
 };
@@ -99,6 +99,8 @@ pub struct AppController {
     /// Recently saved or opened files (most recent first, persisted across sessions).
     recent_files: Vec<PathBuf>,
     recent_store_path: Option<PathBuf>,
+    /// Backup `.foldcraft` path automatically written before destructive/major operations.
+    autosave_path: Option<PathBuf>,
     needs_fit_2d: bool,
     active_drag: Option<IslandDragSession>,
     marquee_start_px: Option<Vec2>,
@@ -110,6 +112,7 @@ pub struct AppController {
 impl Default for AppController {
     fn default() -> Self {
         let store_path = default_recent_files_store_path();
+        let autosave_path = default_autosave_path();
         let recent_files = store_path
             .as_deref()
             .map_or_default(load_recent_files_from_path);
@@ -134,6 +137,7 @@ impl Default for AppController {
                 .map(Path::to_path_buf),
             recent_files,
             recent_store_path: store_path,
+            autosave_path,
             needs_fit_2d: true,
             active_drag: None,
             marquee_start_px: None,
@@ -177,8 +181,85 @@ impl AppController {
         self.knife_start_px.is_some()
     }
 
+    /// Returns `true` if there are unsaved modifications since the last load or save.
+    pub fn is_dirty(&self) -> bool {
+        self.engine.is_dirty()
+    }
+
+    /// Overrides the autosave backup path (useful for deterministic tests).
+    pub fn set_autosave_path(&mut self, path: Option<PathBuf>) {
+        self.autosave_path = path;
+    }
+
+    /// Returns the active autosave backup path if configured.
+    pub fn autosave_path(&self) -> Option<&Path> {
+        self.autosave_path.as_deref()
+    }
+
+    /// Returns `true` if an autosave backup file currently exists on disk.
+    pub fn has_autosave(&self) -> bool {
+        self.autosave_path.as_deref().is_some_and(Path::exists)
+    }
+
+    /// Writes an automatic `.foldcraft` safety snapshot before major destructive operations
+    /// when the document has unsaved edits.
+    pub fn maybe_autosave_before_major_change(&mut self) {
+        if !self.is_dirty() || self.engine.document().mesh.is_none() {
+            return;
+        }
+        let Some(path) = self.autosave_path.as_deref() else {
+            return;
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = save_project_file(path, self.engine.document());
+    }
+
+    /// Restores the last autosave backup file into the active workspace.
+    pub fn restore_autosave(&mut self) -> Result<(), String> {
+        let path = self
+            .autosave_path
+            .clone()
+            .ok_or_else(|| "Kein Autosave-Pfad konfiguriert".to_string())?;
+        if !path.exists() {
+            return Err("Keine Autosave-Sicherung vorhanden".to_string());
+        }
+        self.cancel_island_drag();
+        self.interaction.selected_island = None;
+        self.interaction.selected_islands.clear();
+        self.interaction.selected_flap_edges.clear();
+        self.clear_hover();
+
+        let doc = load_project_file(&path)
+            .map_err(|e| format!("Autosave laden fehlgeschlagen: {e}"))?;
+        let name = doc.name.clone();
+        if let Some(mesh) = doc.mesh.as_ref() {
+            let size = mesh.bbox().size();
+            self.target_height_mm = if size.z > 1e-6 {
+                size.z * doc.config.scale
+            } else {
+                80.0
+            };
+        }
+        self.paper_preset =
+            paper_preset_for_dims(doc.config.page_width_mm, doc.config.page_height_mm);
+        self.pdf_options.bleed_mm = doc.config.texture_bleed_mm;
+        self.pdf_options.color_flaps = doc.config.flaps.color_flaps;
+        self.engine = CommandEngine::new(doc);
+        // Mark restored autosave as dirty (via one virtual untouched note? Wait — keep current_project_path unchanged so Save prompts if needed).
+        self.mesh_generation = self.mesh_generation.wrapping_add(1);
+        self.fit_3d_camera();
+        self.needs_fit_2d = true;
+        self.status_message = format!("Autosave wiederhergestellt: {name}");
+        Ok(())
+    }
+
     /// Loads one of the built-in procedural 3D models and unfolds it immediately.
     pub fn load_sample(&mut self, sample: SampleModel) {
+        self.maybe_autosave_before_major_change();
         self.cancel_island_drag();
         self.interaction.selected_island = None;
         self.interaction.selected_islands.clear();
@@ -201,6 +282,7 @@ impl AppController {
                 self.target_height_mm = if size.z > 1e-6 { size.z } else { 60.0 };
                 let _ = self.engine.execute(Command::LoadMesh { name, mesh });
                 let _ = self.engine.execute(Command::UnfoldAll);
+                self.engine.mark_saved();
                 self.mesh_generation = self.mesh_generation.wrapping_add(1);
                 self.fit_3d_camera();
                 self.needs_fit_2d = true;
@@ -273,6 +355,7 @@ impl AppController {
             return self.open_project_file(path);
         }
 
+        self.maybe_autosave_before_major_change();
         self.cancel_island_drag();
         self.interaction.selected_island = None;
         self.interaction.selected_islands.clear();
@@ -304,6 +387,7 @@ impl AppController {
         self.engine
             .execute(Command::UnfoldAll)
             .map_err(|e| e.to_string())?;
+        self.engine.mark_saved();
 
         let normalized = normalize_recent_path(path);
         self.current_project_path = None;
@@ -328,6 +412,7 @@ impl AppController {
         let target = normalize_recent_path(&raw_target);
         save_project_file(&target, self.engine.document())
             .map_err(|e| format!("Projekt speichern fehlgeschlagen: {e}"))?;
+        self.engine.mark_saved();
         self.current_project_path = Some(target.clone());
         self.last_directory = target.parent().map(Path::to_path_buf);
         self.record_recent_file(&target);
@@ -350,6 +435,7 @@ impl AppController {
     /// Loads a `.foldcraft` project file, restoring mesh, textures, exact unfolded islands,
     /// manual seams, flaps, and 2D layout.
     pub fn open_project_file(&mut self, path: &Path) -> Result<(), String> {
+        self.maybe_autosave_before_major_change();
         self.cancel_island_drag();
         self.interaction.selected_island = None;
         self.interaction.selected_islands.clear();
@@ -368,10 +454,12 @@ impl AppController {
                 80.0
             };
         }
-        self.paper_preset = paper_preset_for_dims(doc.config.page_width_mm, doc.config.page_height_mm);
+        self.paper_preset =
+            paper_preset_for_dims(doc.config.page_width_mm, doc.config.page_height_mm);
         self.pdf_options.bleed_mm = doc.config.texture_bleed_mm;
         self.pdf_options.color_flaps = doc.config.flaps.color_flaps;
         self.engine = CommandEngine::new(doc);
+        self.engine.mark_saved();
         self.current_project_path = Some(normalized.clone());
         self.last_directory = normalized.parent().map(Path::to_path_buf);
         self.record_recent_file(&normalized);
@@ -389,7 +477,7 @@ impl AppController {
             .pattern
             .as_ref()
             .ok_or_else(|| "Kein abgewickeltes Schnittmuster vorhanden".to_string())?;
-        let materials = doc.mesh.as_ref().map_or(&[][..], foldcraft_core::Mesh::materials);
+        let materials = doc.mesh.as_deref().map_or(&[][..], foldcraft_core::Mesh::materials);
         let opts = SvgExportOptions {
             show_flat_edges: self.view_2d.show_flat_edges,
             fill_faces: self.view_2d.fill_islands,
@@ -415,7 +503,7 @@ impl AppController {
             .pattern
             .as_ref()
             .ok_or_else(|| "Kein abgewickeltes Schnittmuster vorhanden".to_string())?;
-        let materials = doc.mesh.as_ref().map_or(&[][..], foldcraft_core::Mesh::materials);
+        let materials = doc.mesh.as_deref().map_or(&[][..], foldcraft_core::Mesh::materials);
         let mut opts = self.pdf_options.clone();
         opts.fill_faces = self.view_2d.fill_islands;
         opts.show_textures = self.view_2d.show_textures && self.pdf_options.show_textures;
@@ -457,6 +545,7 @@ impl AppController {
 
     /// Re-runs automatic unfolding on the current mesh.
     pub fn reunfold(&mut self) {
+        self.maybe_autosave_before_major_change();
         self.cancel_island_drag();
         match self.engine.execute(Command::UnfoldAll) {
             Ok(()) => {
@@ -472,6 +561,7 @@ impl AppController {
 
     /// Clears all manual cuts and joins and restores the default automatic spanning tree.
     pub fn reset_seams(&mut self) {
+        self.maybe_autosave_before_major_change();
         self.cancel_island_drag();
         match self.engine.execute(Command::ResetSeams) {
             Ok(()) => {
@@ -675,6 +765,7 @@ impl AppController {
         min_strip_width_mm: f64,
         auto_align: bool,
     ) {
+        self.maybe_autosave_before_major_change();
         self.cancel_island_drag();
         let mut cfg = self.engine.document().config;
         cfg.strategy = strategy;
@@ -703,6 +794,7 @@ impl AppController {
 
     /// One-click preset for productive papercraft: Strips + Auto-Align + One-Sided Top Flaps.
     pub fn apply_strip_one_side_preset(&mut self) {
+        self.maybe_autosave_before_major_change();
         self.cancel_island_drag();
         let mut cfg = self.engine.document().config;
         cfg.strategy = UnfoldStrategy::Strips;
@@ -990,6 +1082,253 @@ impl AppController {
         }
     }
 
+    /// Aligns or evenly distributes all currently selected 2D islands in one atomic Undo/Redo step.
+    #[allow(clippy::too_many_lines)]
+    pub fn align_selected_islands(&mut self, mode: IslandAlignMode) {
+        let selected = self.interaction.all_selected_islands();
+        let min_count = match mode {
+            IslandAlignMode::DistributeH | IslandAlignMode::DistributeV => 3,
+            _ => 2,
+        };
+        if selected.len() < min_count {
+            self.status_message = format!("Mindestens {min_count} Inseln auswählen");
+            return;
+        }
+        let Some(pat) = self.engine.document().pattern.as_ref() else {
+            return;
+        };
+
+        let mut items: Vec<(usize, Transform2D, foldcraft_math::BBox2)> =
+            Vec::with_capacity(selected.len());
+        let mut group = foldcraft_math::BBox2::empty();
+        for &iid in &selected {
+            if let Some(island) = pat.islands.iter().find(|i| i.id == iid) {
+                let bb = island.sheet_bbox();
+                if bb.is_valid() {
+                    group.expand_point(bb.min);
+                    group.expand_point(bb.max);
+                    items.push((iid, island.transform, bb));
+                }
+            }
+        }
+        if items.len() < min_count || !group.is_valid() {
+            return;
+        }
+
+        let updates: Vec<(usize, Transform2D)> = match mode {
+            IslandAlignMode::Left => items
+                .into_iter()
+                .map(|(iid, mut tr, bb)| {
+                    tr.translation.x += group.min.x - bb.min.x;
+                    (iid, tr)
+                })
+                .collect(),
+            IslandAlignMode::Right => items
+                .into_iter()
+                .map(|(iid, mut tr, bb)| {
+                    tr.translation.x += group.max.x - bb.max.x;
+                    (iid, tr)
+                })
+                .collect(),
+            IslandAlignMode::CenterX => {
+                let cx = group.center().x;
+                items
+                    .into_iter()
+                    .map(|(iid, mut tr, bb)| {
+                        tr.translation.x += cx - bb.center().x;
+                        (iid, tr)
+                    })
+                    .collect()
+            }
+            IslandAlignMode::Top => items
+                .into_iter()
+                .map(|(iid, mut tr, bb)| {
+                    tr.translation.y += group.min.y - bb.min.y;
+                    (iid, tr)
+                })
+                .collect(),
+            IslandAlignMode::Bottom => items
+                .into_iter()
+                .map(|(iid, mut tr, bb)| {
+                    tr.translation.y += group.max.y - bb.max.y;
+                    (iid, tr)
+                })
+                .collect(),
+            IslandAlignMode::CenterY => {
+                let cy = group.center().y;
+                items
+                    .into_iter()
+                    .map(|(iid, mut tr, bb)| {
+                        tr.translation.y += cy - bb.center().y;
+                        (iid, tr)
+                    })
+                    .collect()
+            }
+            IslandAlignMode::DistributeH => {
+                items.sort_by(|a, b| a.2.min.x.total_cmp(&b.2.min.x));
+                let total_w: f64 = items.iter().map(|(_, _, bb)| bb.width()).sum();
+                let span = group.width();
+                let gap = (span - total_w) / ((items.len() - 1) as f64);
+                let mut cursor_x = group.min.x;
+                items
+                    .into_iter()
+                    .map(|(iid, mut tr, bb)| {
+                        tr.translation.x += cursor_x - bb.min.x;
+                        cursor_x += bb.width() + gap;
+                        (iid, tr)
+                    })
+                    .collect()
+            }
+            IslandAlignMode::DistributeV => {
+                items.sort_by(|a, b| a.2.min.y.total_cmp(&b.2.min.y));
+                let total_h: f64 = items.iter().map(|(_, _, bb)| bb.height()).sum();
+                let span = group.height();
+                let gap = (span - total_h) / ((items.len() - 1) as f64);
+                let mut cursor_y = group.min.y;
+                items
+                    .into_iter()
+                    .map(|(iid, mut tr, bb)| {
+                        tr.translation.y += cursor_y - bb.min.y;
+                        cursor_y += bb.height() + gap;
+                        (iid, tr)
+                    })
+                    .collect()
+            }
+        };
+
+        let count = updates.len();
+        match self.engine.execute(Command::SetIslandTransforms(updates)) {
+            Ok(()) => {
+                self.status_message = format!("{count} Inseln: {}", mode.label());
+            }
+            Err(err) => {
+                self.status_message = format!("Ausrichten fehlgeschlagen: {err}");
+            }
+        }
+    }
+
+    /// Rotates each selected island around its center so its longest exterior cut edge lies flat horizontally.
+    pub fn align_selected_island_to_longest_edge(&mut self) {
+        let selected = self.interaction.all_selected_islands();
+        if selected.is_empty() {
+            self.status_message = "Keine Insel ausgewählt".to_string();
+            return;
+        }
+        let Some(pat) = self.engine.document().pattern.as_ref() else {
+            return;
+        };
+
+        let mut updates: Vec<(usize, Transform2D)> = Vec::with_capacity(selected.len());
+        for &iid in &selected {
+            let Some(island) = pat.islands.iter().find(|i| i.id == iid) else {
+                continue;
+            };
+            let longest = island
+                .edges
+                .iter()
+                .filter(|e| e.kind == foldcraft_core::PatternEdgeKind::Cut)
+                .map(|e| {
+                    let a = island.to_sheet(e.p0);
+                    let b = island.to_sheet(e.p1);
+                    let d = b - a;
+                    (d.length_sq(), d)
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0));
+            let Some((len_sq, dir)) = longest else {
+                continue;
+            };
+            if len_sq < 1e-6 {
+                continue;
+            }
+            let mut angle = dir.y.atan2(dir.x);
+            // Snap to nearest horizontal orientation (-90°..=+90°) so the island flips minimally.
+            if angle > std::f64::consts::FRAC_PI_2 {
+                angle -= std::f64::consts::PI;
+            } else if angle < -std::f64::consts::FRAC_PI_2 {
+                angle += std::f64::consts::PI;
+            }
+            let delta = -angle;
+            let pivot = island.sheet_bbox().center();
+            let mut next = island.transform;
+            next.rotation_rad += delta;
+            let offset = island.transform.translation - pivot;
+            next.translation = pivot + offset.rotate(delta);
+            updates.push((iid, next));
+        }
+
+        if updates.is_empty() {
+            return;
+        }
+        let count = updates.len();
+        match self.engine.execute(Command::SetIslandTransforms(updates)) {
+            Ok(()) => {
+                self.status_message = if count == 1 {
+                    "Insel an längster Kante waagerecht ausgerichtet".to_string()
+                } else {
+                    format!("{count} Inseln waagerecht an längster Kante ausgerichtet")
+                };
+            }
+            Err(err) => {
+                self.status_message = format!("Ausrichten fehlgeschlagen: {err}");
+            }
+        }
+    }
+
+    /// Returns the number of islands that cannot fit on a single printable page (even rotated 90°).
+    pub fn oversized_island_count(&self) -> usize {
+        let Some(pat) = self.engine.document().pattern.as_ref() else {
+            return 0;
+        };
+        pat.islands
+            .iter()
+            .filter(|i| self.is_island_oversized_for_page(i.id))
+            .count()
+    }
+
+    /// Automatically bisects oversized island(s) until every piece fits on a printable page.
+    pub fn auto_split_for_page(&mut self, only_selected: bool) {
+        let target = if only_selected {
+            let Some(sel) = self.interaction.selected_island else {
+                self.status_message = "Keine Insel ausgewählt".to_string();
+                return;
+            };
+            Some(sel)
+        } else {
+            None
+        };
+        self.maybe_autosave_before_major_change();
+        self.cancel_island_drag();
+        let before = self
+            .engine
+            .document()
+            .pattern
+            .as_ref()
+            .map_or(0, |p| p.islands.len());
+        match self.engine.execute(Command::AutoSplitForPage(target)) {
+            Ok(()) => {
+                let after = self
+                    .engine
+                    .document()
+                    .pattern
+                    .as_ref()
+                    .map_or(0, |p| p.islands.len());
+                self.clamp_selected_island();
+                self.set_single_selected_island(None);
+                self.clear_hover();
+                let added = after.saturating_sub(before);
+                self.status_message = format!(
+                    "Auto-Split abgeschlossen (+{added} Teil(e) · jetzt {after} Inseln)"
+                );
+            }
+            Err(foldcraft_core::CoreError::NoCutIntersection) => {
+                self.status_message = "Alle Teile passen bereits auf eine Druckseite".to_string();
+            }
+            Err(err) => {
+                self.status_message = format!("Auto-Split fehlgeschlagen: {err}");
+            }
+        }
+    }
+
     /// Switches paper format (A4, A3, Letter) and re-packs islands via the command engine.
     pub fn set_paper_preset(&mut self, preset: PaperPreset) {
         if self.paper_preset == preset {
@@ -1016,6 +1355,7 @@ impl AppController {
 
     /// Scales the 3D model so the chosen axis (`Height`, `Width`, `Depth`) matches `target_mm`.
     pub fn apply_target_dimension(&mut self, axis: ScaleAxis, target_mm: f64) {
+        self.maybe_autosave_before_major_change();
         self.cancel_island_drag();
         self.scale_axis = axis;
         self.target_height_mm = target_mm;
@@ -1530,6 +1870,7 @@ impl AppController {
         end_mm: Vec2,
         island_id: Option<usize>,
     ) {
+        self.maybe_autosave_before_major_change();
         self.cancel_island_drag();
         let before_islands = self
             .engine
@@ -1941,7 +2282,7 @@ impl AppController {
             .map(|(_, verts)| verts.as_slice());
         let doc = self.engine.document();
         build_scene_3d_cached(
-            doc.mesh.as_ref(),
+            doc.mesh.as_deref(),
             doc.pattern.as_ref(),
             cached_slice,
             &self.camera_3d,
@@ -1959,7 +2300,7 @@ impl AppController {
         let doc = self.engine.document();
         let materials = doc
             .mesh
-            .as_ref()
+            .as_deref()
             .map_or(&[][..], foldcraft_core::Mesh::materials);
         build_scene_2d_full(
             doc.pattern.as_ref(),
@@ -2049,6 +2390,11 @@ fn default_recent_files_store_path() -> Option<PathBuf> {
             .join("foldcraft")
             .join("recent_files.txt")
     })
+}
+
+fn default_autosave_path() -> Option<PathBuf> {
+    default_recent_files_store_path()
+        .and_then(|p| p.parent().map(|dir| dir.join("autosave.foldcraft")))
 }
 
 fn load_recent_files_from_path(path: &Path) -> Vec<PathBuf> {

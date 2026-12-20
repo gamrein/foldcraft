@@ -13,7 +13,7 @@ use foldcraft_core::{
 };
 use foldcraft_math::Vec2;
 use foldcraft_viewport::{
-    AppController, PaperPreset, Rect2, SampleModel, ToolMode, UiTheme, palette,
+    AppController, IslandAlignMode, PaperPreset, Rect2, SampleModel, ToolMode, UiTheme, palette,
 };
 
 use crate::icons::{Icon, icon_accent_button, icon_button, icon_selectable, icon_tab, paint_hover_pill};
@@ -44,6 +44,8 @@ pub struct FoldCraftApp {
     sidebar_tab: SidebarTab,
     show_inspector: bool,
     show_shortcuts_window: bool,
+    confirm_close_open: bool,
+    allow_close_now: bool,
     gpu_textures: Vec<Option<egui::TextureHandle>>,
     uploaded_mesh_gen: u64,
     applied_theme: Option<UiTheme>,
@@ -78,6 +80,8 @@ impl FoldCraftApp {
             sidebar_tab: SidebarTab::Unfold,
             show_inspector: true,
             show_shortcuts_window: false,
+            confirm_close_open: false,
+            allow_close_now: false,
             gpu_textures: Vec::new(),
             uploaded_mesh_gen: u64::MAX,
             applied_theme: None,
@@ -448,6 +452,25 @@ impl FoldCraftApp {
                 ui.menu_button("Zuletzt verwendet", |ui| {
                     self.render_recent_files_menu(ui);
                 });
+                let autosave_tip = self.ctrl.autosave_path().map_or_else(
+                    || "Automatische Sicherung vor großen Änderungen".to_string(),
+                    |p| format!("Letzte automatische Sicherung laden:\n{}", p.display()),
+                );
+                if ui
+                    .add_enabled(
+                        self.ctrl.has_autosave(),
+                        egui::Button::new("Autosave wiederherstellen"),
+                    )
+                    .on_hover_text(autosave_tip)
+                    .clicked()
+                {
+                    ui.close();
+                    if let Err(err) = self.ctrl.restore_autosave() {
+                        self.ctrl.status_message = err;
+                    } else {
+                        self.sync_draft_from_document();
+                    }
+                }
                 ui.menu_button("Beispielmodelle", |ui| {
                     for sample in SampleModel::ALL {
                         if ui.button(sample.label()).clicked() {
@@ -514,6 +537,16 @@ impl FoldCraftApp {
                 }
                 if ui.button("Inseln neu anordnen (Auto-Pack)").clicked() {
                     self.ctrl.auto_pack_islands();
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        self.ctrl.oversized_island_count() > 0,
+                        egui::Button::new("Übergroße Inseln automatisch teilen (Auto-Split)"),
+                    )
+                    .clicked()
+                {
+                    self.ctrl.auto_split_for_page(false);
                     ui.close();
                 }
             });
@@ -583,14 +616,29 @@ impl FoldCraftApp {
                 }
             });
 
+            let is_dirty = self.ctrl.is_dirty();
+            let dirty_suffix = if is_dirty { " *" } else { "" };
             if let Some(proj_path) = self.ctrl.current_project_path.as_deref() {
                 let file_name = proj_path
                     .file_name()
                     .and_then(|s| s.to_str())
                     .map_or_else(|| proj_path.display().to_string(), str::to_string);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak(format!("Projekt: {file_name}"))
+                    let text = format!("Projekt: {file_name}{dirty_suffix}");
+                    let label = if is_dirty {
+                        egui::RichText::new(text).color(Color32::from_rgb(235, 165, 65))
+                    } else {
+                        egui::RichText::new(text).weak()
+                    };
+                    ui.label(label)
                         .on_hover_text(proj_path.display().to_string());
+                });
+            } else if is_dirty {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.colored_label(
+                        Color32::from_rgb(235, 165, 65),
+                        "Ungespeicherte Änderungen *",
+                    );
                 });
             }
         });
@@ -614,11 +662,15 @@ impl FoldCraftApp {
                 self.open_file_dialog();
             }
 
+            let is_dirty = self.ctrl.is_dirty();
+            let save_label = if is_dirty { "Speichern *" } else { "Speichern" };
+            let save_accent = is_dirty.then_some(Color32::from_rgb(46, 130, 196));
             let save_tooltip = self.ctrl.current_project_path.as_deref().map_or_else(
                 || "Projekt speichern (Ctrl+S)".to_string(),
                 |p| format!("Direkt speichern in:\n{} (Ctrl+S)", p.display()),
             );
-            if icon_button(ui, Icon::Save, Some("Speichern"), true, &save_tooltip).clicked() {
+            if icon_accent_button(ui, Icon::Save, save_label, save_accent, &save_tooltip).clicked()
+            {
                 self.save_project_direct();
             }
 
@@ -811,6 +863,22 @@ impl FoldCraftApp {
                     self.ctrl.fit_2d_camera(vp2d);
                 }
 
+                let oversized_count = self.ctrl.oversized_island_count();
+                if oversized_count > 0 {
+                    let msg = format!("{oversized_count} zu groß · Auto-Split");
+                    if icon_accent_button(
+                        ui,
+                        Icon::Knife,
+                        &msg,
+                        Some(Color32::from_rgb(175, 58, 70)),
+                        "Übergroße Inseln automatisch so teilen, dass alle auf eine Druckseite passen",
+                    )
+                    .clicked()
+                    {
+                        self.ctrl.auto_split_for_page(false);
+                    }
+                }
+
                 if self.last_overlap_count > 0 {
                     let msg = format!("{} Überlappung(en)", self.last_overlap_count);
                     if icon_accent_button(
@@ -917,6 +985,18 @@ impl FoldCraftApp {
                 }
                 if !is_multi {
                     ui.separator();
+                    if oversized
+                        && icon_accent_button(
+                            ui,
+                            Icon::Knife,
+                            "Auto-Split",
+                            Some(Color32::from_rgb(175, 58, 70)),
+                            "Teilt diese übergroße Insel automatisch, bis alle Hälften auf eine Druckseite passen",
+                        )
+                        .clicked()
+                    {
+                        self.ctrl.auto_split_for_page(true);
+                    }
                     if icon_button(
                         ui,
                         Icon::Knife,
@@ -960,6 +1040,50 @@ impl FoldCraftApp {
                 .clicked()
                 {
                     self.ctrl.rotate_selected_island_deg(90.0);
+                }
+                if ui
+                    .button("═ Kante")
+                    .on_hover_text(
+                        "Dreht die Insel(n) so, dass die längste Außenkante exakt waagerecht liegt",
+                    )
+                    .clicked()
+                {
+                    self.ctrl.align_selected_island_to_longest_edge();
+                }
+
+                if is_multi {
+                    ui.separator();
+                    ui.weak("Ausrichten:");
+                    for (label, mode, tip) in [
+                        ("Links", IslandAlignMode::Left, "Am linken Rand ausrichten"),
+                        ("Mitte X", IslandAlignMode::CenterX, "Horizontal zentrieren"),
+                        ("Rechts", IslandAlignMode::Right, "Am rechten Rand ausrichten"),
+                        ("Oben", IslandAlignMode::Top, "Am oberen Rand ausrichten"),
+                        ("Mitte Y", IslandAlignMode::CenterY, "Vertikal zentrieren"),
+                        ("Unten", IslandAlignMode::Bottom, "Am unteren Rand ausrichten"),
+                    ] {
+                        if ui.button(label).on_hover_text(tip).clicked() {
+                            self.ctrl.align_selected_islands(mode);
+                        }
+                    }
+                    if selected_islands.len() >= 3 {
+                        if ui
+                            .button("↔ Verteilen")
+                            .on_hover_text("Horizontal gleichmäßig verteilen")
+                            .clicked()
+                        {
+                            self.ctrl
+                                .align_selected_islands(IslandAlignMode::DistributeH);
+                        }
+                        if ui
+                            .button("↕ Verteilen")
+                            .on_hover_text("Vertikal gleichmäßig verteilen")
+                            .clicked()
+                        {
+                            self.ctrl
+                                .align_selected_islands(IslandAlignMode::DistributeV);
+                        }
+                    }
                 }
 
                 ui.separator();
@@ -1581,7 +1705,7 @@ impl FoldCraftApp {
         // Card 2: Compact Model & Pattern Statistics
         let doc = self.ctrl.document();
         let doc_name = doc.name.clone();
-        let mesh_stats = doc.mesh.as_ref().map(foldcraft_core::Mesh::stats);
+        let mesh_stats = doc.mesh.as_deref().map(foldcraft_core::Mesh::stats);
         let pat_summary = doc.pattern.as_ref().map(|pat| {
             (
                 pat.islands.len(),
@@ -2105,15 +2229,76 @@ impl FoldCraftApp {
             });
         self.show_shortcuts_window = open;
     }
+
+    fn ui_confirm_close_window(&mut self, ctx: &egui::Context) {
+        if !self.confirm_close_open {
+            return;
+        }
+        let mut keep_open = self.confirm_close_open;
+        let mut do_save_and_close = false;
+        let mut do_discard_and_close = false;
+        let mut do_cancel = false;
+
+        egui::Window::new("Ungespeicherte Änderungen")
+            .open(&mut keep_open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label("Es gibt ungespeicherte Änderungen im aktuellen Projekt.");
+                ui.label("Möchtest du vor dem Beenden speichern?");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new("Speichern & Beenden")
+                                .fill(Color32::from_rgb(46, 130, 196)),
+                        )
+                        .clicked()
+                    {
+                        do_save_and_close = true;
+                    }
+                    if ui.button("Ohne Speichern beenden").clicked() {
+                        do_discard_and_close = true;
+                    }
+                    if ui.button("Abbrechen").clicked() {
+                        do_cancel = true;
+                    }
+                });
+            });
+
+        self.confirm_close_open = keep_open && !do_cancel;
+        if do_save_and_close {
+            self.save_project_direct();
+            if !self.ctrl.is_dirty() {
+                self.confirm_close_open = false;
+                self.allow_close_now = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        } else if do_discard_and_close {
+            self.ctrl.maybe_autosave_before_major_change();
+            self.confirm_close_open = false;
+            self.allow_close_now = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
 }
 
 impl eframe::App for FoldCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.ctrl.is_dirty()
+            && !self.allow_close_now
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close_open = true;
+        }
         self.sync_theme(&ctx);
         self.sync_gpu_textures(&ctx);
         self.handle_shortcuts_and_drops(&ctx);
         self.ui_shortcuts_window(&ctx);
+        self.ui_confirm_close_window(&ctx);
 
         egui::Panel::top("top_bar").show(ui, |ui| {
             self.ui_top_bar(ui);

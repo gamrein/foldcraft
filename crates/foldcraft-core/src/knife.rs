@@ -548,3 +548,158 @@ pub fn apply_knife_cut_2d(
         cut_face_count: hit_face_dists.len(),
     }))
 }
+
+/// Maximum number of automatic bisection cuts performed in one `auto_split_oversized_islands_for_page` call.
+const MAX_AUTO_SPLIT_CUTS: usize = 32;
+
+/// Automatically splits oversized islands (those that cannot fit inside the printable area of a single
+/// page even when rotated 90°) by bisecting along their longest axis with [`apply_knife_cut_2d`].
+///
+/// If `only_island_id` is `Some(id)`, only that island (and any oversized halves produced from it) is split.
+/// Returns `Ok(Some((res, total_cuts)))` if at least one cut was performed, or `Ok(None)` if everything already fits.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn auto_split_oversized_islands_for_page(
+    mesh: &Mesh,
+    pattern: &UnfoldedPattern,
+    config: &UnfoldConfig,
+    forced_cuts: &BTreeSet<usize>,
+    preferred_joins: &BTreeSet<usize>,
+    flap_overrides: &BTreeMap<usize, FlapPlacement>,
+    only_island_id: Option<usize>,
+) -> Result<Option<(KnifeCutResult, usize)>, CoreError> {
+    let printable_w = (config.page_width_mm - 2.0 * config.page_margin_mm).max(10.0);
+    let printable_h = (config.page_height_mm - 2.0 * config.page_margin_mm).max(10.0);
+
+    let fits_page = |w: f64, h: f64| -> bool {
+        (w <= printable_w + 0.5 && h <= printable_h + 0.5)
+            || (h <= printable_w + 0.5 && w <= printable_h + 0.5)
+    };
+
+    let mut cur_mesh = mesh.clone();
+    let mut cur_pat = pattern.clone();
+    let mut cur_forced = forced_cuts.clone();
+    let mut cur_pref = preferred_joins.clone();
+    let mut cur_flaps = flap_overrides.clone();
+
+    let mut total_cuts = 0usize;
+    let mut total_splits = 0usize;
+    let mut total_cut_faces = 0usize;
+    // Track original face IDs when restricting to a single island so newly split halves keep being processed.
+    let mut tracked_bbox_filter: Option<BBox2Filter> = only_island_id.and_then(|tid| {
+        pattern
+            .islands
+            .iter()
+            .find(|i| i.id == tid)
+            .map(|i| {
+                let bb = i.sheet_bbox();
+                BBox2Filter {
+                    min_x: bb.min.x - 40.0,
+                    max_x: bb.max.x + 40.0,
+                    min_y: bb.min.y - 40.0,
+                    max_y: bb.max.y + 40.0,
+                }
+            })
+    });
+    let mut skip_islands: BTreeSet<usize> = BTreeSet::new();
+
+    for _ in 0..MAX_AUTO_SPLIT_CUTS {
+        let candidate = cur_pat.islands.iter().find(|island| {
+            if skip_islands.contains(&island.id) {
+                return false;
+            }
+            if let Some(filter) = tracked_bbox_filter {
+                let c = island.sheet_bbox().center();
+                if c.x < filter.min_x
+                    || c.x > filter.max_x
+                    || c.y < filter.min_y
+                    || c.y > filter.max_y
+                {
+                    return false;
+                }
+            }
+            let bb = island.sheet_bbox();
+            bb.is_valid() && !fits_page(bb.width(), bb.height())
+        });
+
+        let Some(island) = candidate else {
+            break;
+        };
+        let target_id = island.id;
+        let bb = island.sheet_bbox();
+        let center = bb.center();
+        let pad = 2.0;
+        let (start_mm, end_mm) = if bb.width() >= bb.height() {
+            (
+                Vec2::new(center.x, bb.min.y - pad),
+                Vec2::new(center.x, bb.max.y + pad),
+            )
+        } else {
+            (
+                Vec2::new(bb.min.x - pad, center.y),
+                Vec2::new(bb.max.x + pad, center.y),
+            )
+        };
+
+        let Some(step) = apply_knife_cut_2d(
+            &cur_mesh,
+            &cur_pat,
+            config,
+            &cur_forced,
+            &cur_pref,
+            &cur_flaps,
+            start_mm,
+            end_mm,
+            Some(target_id),
+        )?
+        else {
+            skip_islands.insert(target_id);
+            continue;
+        };
+
+        if step.split_island_count == 0 {
+            skip_islands.insert(target_id);
+            continue;
+        }
+
+        if let Some(filter) = tracked_bbox_filter.as_mut() {
+            filter.min_x -= SPLIT_SEPARATION_HALF_MM * 2.0;
+            filter.max_x += SPLIT_SEPARATION_HALF_MM * 2.0;
+            filter.min_y -= SPLIT_SEPARATION_HALF_MM * 2.0;
+            filter.max_y += SPLIT_SEPARATION_HALF_MM * 2.0;
+        }
+
+        total_cuts += 1;
+        total_splits += step.split_island_count;
+        total_cut_faces += step.cut_face_count;
+        cur_mesh = step.mesh;
+        cur_pat = step.pattern;
+        cur_forced = step.forced_cuts;
+        cur_pref = step.preferred_joins;
+        cur_flaps = step.flap_overrides;
+    }
+
+    if total_cuts == 0 {
+        return Ok(None);
+    }
+
+    Ok(Some((
+        KnifeCutResult {
+            mesh: cur_mesh,
+            pattern: cur_pat,
+            forced_cuts: cur_forced,
+            preferred_joins: cur_pref,
+            flap_overrides: cur_flaps,
+            split_island_count: total_splits,
+            cut_face_count: total_cut_faces,
+        },
+        total_cuts,
+    )))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BBox2Filter {
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}

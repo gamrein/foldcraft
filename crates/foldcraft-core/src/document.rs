@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::{
     CoreError, FlapPlacement, Mesh, UnfoldConfig, UnfoldedPattern, generate_flaps_and_pair_ids,
@@ -29,12 +30,12 @@ impl ScaleAxis {
     }
 }
 
-/// Pure-data FoldCraft document holding the 3D source mesh, unfolding parameters,
-/// manual seam cuts & preferred joins, glue-flap overrides, and the 2D pattern.
+/// Pure-data FoldCraft document holding the 3D source mesh (shared via `Arc` for O(1) Undo/Redo snapshots),
+/// unfolding parameters, manual seam cuts & preferred joins, glue-flap overrides, and the 2D pattern.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Document {
     pub name: String,
-    pub mesh: Option<Mesh>,
+    pub mesh: Option<Arc<Mesh>>,
     pub config: UnfoldConfig,
     /// Mesh edges explicitly forced to remain cut.
     pub forced_cuts: BTreeSet<usize>,

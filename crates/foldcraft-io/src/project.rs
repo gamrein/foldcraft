@@ -424,10 +424,10 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
                 saved_joined_edges,
                 saved_islands,
             );
-            doc.mesh = Some(mesh);
+            doc.mesh = Some(std::sync::Arc::new(mesh));
             doc.pattern = Some(pattern);
         } else {
-            doc.mesh = Some(mesh);
+            doc.mesh = Some(std::sync::Arc::new(mesh));
             doc.recompute_unfold()?;
 
             if let Some(pat) = doc.pattern.as_mut()

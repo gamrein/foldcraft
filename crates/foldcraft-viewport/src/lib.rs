@@ -34,6 +34,6 @@ pub use render3d::{
     compute_split_face_vertices,
 };
 pub use style::{
-    Color, DrawCircle, DrawLabel, DrawLine, DrawRect, DrawTriangle, InteractionState, LineStyle,
-    PaperPreset, Rect2, ToolMode, UiTheme, palette,
+    Color, DrawCircle, DrawLabel, DrawLine, DrawRect, DrawTriangle, InteractionState,
+    IslandAlignMode, LineStyle, PaperPreset, Rect2, ToolMode, UiTheme, palette,
 };

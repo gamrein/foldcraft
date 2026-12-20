@@ -23,7 +23,7 @@ pub use flaps::{
     FlapConfig, FlapPlacement, FlapSideRule, FlapStyle, GlueFlap, IslandFlapAction,
     MultiFlapAction, edge_sheet_outward_normal, find_seam_chain, generate_flaps_and_pair_ids,
 };
-pub use knife::{KnifeCutResult, apply_knife_cut_2d};
+pub use knife::{KnifeCutResult, apply_knife_cut_2d, auto_split_oversized_islands_for_page};
 pub use material::{Material, TextureImage, generate_craft_dice_atlas};
 pub use mesh::{FoldKind, Mesh, MeshEdge, MeshStats};
 pub use unfolder::{

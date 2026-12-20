@@ -21,6 +21,34 @@ pub enum ToolMode {
     KnifeCut,
 }
 
+/// Alignment and distribution modes for multi-selected 2D islands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IslandAlignMode {
+    Left,
+    CenterX,
+    Right,
+    Top,
+    CenterY,
+    Bottom,
+    DistributeH,
+    DistributeV,
+}
+
+impl IslandAlignMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Links ausgerichtet",
+            Self::CenterX => "Horizontal zentriert",
+            Self::Right => "Rechts ausgerichtet",
+            Self::Top => "Oben ausgerichtet",
+            Self::CenterY => "Vertikal zentriert",
+            Self::Bottom => "Unten ausgerichtet",
+            Self::DistributeH => "Horizontal verteilt",
+            Self::DistributeV => "Vertikal verteilt",
+        }
+    }
+}
+
 impl ToolMode {
     pub const ALL: [Self; 5] = [
         Self::Navigate,

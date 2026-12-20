@@ -110,7 +110,9 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
             .mesh
             .ok_or_else(|| "project file contains no 3D mesh".to_string())?
     } else {
-        load_mesh_file(path).map_err(|e| format!("failed to load '{input}': {e}"))?
+        std::sync::Arc::new(
+            load_mesh_file(path).map_err(|e| format!("failed to load '{input}': {e}"))?,
+        )
     };
     let stats = mesh.stats();
     let size = stats.bbox.size();
@@ -125,7 +127,7 @@ fn cmd_inspect(args: &[String]) -> Result<(), String> {
     engine
         .execute(Command::LoadMesh {
             name: file_stem_name(path),
-            mesh,
+            mesh: std::sync::Arc::unwrap_or_clone(mesh),
         })
         .map_err(|e| e.to_string())?;
     engine
@@ -522,7 +524,7 @@ fn export_existing_document(
         .pattern
         .as_ref()
         .ok_or_else(|| "unfold did not produce a pattern".to_string())?;
-    let materials = doc.mesh.as_ref().map_or(&[][..], Mesh::materials);
+    let materials = doc.mesh.as_deref().map_or(&[][..], Mesh::materials);
 
     if ext == "pdf" {
         let summary = write_pdf_file_with_materials(

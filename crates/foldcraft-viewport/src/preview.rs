@@ -777,7 +777,101 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn autosave_before_major_change_and_align_distribute_work() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("foldcraft_autosave_{unique}"));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let autosave = tmp_dir.join("autosave.foldcraft");
+
+        let mut ctrl = AppController::default();
+        ctrl.set_autosave_path(Some(autosave.clone()));
+        ctrl.load_sample(SampleModel::Icosahedron);
+        ctrl.set_unfold_strategy(foldcraft_core::UnfoldStrategy::Strips);
+        ctrl.engine.mark_saved();
+        assert!(!ctrl.is_dirty());
+
+        // Select 3 islands and make an edit (makes document dirty)
+        let ids: Vec<usize> = ctrl
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pat")
+            .islands
+            .iter()
+            .take(3)
+            .map(|i| i.id)
+            .collect();
+        assert!(ids.len() >= 2);
+        ctrl.interaction.selected_islands = ids.iter().copied().collect();
+        ctrl.interaction.selected_island = Some(ids[0]);
+        ctrl.align_selected_islands(crate::IslandAlignMode::Left);
+        assert!(ctrl.is_dirty());
+
+        // Verify all selected islands share the exact same left sheet X coordinate
+        let left_xs: Vec<f64> = ids
+            .iter()
+            .map(|&id| {
+                ctrl.document()
+                    .pattern
+                    .as_ref()
+                    .expect("pat")
+                    .islands
+                    .iter()
+                    .find(|i| i.id == id)
+                    .expect("island")
+                    .sheet_bbox()
+                    .min
+                    .x
+            })
+            .collect();
+        for x in &left_xs {
+            assert!((x - left_xs[0]).abs() < 1e-6);
+        }
+
+        // Trigger a major operation (load_sample) -> autosave backup MUST be written!
+        assert!(!ctrl.has_autosave());
+        ctrl.load_sample(SampleModel::Tetrahedron);
+        assert!(ctrl.has_autosave());
+
+        // Restoring autosave brings back the Icosahedron edit
+        ctrl.restore_autosave().expect("restore autosave");
+        assert!(ctrl.document().name.contains("Ikosaeder"));
+
+        // Longest-edge horizontal alignment rotates cleanly with 1 Undo step
+        ctrl.interaction.selected_island = Some(0);
+        ctrl.interaction.selected_islands.clear();
+        ctrl.interaction.selected_islands.insert(0);
+        ctrl.rotate_selected_island_deg(37.0);
+        ctrl.align_selected_island_to_longest_edge();
+        let longest_dir = {
+            let pat = ctrl.document().pattern.as_ref().expect("pat");
+            let island = &pat.islands[0];
+            island
+                .edges
+                .iter()
+                .filter(|e| e.kind == foldcraft_core::PatternEdgeKind::Cut)
+                .map(|e| {
+                    let d = island.to_sheet(e.p1) - island.to_sheet(e.p0);
+                    (d.length_sq(), d)
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .expect("longest cut edge")
+                .1
+        };
+        assert!(
+            longest_dir.y.abs() < 1e-5,
+            "longest cut edge should be horizontal after align (dir={longest_dir:?})"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
+
 
 
 
