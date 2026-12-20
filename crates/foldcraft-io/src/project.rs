@@ -405,6 +405,7 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
     doc.flap_overrides = flap_overrides;
 
     if !vertices.is_empty() && !faces.is_empty() {
+        let raw_vertex_count = vertices.len();
         let mesh = Mesh::from_indexed_with_materials_and_quads(
             vertices,
             faces,
@@ -417,11 +418,22 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
         let saved_face_total: usize = saved_islands.iter().map(|(_, _, fs)| fs.len()).sum();
 
         if !saved_islands.is_empty() && saved_face_total == expected_faces {
+            let effective_joined = if mesh.vertices().len() < raw_vertex_count {
+                // Legacy project contained unwelded duplicate vertices (e.g., UV seams);
+                // vertex welding changed edge IDs, so reconstruct joined edges from the
+                // saved 2D island geometry while newly pairing all welded seam edges.
+                doc.forced_cuts.clear();
+                doc.preferred_joins.clear();
+                doc.flap_overrides.clear();
+                infer_joined_edges_from_saved_islands(&mesh, &saved_islands)
+            } else {
+                saved_joined_edges
+            };
             let pattern = rebuild_pattern_from_saved_islands(
                 &mesh,
                 &doc.config,
                 &doc.flap_overrides,
-                saved_joined_edges,
+                effective_joined,
                 saved_islands,
             );
             doc.mesh = Some(std::sync::Arc::new(mesh));
@@ -444,6 +456,54 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
     }
 
     Ok(doc)
+}
+
+fn infer_joined_edges_from_saved_islands(
+    mesh: &Mesh,
+    saved_islands: &[foldcraft_core::SavedIslandData],
+) -> BTreeSet<usize> {
+    let mut joined = BTreeSet::new();
+    for (_, _, raw_faces) in saved_islands {
+        let mut face_2d: BTreeMap<usize, [Vec2; 3]> = BTreeMap::new();
+        for &(face_id, verts) in raw_faces {
+            face_2d.insert(face_id, verts);
+        }
+        for &(face_id, verts_a) in raw_faces {
+            let Some(f_edges) = mesh.face_edges(face_id) else {
+                continue;
+            };
+            for (slot, &edge_id) in f_edges.iter().enumerate() {
+                if joined.contains(&edge_id) {
+                    continue;
+                }
+                let mesh_edge = &mesh.edges()[edge_id];
+                let Some(other_face) = mesh_edge.other_face(face_id) else {
+                    continue;
+                };
+                let Some(&verts_b) = face_2d.get(&other_face) else {
+                    continue;
+                };
+                let Some(other_edges) = mesh.face_edges(other_face) else {
+                    continue;
+                };
+                let Some(other_slot) = other_edges.iter().position(|&eid| eid == edge_id) else {
+                    continue;
+                };
+                let a0 = verts_a[slot];
+                let a1 = verts_a[(slot + 1) % 3];
+                let b0 = verts_b[other_slot];
+                let b1 = verts_b[(other_slot + 1) % 3];
+                let matches_rev =
+                    (a0 - b1).length_sq() < 1e-4 && (a1 - b0).length_sq() < 1e-4;
+                let matches_fwd =
+                    (a0 - b0).length_sq() < 1e-4 && (a1 - b1).length_sq() < 1e-4;
+                if matches_rev || matches_fwd {
+                    joined.insert(edge_id);
+                }
+            }
+        }
+    }
+    joined
 }
 
 fn proj_err(line: usize, msg: impl Into<String>) -> IoError {

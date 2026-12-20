@@ -118,7 +118,7 @@ impl Mesh {
 
     /// Constructs a validated `Mesh` together with materials, UVs, and explicit quad face-pairs
     /// (raw face-index pairs before degenerate filtering, e.g. from Wavefront OBJ 4-vertex faces).
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
     pub fn from_indexed_with_materials_and_quads(
         vertices: Vec<Vec3>,
         raw_faces: Vec<[usize; 3]>,
@@ -137,6 +137,9 @@ impl Mesh {
             }
         }
 
+        let bbox = BBox3::from_points(vertices.iter().copied()).ok_or(CoreError::EmptyMesh)?;
+        let (vertices, vert_remap) = weld_coincident_vertices(&vertices, bbox.size().length());
+
         let mut faces = Vec::with_capacity(raw_faces.len());
         let mut face_normals = Vec::with_capacity(raw_faces.len());
         let mut face_materials = Vec::with_capacity(raw_faces.len());
@@ -144,16 +147,21 @@ impl Mesh {
         let mut raw_to_kept: Vec<Option<usize>> = vec![None; raw_faces.len()];
         let mut surface_area = 0.0;
 
-        for (face_index, tri) in raw_faces.into_iter().enumerate() {
-            for &vertex_index in &tri {
-                if vertex_index >= vertices.len() {
+        for (face_index, raw_tri) in raw_faces.into_iter().enumerate() {
+            for &vertex_index in &raw_tri {
+                if vertex_index >= vert_remap.len() {
                     return Err(CoreError::InvalidVertexIndex {
                         face_index,
                         vertex_index,
-                        vertex_count: vertices.len(),
+                        vertex_count: vert_remap.len(),
                     });
                 }
             }
+            let tri = [
+                vert_remap[raw_tri[0]],
+                vert_remap[raw_tri[1]],
+                vert_remap[raw_tri[2]],
+            ];
             let a = vertices[tri[0]];
             let b = vertices[tri[1]];
             let c = vertices[tri[2]];
@@ -194,7 +202,6 @@ impl Mesh {
             }
         }
 
-        let bbox = BBox3::from_points(vertices.iter().copied()).ok_or(CoreError::EmptyMesh)?;
         let (mut edges, mut face_edges) = build_edge_adjacency(
             &vertices,
             &faces,
@@ -411,6 +418,53 @@ fn build_edge_adjacency(
     (edges, face_edges)
 }
 
+/// Welds duplicate 3D vertices that coincide within a scale-relative tolerance
+/// (common along UV seams and hard-normal splits in glTF/GLB and OBJ exports).
+/// Preserves first-appearance order so already-welded meshes keep identical indices.
+fn weld_coincident_vertices(raw_vertices: &[Vec3], bbox_diag: f64) -> (Vec<Vec3>, Vec<usize>) {
+    let eps = (bbox_diag * 1e-5).clamp(1e-7, 1e-3);
+    let eps_sq = eps * eps;
+    let inv_cell = 1.0 / eps;
+
+    let mut welded: Vec<Vec3> = Vec::with_capacity(raw_vertices.len());
+    let mut remap: Vec<usize> = Vec::with_capacity(raw_vertices.len());
+    let mut grid: HashMap<(i64, i64, i64), Vec<usize>> =
+        HashMap::with_capacity(raw_vertices.len());
+
+    for &v in raw_vertices {
+        let cx = (v.x * inv_cell).floor() as i64;
+        let cy = (v.y * inv_cell).floor() as i64;
+        let cz = (v.z * inv_cell).floor() as i64;
+
+        let mut found = None;
+        'search: for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                        for &cand_idx in bucket {
+                            if (welded[cand_idx] - v).length_sq() <= eps_sq {
+                                found = Some(cand_idx);
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(existing_idx) = found {
+            remap.push(existing_idx);
+        } else {
+            let new_idx = welded.len();
+            welded.push(v);
+            grid.entry((cx, cy, cz)).or_default().push(new_idx);
+            remap.push(new_idx);
+        }
+    }
+
+    (welded, remap)
+}
+
 pub(crate) fn classify_fold(angle_rad: f64, flat_threshold_rad: f64) -> FoldKind {
     if angle_rad.abs() <= flat_threshold_rad {
         FoldKind::Flat
@@ -418,5 +472,43 @@ pub(crate) fn classify_fold(angle_rad: f64, flat_threshold_rad: f64) -> FoldKind
         FoldKind::Mountain
     } else {
         FoldKind::Valley
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn welds_uv_seam_duplicate_vertices_into_manifold_edge_preserving_uvs() {
+        // Two triangles meeting along edge (0,0,0)-(10,0,0) with DUPLICATE vertex indices
+        // (simulating a glTF/GLB or OBJ UV seam) and different UVs on each side.
+        let vertices = vec![
+            Vec3::new(0.0, 0.0, 0.0),  // 0
+            Vec3::new(10.0, 0.0, 0.0), // 1
+            Vec3::new(5.0, 10.0, 0.0), // 2
+            Vec3::new(10.0, 0.0, 0.0), // 3 (duplicate of 1)
+            Vec3::new(0.0, 0.0, 0.0),  // 4 (duplicate of 0)
+            Vec3::new(5.0, 0.0, 10.0), // 5
+        ];
+        let faces = vec![[0, 1, 2], [3, 4, 5]];
+        let uvs = vec![
+            Some([Vec2::new(0.0, 0.0), Vec2::new(0.5, 0.0), Vec2::new(0.25, 0.5)]),
+            Some([Vec2::new(1.0, 1.0), Vec2::new(0.5, 1.0), Vec2::new(0.75, 0.5)]),
+        ];
+
+        let mesh = Mesh::from_indexed_with_materials(vertices, faces, Vec::new(), &[None, None], &uvs)
+            .expect("welded mesh");
+
+        assert_eq!(mesh.vertices().len(), 4);
+        assert_eq!(mesh.edges().len(), 5);
+        let shared = mesh
+            .edges()
+            .iter()
+            .filter(|e| !e.is_boundary())
+            .count();
+        assert_eq!(shared, 1, "UV-seam edge must be welded into a manifold shared edge");
+        assert_eq!(mesh.face_uvs(0), uvs[0]);
+        assert_eq!(mesh.face_uvs(1), uvs[1]);
     }
 }
