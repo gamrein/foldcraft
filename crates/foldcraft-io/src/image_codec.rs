@@ -32,19 +32,16 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<TextureImage, IoError> {
     }
 }
 
-/// Encodes an RGBA8 `TextureImage` as a valid standard PNG byte stream (RGB/RGBA).
+/// Encodes an RGBA8 `TextureImage` as a valid standard PNG byte stream (RGBA).
+///
+/// Uses adaptive per-scanline filtering (None/Sub/Up/Average/Paeth, minimum
+/// sum of absolute differences heuristic) followed by DEFLATE compression.
 #[must_use]
 pub fn encode_png(image: &TextureImage) -> Vec<u8> {
     let w = image.width;
     let h = image.height;
-    let row_bytes = w as usize * 4;
-    let mut raw = Vec::with_capacity((row_bytes + 1) * h as usize);
-    for y in 0..h as usize {
-        raw.push(0u8); // Filter type 0 (None)
-        let start = y * row_bytes;
-        raw.extend_from_slice(&image.rgba[start..start + row_bytes]);
-    }
-    let zlib = zlib_store(&raw);
+    let raw = filter_scanlines(&image.rgba, w as usize * 4, h as usize);
+    let zlib = crate::deflate::zlib_compress(&raw);
 
     let mut out = Vec::with_capacity(64 + zlib.len());
     out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
@@ -63,6 +60,54 @@ pub fn encode_png(image: &TextureImage) -> Vec<u8> {
     out
 }
 
+/// Applies the PNG filter (0..=4) with the smallest absolute-difference sum to each row.
+fn filter_scanlines(rgba: &[u8], row_bytes: usize, height: usize) -> Vec<u8> {
+    const BPP: usize = 4;
+    let mut raw = Vec::with_capacity((row_bytes + 1) * height);
+    let zero_row = vec![0u8; row_bytes];
+    let mut candidate = vec![0u8; row_bytes];
+    let mut best = vec![0u8; row_bytes];
+    for y in 0..height {
+        let start = y * row_bytes;
+        let Some(cur) = rgba.get(start..start + row_bytes) else {
+            break;
+        };
+        let prev = if y == 0 {
+            zero_row.as_slice()
+        } else {
+            &rgba[start - row_bytes..start]
+        };
+        let mut best_filter = 0u8;
+        let mut best_score = u64::MAX;
+        for filter in 0..=4u8 {
+            let mut score = 0u64;
+            for i in 0..row_bytes {
+                let a = if i >= BPP { cur[i - BPP] } else { 0 };
+                let b = prev[i];
+                let c = if i >= BPP { prev[i - BPP] } else { 0 };
+                let predictor = match filter {
+                    0 => 0,
+                    1 => a,
+                    2 => b,
+                    3 => u16::midpoint(u16::from(a), u16::from(b)) as u8,
+                    _ => paeth_predictor(a, b, c),
+                };
+                let value = cur[i].wrapping_sub(predictor);
+                candidate[i] = value;
+                score += u64::from(value.cast_signed().unsigned_abs());
+            }
+            if score < best_score {
+                best_score = score;
+                best_filter = filter;
+                std::mem::swap(&mut best, &mut candidate);
+            }
+        }
+        raw.push(best_filter);
+        raw.extend_from_slice(&best);
+    }
+    raw
+}
+
 fn write_png_chunk(out: &mut Vec<u8>, tag: [u8; 4], data: &[u8]) {
     out.extend_from_slice(&(data.len() as u32).to_be_bytes());
     out.extend_from_slice(&tag);
@@ -72,7 +117,7 @@ fn write_png_chunk(out: &mut Vec<u8>, tag: [u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
-fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+pub(crate) fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     for &b in data {
         crc ^= u32::from(b);
         for _ in 0..8 {
@@ -86,7 +131,7 @@ fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     crc
 }
 
-fn adler32(data: &[u8]) -> u32 {
+pub(crate) fn adler32(data: &[u8]) -> u32 {
     const MOD: u32 = 65_521;
     let mut a = 1u32;
     let mut b = 0u32;
@@ -95,32 +140,6 @@ fn adler32(data: &[u8]) -> u32 {
         b = (b + a) % MOD;
     }
     (b << 16) | a
-}
-
-/// Wraps raw bytes in a valid zlib stream using uncompressed DEFLATE stored blocks.
-fn zlib_store(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + (data.len() / 65_535 + 1) * 5 + 6);
-    out.push(0x78); // CMF: DEFLATE, 32K window
-    out.push(0x01); // FLG: no dict, check bits valid (0x7801 % 31 == 0)
-
-    if data.is_empty() {
-        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
-    } else {
-        let mut offset = 0usize;
-        while offset < data.len() {
-            let chunk_len = (data.len() - offset).min(65_535);
-            let is_final = u8::from(offset + chunk_len >= data.len());
-            out.push(is_final);
-            let len16 = chunk_len as u16;
-            out.extend_from_slice(&len16.to_le_bytes());
-            out.extend_from_slice(&(!len16).to_le_bytes());
-            out.extend_from_slice(&data[offset..offset + chunk_len]);
-            offset += chunk_len;
-        }
-    }
-
-    out.extend_from_slice(&adler32(data).to_be_bytes());
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -464,7 +483,12 @@ fn zlib_inflate(data: &[u8]) -> Result<Vec<u8>, IoError> {
         return Err(png_err("invalid zlib header"));
     }
     let start = if (flg & 0x20) != 0 { 6 } else { 2 };
-    let mut reader = BitReader::new(&data[start..]);
+    inflate_raw(&data[start..])
+}
+
+/// Decodes a raw RFC 1951 DEFLATE bit stream (no zlib/gzip framing).
+pub(crate) fn inflate_raw(data: &[u8]) -> Result<Vec<u8>, IoError> {
+    let mut reader = BitReader::new(data);
     let mut out = Vec::new();
 
     loop {

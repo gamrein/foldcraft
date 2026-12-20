@@ -4,8 +4,10 @@
 //! - Wavefront `.obj` + `.mtl` material libraries + pure-Rust PNG/BMP/PPM textures
 //! - ASCII & Binary `.stl` (with automatic vertex welding)
 //! - Millimeter-accurate `.svg` & multi-page 1:1 `.pdf` vector exporters (with baked UV textures & bleed)
-//! - Self-contained `.foldcraft` project files
+//! - Self-contained, ZIP-compressed `.foldcraft` project files (also reads gzip & plain text)
+//! - Pure-Rust DEFLATE / zlib / gzip / ZIP compressor
 
+pub mod deflate;
 mod dxf;
 mod error;
 pub mod gltf;
@@ -22,6 +24,7 @@ use std::path::Path;
 
 use foldcraft_core::Mesh;
 
+pub use deflate::{gzip_compress, gzip_decompress, is_gzip, is_zip, unzip_first_file, zip_single_file, zlib_compress};
 pub use dxf::{DxfExportOptions, export_dxf, write_dxf_file};
 pub use error::IoError;
 pub use gltf::{load_gltf, parse_gltf_bytes};
@@ -32,7 +35,10 @@ pub use pdf::{
     PdfExportOptions, PdfExportSummary, export_pdf_bytes, export_pdf_bytes_with_materials,
     parse_page_range, write_pdf_file, write_pdf_file_with_materials,
 };
-pub use project::{load_project_file, parse_project, save_project_file, serialize_project};
+pub use project::{
+    load_project_file, parse_project, save_project_file, save_project_file_uncompressed,
+    serialize_project,
+};
 pub use stl::{load_stl, mesh_to_stl_binary, parse_stl};
 pub use svg::{
     SvgExportOptions, export_svg, export_svg_with_materials, write_svg_file,

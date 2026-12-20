@@ -11,6 +11,7 @@ use std::path::Path;
 use foldcraft_core::{Material, PatternEdgeKind, UnfoldConfig, UnfoldedIsland, UnfoldedPattern};
 use foldcraft_math::Vec2;
 
+use crate::deflate::zlib_compress;
 use crate::texture_bake::{BakedIslandImage, bake_island_texture};
 use crate::IoError;
 
@@ -811,6 +812,7 @@ fn island_intersects_page(island: &UnfoldedIsland, page: PageGeometry) -> bool {
 }
 
 /// Assembles a valid PDF 1.4 binary with exact byte-offset `xref` table and optional Image XObjects.
+#[allow(clippy::too_many_lines)]
 fn assemble_pdf_document(
     page_streams: &[String],
     baked_images: &[(usize, BakedIslandImage)],
@@ -885,10 +887,14 @@ fn assemble_pdf_document(
             alpha.push(px[3]);
         }
 
+        // Image data is Flate-compressed; page content streams stay plain text.
+        let alpha = zlib_compress(&alpha);
+        let rgb = zlib_compress(&rgb);
+
         offsets[mask_id] = pdf.len();
         let mask_hdr = format!(
             "{mask_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} \
-             /ColorSpace /DeviceGray /BitsPerComponent 8 /Length {} >>\nstream\n",
+             /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
             alpha.len()
         );
         pdf.extend_from_slice(mask_hdr.as_bytes());
@@ -898,7 +904,7 @@ fn assemble_pdf_document(
         offsets[img_id] = pdf.len();
         let img_hdr = format!(
             "{img_id} 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} \
-             /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask {mask_id} 0 R /Length {} >>\nstream\n",
+             /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask {mask_id} 0 R /Filter /FlateDecode /Length {} >>\nstream\n",
             rgb.len()
         );
         pdf.extend_from_slice(img_hdr.as_bytes());

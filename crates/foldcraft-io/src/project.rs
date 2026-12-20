@@ -2,6 +2,9 @@
 //!
 //! Persists the complete `Document` state: 3D mesh, materials + embedded PNG textures, UVs,
 //! unfolding & glue-flap configuration, manual Cut/Join seams, flap overrides, and 2D island transforms.
+//!
+//! Files are written as standard ZIP archives (DEFLATE, readable with Explorer/Finder/7-Zip/`unzip`);
+//! legacy gzip-compressed and plain-text project files are still loaded transparently.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -14,6 +17,7 @@ use foldcraft_core::{
 };
 use foldcraft_math::{Transform2D, Vec2, Vec3};
 
+use crate::deflate::{gzip_decompress, is_gzip, is_zip, unzip_first_file, zip_single_file};
 use crate::image_codec::{base64_decode, base64_encode, decode_image_bytes, encode_png};
 use crate::IoError;
 
@@ -156,16 +160,34 @@ pub fn serialize_project(doc: &Document) -> String {
     out
 }
 
-/// Saves a `Document` directly to a `.foldcraft` file on disk.
+/// Entry name used inside ZIP-compressed `.foldcraft` archives.
+const PROJECT_ZIP_ENTRY: &str = "project.foldcraft";
+
+/// Saves a `Document` directly to a ZIP-compressed `.foldcraft` file on disk.
 pub fn save_project_file(path: &Path, doc: &Document) -> Result<(), IoError> {
     let text = serialize_project(doc);
-    fs::write(path, text)?;
+    fs::write(path, zip_single_file(PROJECT_ZIP_ENTRY, text.as_bytes()))?;
     Ok(())
 }
 
-/// Loads a `.foldcraft` file from disk into a fully unfolded `Document`.
+/// Saves a `Document` as an uncompressed plain-text `.foldcraft` file (for diffing/debugging).
+pub fn save_project_file_uncompressed(path: &Path, doc: &Document) -> Result<(), IoError> {
+    fs::write(path, serialize_project(doc))?;
+    Ok(())
+}
+
+/// Loads a `.foldcraft` file (ZIP, gzip, or legacy plain text) into a fully unfolded `Document`.
 pub fn load_project_file(path: &Path) -> Result<Document, IoError> {
-    let content = fs::read_to_string(path)?;
+    let bytes = fs::read(path)?;
+    let bytes = if is_zip(&bytes) {
+        unzip_first_file(&bytes)?
+    } else if is_gzip(&bytes) {
+        gzip_decompress(&bytes)?
+    } else {
+        bytes
+    };
+    let content = String::from_utf8(bytes)
+        .map_err(|e| proj_err(1, format!("project file is not valid UTF-8: {e}")))?;
     parse_project(&content)
 }
 
@@ -672,5 +694,48 @@ mod tests {
             }
         }
     }
-}
 
+    #[test]
+    fn project_files_are_zip_compressed_and_legacy_formats_still_load() {
+        let mesh = primitives::textured_cube(45.0).expect("textured cube");
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "Komprimiert".to_string(),
+                mesh,
+            })
+            .expect("load");
+        engine.execute(Command::UnfoldAll).expect("unfold");
+        let doc = engine.document();
+
+        let dir = std::env::temp_dir().join(format!("foldcraft_zip_{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("tmp dir");
+        let zip_path = dir.join("cube.foldcraft");
+        let gz_path = dir.join("cube_legacy_gz.foldcraft");
+        let txt_path = dir.join("cube_legacy.foldcraft");
+        save_project_file(&zip_path, doc).expect("save zip");
+        save_project_file_uncompressed(&txt_path, doc).expect("save txt");
+        fs::write(&gz_path, crate::deflate::gzip_compress(serialize_project(doc).as_bytes()))
+            .expect("save gz");
+
+        let zip_bytes = fs::read(&zip_path).expect("read zip");
+        let txt_bytes = fs::read(&txt_path).expect("read txt");
+        assert_eq!(&zip_bytes[..4], b"PK\x03\x04");
+        assert!(txt_bytes.starts_with(PROJECT_MAGIC.as_bytes()));
+        // The embedded PNG texture is already DEFLATE-compressed inside the Base64 payload,
+        // so ZIP mainly removes the Base64 expansion and compresses the mesh/pattern text.
+        assert!(
+            zip_bytes.len() < txt_bytes.len(),
+            "{} vs {}",
+            zip_bytes.len(),
+            txt_bytes.len()
+        );
+
+        for path in [&zip_path, &gz_path, &txt_path] {
+            let loaded = load_project_file(path).expect("load project");
+            assert_eq!(loaded.name, "Komprimiert");
+            assert_eq!(serialize_project(&loaded), serialize_project(doc));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
