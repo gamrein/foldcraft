@@ -643,6 +643,141 @@ mod tests {
             "1-click vertical bisect should split oversized island (before={before}, after={after})"
         );
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn multi_island_marquee_group_drag_and_green_rotation_handle_work() {
+        let mut ctrl = AppController::default();
+        ctrl.load_sample(SampleModel::Icosahedron);
+        ctrl.set_unfold_strategy(foldcraft_core::UnfoldStrategy::Strips);
+        let island_count = ctrl.document().pattern.as_ref().expect("pat").islands.len();
+        assert!(
+            island_count >= 2,
+            "strips mode on icosahedron should yield multiple islands"
+        );
+
+        let vp_3d = Rect2::new(0.0, 0.0, 600.0, 600.0);
+        let vp_2d = Rect2::new(600.0, 0.0, 600.0, 600.0);
+        ctrl.fit_2d_camera(vp_2d);
+
+        // 1. Left-drag marquee box across the 2D viewport selects all islands inside
+        ctrl.begin_island_marquee(foldcraft_math::Vec2::new(605.0, 5.0));
+        ctrl.update_island_marquee(foldcraft_math::Vec2::new(1195.0, 595.0));
+        assert!(ctrl.is_dragging_island_marquee());
+        let (_, marquee_scene) = ctrl.build_scenes(vp_3d, vp_2d);
+        assert!(
+            marquee_scene
+                .overlay_rects
+                .iter()
+                .any(|r| r.fill == Some(crate::palette::ISLAND_MARQUEE_FILL)),
+            "active island marquee must render sky-blue selection box"
+        );
+        ctrl.commit_island_marquee(vp_2d, false);
+        assert!(!ctrl.is_dragging_island_marquee());
+        let selected = ctrl.interaction.all_selected_islands();
+        assert_eq!(
+            selected.len(),
+            island_count,
+            "marquee over full 2D viewport should select all islands"
+        );
+
+        // 2. Every selected island renders a green rotation handle circle
+        let (_, sel_scene) = ctrl.build_scenes(vp_3d, vp_2d);
+        assert_eq!(
+            sel_scene.overlay_circles.len(),
+            island_count,
+            "every selected island must render its green rotation handle dot"
+        );
+        assert!(
+            sel_scene
+                .overlay_circles
+                .iter()
+                .all(|c| c.fill == Some(crate::palette::ROTATE_HANDLE_FILL))
+        );
+
+        // 3. Dragging one of the selected islands moves ALL selected islands in 1 atomic Undo step
+        let start_positions: Vec<foldcraft_math::Vec2> = ctrl
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pat")
+            .islands
+            .iter()
+            .map(|i| i.transform.translation)
+            .collect();
+        let grab_px = {
+            let pat = ctrl.document().pattern.as_ref().expect("pat");
+            let island = &pat.islands[0];
+            let tri = island.face_sheet_vertices(&island.faces[0]);
+            let c_mm = (tri[0] + tri[1] + tri[2]) * (1.0 / 3.0);
+            ctrl.camera_2d.mm_to_screen(c_mm, vp_2d)
+        };
+        let undo_before = ctrl.engine.undo_labels().len();
+        assert!(ctrl.begin_island_drag(grab_px, vp_2d, false));
+        assert!(!ctrl.is_rotating_island());
+        ctrl.update_island_drag(grab_px + foldcraft_math::Vec2::new(35.0, 20.0), vp_2d);
+        ctrl.commit_island_drag();
+        assert!(!ctrl.is_dragging_island());
+        assert_eq!(ctrl.engine.undo_labels().len(), undo_before + 1);
+        for (idx, island) in ctrl
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pat")
+            .islands
+            .iter()
+            .enumerate()
+        {
+            assert!(
+                island.transform.translation.distance(start_positions[idx]) > 1.0,
+                "island {idx} should have moved with the multi-selection group"
+            );
+        }
+
+        // 4. Hovering and dragging the green rotation handle rotates ALL selected islands cleanly
+        let handle_px = {
+            let pat = ctrl.document().pattern.as_ref().expect("pat");
+            let island = &pat.islands[0];
+            crate::island_rotation_handle_screen_pos(island, island.transform, &ctrl.camera_2d, vp_2d)
+                .expect("rotation handle")
+                .1
+        };
+        ctrl.hover_2d(handle_px, vp_2d);
+        assert_eq!(ctrl.interaction.hovered_rotate_handle, Some(0));
+
+        let start_rots: Vec<f64> = ctrl
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pat")
+            .islands
+            .iter()
+            .map(|i| i.transform.rotation_rad)
+            .collect();
+        assert!(ctrl.begin_island_drag(handle_px, vp_2d, false));
+        assert!(
+            ctrl.is_rotating_island(),
+            "grabbing the green handle must automatically enter rotation mode"
+        );
+        ctrl.update_island_drag_ex(handle_px + foldcraft_math::Vec2::new(60.0, 40.0), vp_2d, true);
+        ctrl.commit_island_drag();
+        assert!(!ctrl.is_dragging_island());
+        for (idx, island) in ctrl
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pat")
+            .islands
+            .iter()
+            .enumerate()
+        {
+            assert!(
+                (island.transform.rotation_rad - start_rots[idx]).abs() > 0.05,
+                "island {idx} should have rotated via green handle"
+            );
+        }
+    }
 }
+
 
 

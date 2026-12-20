@@ -188,6 +188,8 @@ pub enum Command {
         island_id: usize,
         transform: Transform2D,
     },
+    /// Set transforms for multiple selected islands in one atomic Undo/Redo step.
+    SetIslandTransforms(Vec<(usize, Transform2D)>),
     /// Align every unfolded island horizontally along its longest axis, regenerate flaps, and re-pack.
     AlignIslands,
     /// Re-pack all unfolded islands (including glue flaps) across pages cleanly.
@@ -222,7 +224,9 @@ impl Command {
             Self::ResetFlaps => "flap.reset",
             Self::MoveIsland { .. } => "island.move",
             Self::RotateIsland { .. } => "island.rotate",
-            Self::SetIslandTransform { .. } => "island.set_transform",
+            Self::SetIslandTransform { .. } | Self::SetIslandTransforms(_) => {
+                "island.set_transform"
+            }
             Self::AlignIslands => "island.align",
             Self::AutoPackIslands => "island.auto_pack",
             Self::KnifeCut2D { .. } => "island.knife_cut",
@@ -249,6 +253,7 @@ impl Command {
             Self::MoveIsland { .. } => "Insel verschieben",
             Self::RotateIsland { .. } => "Insel drehen",
             Self::SetIslandTransform { .. } => "Insel platzieren",
+            Self::SetIslandTransforms(_) => "Inseln platzieren",
             Self::AlignIslands => "Streifen ausrichten",
             Self::AutoPackIslands => "Inseln anordnen",
             Self::KnifeCut2D { .. } => "Fläche schneiden",
@@ -455,6 +460,23 @@ fn apply_command(doc: &mut Document, cmd: Command) -> Result<(), CoreError> {
         } => mutate_island(doc, island_id, |island| {
             island.transform = transform;
         }),
+        Command::SetIslandTransforms(transforms) => {
+            let pattern = doc.pattern.as_mut().ok_or(CoreError::NoMeshLoaded)?;
+            let count = pattern.islands.len();
+            for (island_id, transform) in transforms {
+                let island = pattern
+                    .islands
+                    .iter_mut()
+                    .find(|i| i.id == island_id)
+                    .ok_or(CoreError::InvalidIslandIndex {
+                        island_id,
+                        island_count: count,
+                    })?;
+                island.transform = transform;
+            }
+            pattern.recompute_sheet_bbox();
+            Ok(())
+        }
         Command::AlignIslands => {
             let cfg = doc.config;
             let pattern = doc.pattern.as_mut().ok_or(CoreError::NoMeshLoaded)?;

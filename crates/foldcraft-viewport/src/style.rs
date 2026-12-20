@@ -43,10 +43,10 @@ impl ToolMode {
     pub const fn hint(self) -> &'static str {
         match self {
             Self::Navigate => {
-                "3D: Klick=Teil auswählen · Links=Orbit · Rechts=Pan | 2D: Klick=Auswählen · Links-Drag auf Teil=Verschieben (Shift=Drehen) · Hintergrund=Pan"
+                "3D: Klick=Teil auswählen · Links=Orbit · Rechts=Pan | 2D: Links-Drag auf Teil=Verschieben · Grüner Punkt=Drehen · Hintergrund-Drag=Mehrfachauswahl · Rechts=Pan"
             }
             Self::CutJoin => "Klick: Kante trennen/verbinden · Shift+Klick: ganze Kanten-Schleife (Loop) · Rechts-Drag: Kamera",
-            Self::MoveRotateIsland => "2D: Links-Drag auf Insel = Verschieben · Shift+Drag / Rechts-Drag = Drehen · Q/E = ±15°",
+            Self::MoveRotateIsland => "2D: Links-Drag auf Insel=Verschieben · Grüner Punkt=Drehen (Shift=15°) · Hintergrund-Drag=Mehrfachauswahl · Rechts=Pan · Q/E=±15°",
             Self::EditFlaps => {
                 "Klick=Lasche wechseln · Ctrl+Klick / 2D-Rahmen=Mehrfachauswahl · Space=Auswahl wechseln · Shift+Klick=Naht-Kette · Rechts=Pan"
             }
@@ -67,16 +67,57 @@ pub struct InteractionState {
     pub hovered_face: Option<usize>,
     /// Currently hovered 2D island ID.
     pub hovered_island: Option<usize>,
-    /// Currently selected 2D island ID.
+    /// Selected island whose green 2D rotation handle is currently hovered.
+    pub hovered_rotate_handle: Option<usize>,
+    /// Primary (most recently) selected 2D island ID.
     pub selected_island: Option<usize>,
+    /// All currently selected 2D island IDs (supports multi-select via marquee box or Ctrl+Click).
+    pub selected_islands: BTreeSet<usize>,
     /// Multi-selected cut seam edge IDs (`mesh_edge_id`) for batch flap switching.
     pub selected_flap_edges: BTreeSet<usize>,
     /// Active 2D screen-space marquee box while drag-selecting multiple flaps.
     pub marquee_rect_2d: Option<Rect2>,
+    /// Active 2D screen-space marquee box while drag-selecting multiple islands.
+    pub island_marquee_rect_2d: Option<Rect2>,
     /// Active 2D screen-space knife cut preview line `(start_px, end_px)` while dragging.
     pub knife_line_2d: Option<(Vec2, Vec2)>,
-    /// Temporary transform override while interactively dragging/rotating an island.
+    /// Temporary transform override while interactively dragging/rotating a single island (legacy alias).
     pub live_island_override: Option<(usize, Transform2D)>,
+    /// Temporary transform overrides for 1 or N islands during a live drag or group rotation.
+    pub live_island_overrides: Vec<(usize, Transform2D)>,
+}
+
+impl InteractionState {
+    /// Returns `true` if `island_id` is part of the current single or multi-island selection.
+    pub fn is_island_selected(&self, island_id: usize) -> bool {
+        self.selected_island == Some(island_id) || self.selected_islands.contains(&island_id)
+    }
+
+    /// Returns all currently selected island IDs in sorted order (deduplicated).
+    pub fn all_selected_islands(&self) -> Vec<usize> {
+        let mut set = self.selected_islands.clone();
+        if let Some(primary) = self.selected_island {
+            set.insert(primary);
+        }
+        set.into_iter().collect()
+    }
+
+    /// Resolves the effective live transform for `island_id`, applying any active drag override.
+    pub fn effective_island_transform(&self, island_id: usize, base: Transform2D) -> Transform2D {
+        if let Some(&(_, tr)) = self
+            .live_island_overrides
+            .iter()
+            .find(|&&(id, _)| id == island_id)
+        {
+            return tr;
+        }
+        if let Some((id, tr)) = self.live_island_override
+            && id == island_id
+        {
+            return tr;
+        }
+        base
+    }
 }
 
 /// Screen-space rectangle in logical pixels (`x` right, `y` down).
@@ -249,6 +290,15 @@ pub struct DrawRect {
     pub stroke: Option<(Color, f64, LineStyle)>,
 }
 
+/// Screen-space filled/stroked circle primitive (used for 2D rotation handles).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DrawCircle {
+    pub center: Vec2,
+    pub radius_px: f64,
+    pub fill: Option<Color>,
+    pub stroke: Option<(Color, f64)>,
+}
+
 /// Screen-space text annotation primitive.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DrawLabel {
@@ -323,6 +373,10 @@ pub mod palette {
     pub const FLAP_ARROW_SUBTLE: Color = Color::rgba(5, 150, 105, 195);
     pub const FLAP_SELECTED: Color = Color::rgb(245, 158, 11);
     pub const MARQUEE_FILL: Color = Color::rgba(245, 158, 11, 45);
+    pub const ISLAND_MARQUEE_FILL: Color = Color::rgba(14, 165, 233, 40);
+    pub const ROTATE_HANDLE_FILL: Color = Color::rgb(34, 220, 56);
+    pub const ROTATE_HANDLE_HOVER: Color = Color::rgb(86, 250, 106);
+    pub const ROTATE_HANDLE_STROKE: Color = Color::rgb(15, 23, 42);
     pub const SELECTION_BORDER: Color = Color::rgb(2, 132, 199);
     pub const OVERLAP_WARNING: Color = Color::rgb(220, 38, 38);
     pub const MARGIN_WARNING: Color = Color::rgb(217, 119, 6);

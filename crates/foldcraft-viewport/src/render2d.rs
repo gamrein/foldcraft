@@ -7,10 +7,12 @@ use std::collections::BTreeSet;
 use foldcraft_core::{Material, PatternEdgeKind, UnfoldConfig, UnfoldedPattern};
 use foldcraft_math::{BBox2, Vec2};
 
-use crate::picking::effective_transform;
+use crate::picking::{
+    ROTATE_HANDLE_RADIUS_PX, island_rotation_handle_screen_pos,
+};
 use crate::{
-    Color, DrawLabel, DrawLine, DrawRect, DrawTriangle, InteractionState, LineStyle, Rect2,
-    SheetCamera2D, ToolMode, palette,
+    Color, DrawCircle, DrawLabel, DrawLine, DrawRect, DrawTriangle, InteractionState, LineStyle,
+    Rect2, SheetCamera2D, ToolMode, palette,
 };
 
 /// Display options for the 2D pattern sheet viewport.
@@ -53,6 +55,7 @@ pub struct Scene2D {
     pub triangles: Vec<DrawTriangle>,
     pub lines: Vec<DrawLine>,
     pub overlay_rects: Vec<DrawRect>,
+    pub overlay_circles: Vec<DrawCircle>,
     pub highlight_lines: Vec<DrawLine>,
     pub island_labels: Vec<DrawLabel>,
     pub page_cols: usize,
@@ -141,11 +144,15 @@ pub fn build_scene_2d_full(
 ) -> Scene2D {
     let mut scene = Scene2D::default();
 
+    let has_live = !interaction.live_island_overrides.is_empty()
+        || interaction.live_island_override.is_some();
     let preview_pattern_owned = pattern.and_then(|pat| {
-        let (drag_id, drag_tr) = interaction.live_island_override?;
+        if !has_live {
+            return None;
+        }
         let mut cloned = pat.clone();
-        if let Some(island) = cloned.islands.iter_mut().find(|i| i.id == drag_id) {
-            island.transform = drag_tr;
+        for island in &mut cloned.islands {
+            island.transform = interaction.effective_island_transform(island.id, island.transform);
         }
         cloned.recompute_sheet_bbox();
         Some(cloned)
@@ -260,7 +267,7 @@ fn push_island_fills(
 
     for island in &pattern.islands {
         let transform =
-            effective_transform(island.id, island.transform, interaction.live_island_override);
+            interaction.effective_island_transform(island.id, island.transform);
 
         // Glue flaps first (warm parchment or lightly tinted fill behind main faces)
         if options.show_flaps {
@@ -298,7 +305,7 @@ fn push_island_fills(
 
         let is_overlap = scene.overlapping_islands.contains(&island.id);
         let is_margin_warn = scene.out_of_margin_islands.contains(&island.id);
-        let is_selected = interaction.selected_island == Some(island.id);
+        let is_selected = interaction.is_island_selected(island.id);
         let state_fill = if is_overlap {
             palette::ISLAND_OVERLAP_FILL
         } else if is_margin_warn {
@@ -403,7 +410,7 @@ fn push_pattern_edges(
         let (color, width_px, style) = edge_style(kind);
         for island in &pattern.islands {
             let transform =
-                effective_transform(island.id, island.transform, interaction.live_island_override);
+                interaction.effective_island_transform(island.id, island.transform);
             for edge in &island.edges {
                 if edge.kind != kind {
                     continue;
@@ -485,7 +492,7 @@ fn push_hovered_edge_highlights(
     let mut cut_endpoints: Vec<(usize, Vec2, bool)> = Vec::new();
     for island in &pattern.islands {
         let transform =
-            effective_transform(island.id, island.transform, interaction.live_island_override);
+            interaction.effective_island_transform(island.id, island.transform);
         for edge in &island.edges {
             if edge.mesh_edge_id != hovered_eid {
                 continue;
@@ -658,7 +665,7 @@ fn push_flap_arrows_and_selection(
 
         for island in &pattern.islands {
             let transform =
-                effective_transform(island.id, island.transform, interaction.live_island_override);
+                interaction.effective_island_transform(island.id, island.transform);
 
             for edge in &island.edges {
                 if edge.kind == PatternEdgeKind::Cut
@@ -804,6 +811,7 @@ fn transformed_island_bboxes(
     (bbox, faces_bbox)
 }
 
+#[allow(clippy::too_many_lines)]
 fn push_pattern_overlays(
     scene: &mut Scene2D,
     pattern: &UnfoldedPattern,
@@ -815,19 +823,27 @@ fn push_pattern_overlays(
     push_hovered_edge_highlights(scene, pattern, camera, viewport, interaction);
     push_flap_arrows_and_selection(scene, pattern, camera, viewport, options, interaction);
 
+    if let Some(marquee) = interaction.island_marquee_rect_2d {
+        scene.overlay_rects.push(DrawRect {
+            rect: marquee,
+            fill: Some(palette::ISLAND_MARQUEE_FILL),
+            stroke: Some((palette::SELECTION_BORDER, 1.6, LineStyle::Dashed)),
+        });
+    }
+
     for island in &pattern.islands {
         let transform =
-            effective_transform(island.id, island.transform, interaction.live_island_override);
+            interaction.effective_island_transform(island.id, island.transform);
         let (bbox, faces_bbox) = transformed_island_bboxes(island, transform);
         if !bbox.is_valid() {
             continue;
         }
         let is_overlap = scene.overlapping_islands.contains(&island.id);
         let is_margin_warn = scene.out_of_margin_islands.contains(&island.id);
-        let is_selected = interaction.selected_island == Some(island.id);
+        let is_selected = interaction.is_island_selected(island.id);
 
         if is_selected {
-            // Crisp sky-blue contour around all exterior edges of the selected island.
+            // Crisp sky-blue contour around all exterior edges of each selected island.
             for edge in &island.edges {
                 if edge.kind == PatternEdgeKind::Cut {
                     let p0 = camera.mm_to_screen(transform.apply(edge.p0), viewport);
@@ -836,7 +852,7 @@ fn push_pattern_overlays(
                         p0,
                         p1,
                         color: palette::SELECTION_BORDER,
-                        width_px: 2.8,
+                        width_px: 2.6,
                         style: LineStyle::Solid,
                     });
                 }
@@ -848,7 +864,7 @@ fn push_pattern_overlays(
             let br = camera.mm_to_screen(bbox.max, viewport);
             let pad = 3.0;
             let (color, width, style) = if is_selected {
-                (palette::SELECTION_BORDER, 2.0, LineStyle::Dashed)
+                (palette::SELECTION_BORDER, 1.8, LineStyle::Solid)
             } else if is_overlap {
                 (palette::OVERLAP_WARNING, 1.8, LineStyle::Dashed)
             } else {
@@ -863,6 +879,35 @@ fn push_pattern_overlays(
                 ),
                 fill: None,
                 stroke: Some((color, width, style)),
+            });
+        }
+
+        // Pepakura-style green rotation handle (short vertical stem + bright green dot) on top of each selected island.
+        if is_selected
+            && let Some((stem_base, handle_center)) =
+                island_rotation_handle_screen_pos(island, transform, camera, viewport)
+        {
+            let is_hovered = interaction.hovered_rotate_handle == Some(island.id);
+            scene.highlight_lines.push(DrawLine {
+                p0: stem_base,
+                p1: handle_center,
+                color: palette::ROTATE_HANDLE_STROKE,
+                width_px: 1.5,
+                style: LineStyle::Solid,
+            });
+            scene.overlay_circles.push(DrawCircle {
+                center: handle_center,
+                radius_px: if is_hovered {
+                    ROTATE_HANDLE_RADIUS_PX + 1.4
+                } else {
+                    ROTATE_HANDLE_RADIUS_PX
+                },
+                fill: Some(if is_hovered {
+                    palette::ROTATE_HANDLE_HOVER
+                } else {
+                    palette::ROTATE_HANDLE_FILL
+                }),
+                stroke: Some((palette::ROTATE_HANDLE_STROKE, 1.4)),
             });
         }
 
@@ -904,7 +949,7 @@ fn push_edge_pair_labels(
     interaction: &InteractionState,
 ) {
     let transform =
-        effective_transform(island.id, island.transform, interaction.live_island_override);
+        interaction.effective_island_transform(island.id, island.transform);
     for edge in &island.edges {
         let Some(pair_id) = edge.pair_id else {
             continue;

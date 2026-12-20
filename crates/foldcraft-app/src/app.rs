@@ -124,7 +124,7 @@ impl FoldCraftApp {
 
     fn has_2d_context_selection(&self) -> bool {
         !self.ctrl.interaction.selected_flap_edges.is_empty()
-            || self.ctrl.interaction.selected_island.is_some()
+            || !self.ctrl.interaction.all_selected_islands().is_empty()
     }
 
     fn format_hover_summary(&self) -> Option<String> {
@@ -403,6 +403,8 @@ impl FoldCraftApp {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 if self.ctrl.is_dragging_island() {
                     self.ctrl.cancel_island_drag();
+                } else if self.ctrl.is_dragging_island_marquee() {
+                    self.ctrl.cancel_island_marquee();
                 } else if self.ctrl.is_dragging_flap_marquee() {
                     self.ctrl.cancel_flap_marquee();
                 } else if self.ctrl.is_dragging_knife() {
@@ -879,20 +881,31 @@ impl FoldCraftApp {
             return;
         }
 
-        if let Some(sel_id) = self.ctrl.interaction.selected_island {
+        let selected_islands = self.ctrl.interaction.all_selected_islands();
+        if !selected_islands.is_empty() {
+            let is_multi = selected_islands.len() > 1;
+            let primary_id = self
+                .ctrl
+                .interaction
+                .selected_island
+                .unwrap_or(selected_islands[0]);
             let rot_deg = self
                 .ctrl
                 .document()
                 .pattern
                 .as_ref()
-                .and_then(|p| p.islands.iter().find(|i| i.id == sel_id))
+                .and_then(|p| p.islands.iter().find(|i| i.id == primary_id))
                 .map_or(0.0, |i| i.transform.rotation_rad.to_degrees());
-            let oversized = self.ctrl.is_island_oversized_for_page(sel_id);
+            let oversized = !is_multi && self.ctrl.is_island_oversized_for_page(primary_id);
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                ui.strong(format!("Insel #{}", sel_id + 1));
-                ui.weak(format!("{rot_deg:.0}°"));
+                if is_multi {
+                    ui.strong(format!("{} Inseln", selected_islands.len()));
+                } else {
+                    ui.strong(format!("Insel #{}", primary_id + 1));
+                    ui.weak(format!("{rot_deg:.0}°"));
+                }
                 if oversized {
                     ui.colored_label(
                         to_color32(palette::OVERLAP_WARNING),
@@ -902,26 +915,28 @@ impl FoldCraftApp {
                         "Diese Fläche ist größer als der druckbare Seitenbereich — mit 'Teilen' oder dem Messer-Werkzeug (5) zuschneiden",
                     );
                 }
-                ui.separator();
-                if icon_button(
-                    ui,
-                    Icon::Knife,
-                    Some("│ Teilen"),
-                    true,
-                    "Ausgewählte Insel senkrecht durch die Mitte schneiden (inkl. neuer Klebelaschen)",
-                )
-                .clicked()
-                {
-                    self.ctrl.split_selected_island_bisect(true);
-                }
-                if ui
-                    .button("─ Teilen")
-                    .on_hover_text(
-                        "Ausgewählte Insel waagerecht durch die Mitte schneiden (inkl. neuer Klebelaschen)",
+                if !is_multi {
+                    ui.separator();
+                    if icon_button(
+                        ui,
+                        Icon::Knife,
+                        Some("│ Teilen"),
+                        true,
+                        "Ausgewählte Insel senkrecht durch die Mitte schneiden (inkl. neuer Klebelaschen)",
                     )
                     .clicked()
-                {
-                    self.ctrl.split_selected_island_bisect(false);
+                    {
+                        self.ctrl.split_selected_island_bisect(true);
+                    }
+                    if ui
+                        .button("─ Teilen")
+                        .on_hover_text(
+                            "Ausgewählte Insel waagerecht durch die Mitte schneiden (inkl. neuer Klebelaschen)",
+                        )
+                        .clicked()
+                    {
+                        self.ctrl.split_selected_island_bisect(false);
+                    }
                 }
                 ui.separator();
                 if icon_button(ui, Icon::RotateLeft, Some("-90°"), true, "Um 90° links drehen")
@@ -959,7 +974,11 @@ impl FoldCraftApp {
                     ("Rechts", IslandFlapAction::OnlyRight),
                 ] {
                     if ui.button(label).clicked() {
-                        self.ctrl.apply_island_flaps(sel_id, action);
+                        if is_multi {
+                            self.ctrl.apply_selected_islands_flaps(action);
+                        } else {
+                            self.ctrl.apply_island_flaps(primary_id, action);
+                        }
                     }
                 }
 
@@ -1795,18 +1814,28 @@ impl FoldCraftApp {
 
         let prev_sync = (
             self.ctrl.interaction.selected_island,
+            self.ctrl.interaction.selected_islands.len(),
             self.ctrl.interaction.hovered_island,
             self.ctrl.interaction.hovered_edge,
             self.ctrl.interaction.hovered_face,
+            self.ctrl.interaction.hovered_rotate_handle,
             self.ctrl.interaction.selected_flap_edges.len(),
         );
 
-        let (shift_held, ctrl_held) = ui
-            .ctx()
-            .input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
+        let (shift_held, ctrl_held, primary_down, secondary_down, latest_pos) =
+            ui.ctx().input(|i| {
+                (
+                    i.modifiers.shift,
+                    i.modifiers.command || i.modifiers.ctrl,
+                    i.pointer.primary_down(),
+                    i.pointer.secondary_down(),
+                    i.pointer.latest_pos(),
+                )
+            });
         let pointer_pos = response
             .interact_pointer_pos()
             .or_else(|| response.hover_pos())
+            .or(latest_pos)
             .map(|p| Vec2::new(f64::from(p.x), f64::from(p.y)));
         let press_origin = ui
             .ctx()
@@ -1814,9 +1843,10 @@ impl FoldCraftApp {
             .map(|p| Vec2::new(f64::from(p.x), f64::from(p.y)))
             .or(pointer_pos);
 
-        // Handle direct 2D island move/rotate dragging (Navigate & MoveRotateIsland),
-        // 2D marquee box selection of flaps (EditFlaps primary drag),
-        // OR 2D camera panning (empty background drag / right or middle mouse button).
+        // Handle direct 2D island move/rotate dragging (including green rotation handle),
+        // left-drag marquee box multi-selection of islands on empty background,
+        // 2D marquee box selection of flaps (EditFlaps), knife cut (KnifeCut),
+        // OR 2D camera panning (right or middle mouse button).
         let allow_island_drag = matches!(
             self.ctrl.interaction.tool,
             ToolMode::Navigate | ToolMode::MoveRotateIsland
@@ -1825,7 +1855,10 @@ impl FoldCraftApp {
             if response.drag_started_by(PointerButton::Primary)
                 && let Some(start_cursor) = press_origin
             {
-                let _ = self.ctrl.begin_island_drag(start_cursor, vp, shift_held);
+                if !self.ctrl.begin_island_drag(start_cursor, vp, shift_held) {
+                    // Empty 2D background left-drag -> multi-select islands with a marquee box!
+                    self.ctrl.begin_island_marquee(start_cursor);
+                }
             } else if self.ctrl.interaction.tool == ToolMode::MoveRotateIsland
                 && response.drag_started_by(PointerButton::Secondary)
                 && let Some(start_cursor) = press_origin
@@ -1835,12 +1868,26 @@ impl FoldCraftApp {
 
             if self.ctrl.is_dragging_island() {
                 if let Some(cursor) = pointer_pos {
-                    self.ctrl.update_island_drag(cursor, vp);
+                    self.ctrl.update_island_drag_ex(cursor, vp, shift_held);
                 }
-                if response.drag_stopped() {
+                // Check global button state in addition to `drag_stopped()` so an island can
+                // NEVER get stuck on the cursor even if the context bar appears or cursor leaves rect.
+                if response.drag_stopped() || (!primary_down && !secondary_down) {
                     self.ctrl.commit_island_drag();
+                    ui.ctx().request_repaint();
                 }
-            } else if response.dragged() {
+            } else if self.ctrl.is_dragging_island_marquee() {
+                if let Some(cursor) = pointer_pos {
+                    self.ctrl.update_island_marquee(cursor);
+                }
+                if response.drag_stopped() || !primary_down {
+                    self.ctrl
+                        .commit_island_marquee(vp, shift_held || ctrl_held);
+                    ui.ctx().request_repaint();
+                }
+            } else if response.dragged_by(PointerButton::Secondary)
+                || response.dragged_by(PointerButton::Middle)
+            {
                 let d = response.drag_delta();
                 self.ctrl
                     .camera_2d
@@ -1856,7 +1903,7 @@ impl FoldCraftApp {
                 if let Some(cursor) = pointer_pos {
                     self.ctrl.update_flap_marquee(cursor);
                 }
-                if response.drag_stopped() {
+                if response.drag_stopped() || !primary_down {
                     self.ctrl.commit_flap_marquee(vp, shift_held || ctrl_held);
                     ui.ctx().request_repaint();
                 }
@@ -1881,7 +1928,7 @@ impl FoldCraftApp {
                     if let Some(cursor) = pointer_pos {
                         self.ctrl.update_knife_cut(cursor, shift_held);
                     }
-                    if response.drag_stopped() {
+                    if response.drag_stopped() || !primary_down {
                         self.ctrl.commit_knife_cut(vp);
                         ui.ctx().request_repaint();
                     }
@@ -1915,6 +1962,7 @@ impl FoldCraftApp {
                     .zoom_at(f64::from(scroll), cursor, vp);
             }
             if !self.ctrl.is_dragging_island()
+                && !self.ctrl.is_dragging_island_marquee()
                 && !self.ctrl.is_dragging_flap_marquee()
                 && !self.ctrl.is_dragging_knife()
                 && let Some(p) = hover_pos
@@ -1935,6 +1983,7 @@ impl FoldCraftApp {
         if response.double_clicked()
             && self.ctrl.interaction.tool == ToolMode::Navigate
             && self.ctrl.interaction.hovered_island.is_none()
+            && self.ctrl.interaction.hovered_rotate_handle.is_none()
         {
             self.ctrl.fit_2d_camera(vp);
         }
@@ -1943,6 +1992,12 @@ impl FoldCraftApp {
             if self.ctrl.is_dragging_island() {
                 ui.ctx()
                     .output_mut(|o| o.cursor_icon = egui::CursorIcon::Grabbing);
+            } else if self.ctrl.is_dragging_island_marquee() {
+                ui.ctx()
+                    .output_mut(|o| o.cursor_icon = egui::CursorIcon::Crosshair);
+            } else if response.hovered() && self.ctrl.interaction.hovered_rotate_handle.is_some() {
+                ui.ctx()
+                    .output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
             } else if response.hovered() && self.ctrl.interaction.hovered_island.is_some() {
                 ui.ctx()
                     .output_mut(|o| o.cursor_icon = egui::CursorIcon::Grab);
@@ -1960,9 +2015,11 @@ impl FoldCraftApp {
         // updates its synchronized highlight/selection without waiting for another mouse event.
         if (
             self.ctrl.interaction.selected_island,
+            self.ctrl.interaction.selected_islands.len(),
             self.ctrl.interaction.hovered_island,
             self.ctrl.interaction.hovered_edge,
             self.ctrl.interaction.hovered_face,
+            self.ctrl.interaction.hovered_rotate_handle,
             self.ctrl.interaction.selected_flap_edges.len(),
         ) != prev_sync
         {
@@ -1981,6 +2038,7 @@ impl FoldCraftApp {
         // Calm bottom-left hover inspection pill (only inside hovered viewport, zero sidebar jump!)
         if response.hovered()
             && !self.ctrl.is_dragging_island()
+            && !self.ctrl.is_dragging_island_marquee()
             && !self.ctrl.is_dragging_flap_marquee()
             && !self.ctrl.is_dragging_knife()
             && let Some(summary) = self.format_hover_summary()
@@ -2020,6 +2078,14 @@ impl FoldCraftApp {
                                 "Werkzeug: Navigieren / Cut-Join / Insel / Laschen / Messer",
                             ),
                             (
+                                "2D Hintergrund-Drag",
+                                "Mehrere Inseln per Rahmen auswählen (+Shift/Ctrl = hinzufügen)",
+                            ),
+                            (
+                                "Grüner Punkt (2D)",
+                                "Ausgewählte Insel(n) frei drehen (Shift = 15°-Raster)",
+                            ),
+                            (
                                 "Messer (Modus 5)",
                                 "In 2D Schnittlinie über zu große Fläche ziehen (Shift = 15°-Raster)",
                             ),
@@ -2027,8 +2093,7 @@ impl FoldCraftApp {
                             ("Shift+Klick (Modus 4)", "Ganze Naht-Kette (alle Laschen dazwischen) umschalten"),
                             ("Ctrl+Klick / 2D-Rahmen (Modus 4)", "Mehrere Klebelaschen auswählen (+Shift = hinzufügen)"),
                             ("Space / Entf (Laschen-Auswahl)", "Ausgewählte Klebelaschen auf andere Insel wechseln / ausblenden"),
-                            ("Q / E", "Ausgewählte 2D-Insel um ±15° drehen"),
-                            ("Shift+Drag / Rechts-Drag", "Insel im 2D-Bogen frei drehen (Modus 3)"),
+                            ("Q / E", "Ausgewählte 2D-Insel(n) um ±15° drehen"),
                             ("Esc", "Drag / Auswahl abbrechen oder zurück zu Navigieren"),
                             ("Drag & Drop", ".obj, .stl oder .foldcraft direkt ins Fenster ziehen"),
                         ] {
@@ -2140,11 +2205,13 @@ impl eframe::App for FoldCraftApp {
         if !hovered_3d
             && !hovered_2d
             && !self.ctrl.is_dragging_island()
+            && !self.ctrl.is_dragging_island_marquee()
             && !self.ctrl.is_dragging_flap_marquee()
             && !self.ctrl.is_dragging_knife()
             && (self.ctrl.interaction.hovered_edge.is_some()
                 || self.ctrl.interaction.hovered_face.is_some()
-                || self.ctrl.interaction.hovered_island.is_some())
+                || self.ctrl.interaction.hovered_island.is_some()
+                || self.ctrl.interaction.hovered_rotate_handle.is_some())
         {
             self.ctrl.clear_hover();
         }

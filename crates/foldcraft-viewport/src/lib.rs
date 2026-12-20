@@ -19,8 +19,10 @@ pub use camera2d::SheetCamera2D;
 pub use camera3d::{OrbitCamera3D, ProjectedPoint};
 pub use controller::{AppController, SampleModel};
 pub use picking::{
-    pick_2d_cut_edges_in_rect, pick_2d_edge, pick_2d_face_and_island, pick_2d_flap, pick_3d_edge,
-    pick_3d_face, point_in_triangle, point_to_segment_distance,
+    ROTATE_HANDLE_RADIUS_PX, ROTATE_HANDLE_STEM_PX, island_rotation_handle_screen_pos,
+    pick_2d_cut_edges_in_rect, pick_2d_edge, pick_2d_face_and_island, pick_2d_flap,
+    pick_2d_islands_in_rect, pick_2d_rotation_handle, pick_3d_edge, pick_3d_face,
+    point_in_triangle, point_to_segment_distance,
 };
 pub use preview::render_split_preview_svg;
 pub use render2d::{
@@ -32,6 +34,6 @@ pub use render3d::{
     compute_split_face_vertices,
 };
 pub use style::{
-    Color, DrawLabel, DrawLine, DrawRect, DrawTriangle, InteractionState, LineStyle, PaperPreset,
-    Rect2, ToolMode, UiTheme, palette,
+    Color, DrawCircle, DrawLabel, DrawLine, DrawRect, DrawTriangle, InteractionState, LineStyle,
+    PaperPreset, Rect2, ToolMode, UiTheme, palette,
 };

@@ -7,7 +7,8 @@ use eframe::egui::{
 };
 use foldcraft_math::Vec2;
 use foldcraft_viewport::{
-    Color, DrawLabel, DrawLine, DrawRect, DrawTriangle, LineStyle, Rect2, Scene2D, Scene3D,
+    Color, DrawCircle, DrawLabel, DrawLine, DrawRect, DrawTriangle, LineStyle, Rect2, Scene2D,
+    Scene3D,
 };
 
 pub fn rect_to_viewport(rect: Rect) -> Rect2 {
@@ -80,8 +81,22 @@ pub fn paint_scene_2d(
     for line in &scene.highlight_lines {
         paint_line(painter, line);
     }
+    for circle in &scene.overlay_circles {
+        paint_circle(painter, circle);
+    }
     for label in &scene.island_labels {
         paint_label(painter, label);
+    }
+}
+
+fn paint_circle(painter: &egui::Painter, circle: &DrawCircle) {
+    let center = to_pos2(circle.center);
+    let r = circle.radius_px as f32;
+    if let Some(fill) = circle.fill {
+        painter.circle_filled(center, r, to_color32(fill));
+    }
+    if let Some((color, width)) = circle.stroke {
+        painter.circle_stroke(center, r, Stroke::new(width as f32, to_color32(color)));
     }
 }
 

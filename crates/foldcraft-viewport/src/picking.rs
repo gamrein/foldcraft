@@ -396,6 +396,128 @@ pub fn pick_2d_cut_edges_in_rect(
     selected.into_iter().collect()
 }
 
+/// Vertical stem length (in logical screen pixels) from a selected island's top border to its green rotation dot.
+pub const ROTATE_HANDLE_STEM_PX: f64 = 14.0;
+
+/// Radius (in logical screen pixels) of the green 2D rotation handle dot.
+pub const ROTATE_HANDLE_RADIUS_PX: f64 = 5.0;
+
+/// Computes the screen-space `(stem_base_px, handle_center_px)` of the green rotation handle
+/// sitting centered above `island`'s selection box.
+pub fn island_rotation_handle_screen_pos(
+    island: &foldcraft_core::UnfoldedIsland,
+    transform: Transform2D,
+    camera_2d: &SheetCamera2D,
+    viewport_2d: Rect2,
+) -> Option<(Vec2, Vec2)> {
+    let mut bbox = foldcraft_math::BBox2::empty();
+    for f in &island.faces {
+        for &p in &f.vertices_2d {
+            bbox.expand_point(transform.apply(p));
+        }
+    }
+    for flap in &island.flaps {
+        for &p in &flap.polygon {
+            bbox.expand_point(transform.apply(p));
+        }
+    }
+    if !bbox.is_valid() {
+        return None;
+    }
+    let tl = camera_2d.mm_to_screen(bbox.min, viewport_2d);
+    let br = camera_2d.mm_to_screen(bbox.max, viewport_2d);
+    let pad = 3.0;
+    let stem_base = Vec2::new(f64::midpoint(tl.x, br.x), tl.y - pad);
+    let handle_center = Vec2::new(stem_base.x, stem_base.y - ROTATE_HANDLE_STEM_PX);
+    Some((stem_base, handle_center))
+}
+
+/// Picks the green rotation handle of any currently selected island within `max_dist_px` of `cursor_px`.
+pub fn pick_2d_rotation_handle(
+    pattern: &UnfoldedPattern,
+    selected_islands: &[usize],
+    camera_2d: &SheetCamera2D,
+    viewport_2d: Rect2,
+    cursor_px: Vec2,
+    max_dist_px: f64,
+    live_overrides: &[(usize, Transform2D)],
+) -> Option<usize> {
+    if !viewport_2d.contains(cursor_px) || selected_islands.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, f64)> = None;
+    for &iid in selected_islands {
+        let Some(island) = pattern.islands.iter().find(|i| i.id == iid) else {
+            continue;
+        };
+        let tr = live_overrides
+            .iter()
+            .find(|&&(id, _)| id == iid)
+            .map_or(island.transform, |&(_, t)| t);
+        let Some((_, center)) =
+            island_rotation_handle_screen_pos(island, tr, camera_2d, viewport_2d)
+        else {
+            continue;
+        };
+        let dist = cursor_px.distance(center);
+        if dist <= max_dist_px && best.is_none_or(|(_, bd)| dist < bd) {
+            best = Some((iid, dist));
+        }
+    }
+    best.map(|(iid, _)| iid)
+}
+
+/// Collects all unique island IDs whose 2D face geometry intersects or falls inside `selection_rect_px`.
+pub fn pick_2d_islands_in_rect(
+    pattern: &UnfoldedPattern,
+    camera_2d: &SheetCamera2D,
+    viewport_2d: Rect2,
+    selection_rect_px: Rect2,
+    live_overrides: &[(usize, Transform2D)],
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    for island in &pattern.islands {
+        let tr = live_overrides
+            .iter()
+            .find(|&&(id, _)| id == island.id)
+            .map_or(island.transform, |&(_, t)| t);
+        let mut hit = false;
+        for face in &island.faces {
+            let tri = [
+                camera_2d.mm_to_screen(tr.apply(face.vertices_2d[0]), viewport_2d),
+                camera_2d.mm_to_screen(tr.apply(face.vertices_2d[1]), viewport_2d),
+                camera_2d.mm_to_screen(tr.apply(face.vertices_2d[2]), viewport_2d),
+            ];
+            let tri_min_x = tri[0].x.min(tri[1].x).min(tri[2].x);
+            let tri_max_x = tri[0].x.max(tri[1].x).max(tri[2].x);
+            let tri_min_y = tri[0].y.min(tri[1].y).min(tri[2].y);
+            let tri_max_y = tri[0].y.max(tri[1].y).max(tri[2].y);
+            if tri_max_x < selection_rect_px.x
+                || tri_min_x > selection_rect_px.max_x()
+                || tri_max_y < selection_rect_px.y
+                || tri_min_y > selection_rect_px.max_y()
+            {
+                continue;
+            }
+            if selection_rect_px.contains(tri[0])
+                || selection_rect_px.contains(tri[1])
+                || selection_rect_px.contains(tri[2])
+                || segment_intersects_rect(tri[0], tri[1], selection_rect_px)
+                || segment_intersects_rect(tri[1], tri[2], selection_rect_px)
+                || segment_intersects_rect(tri[2], tri[0], selection_rect_px)
+                || point_in_triangle(selection_rect_px.center(), tri)
+            {
+                hit = true;
+                break;
+            }
+        }
+        if hit {
+            out.push(island.id);
+        }
+    }
+    out
+}
+
 fn segment_intersects_rect(p0: Vec2, p1: Vec2, r: Rect2) -> bool {
     let min_x = p0.x.min(p1.x);
     let max_x = p0.x.max(p1.x);

@@ -19,7 +19,8 @@ use crate::{
     InteractionState, OrbitCamera3D, PaperPreset, Rect2, Scene2D, Scene3D, SheetCamera2D, ToolMode,
     UiTheme, View2DOptions, View3DOptions, build_scene_2d_full, build_scene_3d_cached,
     compute_split_face_vertices, pick_2d_cut_edges_in_rect, pick_2d_edge,
-    pick_2d_face_and_island, pick_2d_flap, pick_3d_edge, pick_3d_face, sheet_pages_bbox,
+    pick_2d_face_and_island, pick_2d_flap, pick_2d_islands_in_rect, pick_2d_rotation_handle,
+    pick_3d_edge, pick_3d_face, sheet_pages_bbox,
 };
 
 /// Built-in 3D models available from the desktop File/Samples menu.
@@ -55,11 +56,10 @@ impl SampleModel {
     }
 }
 
-/// Active drag session for smooth 60fps 2D island manipulation before committing one Undo record.
-#[derive(Debug, Clone, Copy)]
+/// Active drag session for smooth 60fps 2D island (single or group) manipulation before committing one Undo record.
+#[derive(Debug, Clone)]
 struct IslandDragSession {
-    island_id: usize,
-    start_transform: Transform2D,
+    islands: Vec<(usize, Transform2D)>,
     rotating: bool,
     pivot_mm: Vec2,
     start_angle_rad: f64,
@@ -102,6 +102,7 @@ pub struct AppController {
     needs_fit_2d: bool,
     active_drag: Option<IslandDragSession>,
     marquee_start_px: Option<Vec2>,
+    island_marquee_start_px: Option<Vec2>,
     knife_start_px: Option<Vec2>,
     split_verts_cache: Option<(SplitCacheKey, Vec<[foldcraft_math::Vec3; 3]>)>,
 }
@@ -136,6 +137,7 @@ impl Default for AppController {
             needs_fit_2d: true,
             active_drag: None,
             marquee_start_px: None,
+            island_marquee_start_px: None,
             knife_start_px: None,
             split_verts_cache: None,
         };
@@ -159,8 +161,16 @@ impl AppController {
         self.active_drag.is_some()
     }
 
+    pub fn is_rotating_island(&self) -> bool {
+        self.active_drag.as_ref().is_some_and(|s| s.rotating)
+    }
+
     pub fn is_dragging_flap_marquee(&self) -> bool {
         self.marquee_start_px.is_some()
+    }
+
+    pub fn is_dragging_island_marquee(&self) -> bool {
+        self.island_marquee_start_px.is_some()
     }
 
     pub fn is_dragging_knife(&self) -> bool {
@@ -171,6 +181,7 @@ impl AppController {
     pub fn load_sample(&mut self, sample: SampleModel) {
         self.cancel_island_drag();
         self.interaction.selected_island = None;
+        self.interaction.selected_islands.clear();
         self.interaction.selected_flap_edges.clear();
         self.clear_hover();
         self.current_project_path = None;
@@ -264,6 +275,7 @@ impl AppController {
 
         self.cancel_island_drag();
         self.interaction.selected_island = None;
+        self.interaction.selected_islands.clear();
         self.interaction.selected_flap_edges.clear();
         self.clear_hover();
 
@@ -340,6 +352,7 @@ impl AppController {
     pub fn open_project_file(&mut self, path: &Path) -> Result<(), String> {
         self.cancel_island_drag();
         self.interaction.selected_island = None;
+        self.interaction.selected_islands.clear();
         self.interaction.selected_flap_edges.clear();
         self.clear_hover();
 
@@ -900,22 +913,80 @@ impl AppController {
         }
     }
 
-    /// Rotates the currently selected 2D island by `degrees` around its center.
+    /// Rotates all currently selected 2D island(s) by `degrees` (around their combined center when multiple are selected).
     pub fn rotate_selected_island_deg(&mut self, degrees: f64) {
-        let Some(island_id) = self.interaction.selected_island else {
+        let selected = self.interaction.all_selected_islands();
+        if selected.is_empty() {
             self.status_message = "Keine Insel ausgewählt".to_string();
             return;
+        }
+        let delta_rad = degrees.to_radians();
+        if selected.len() == 1 {
+            let island_id = selected[0];
+            match self.engine.execute(Command::RotateIsland {
+                island_id,
+                delta_rad,
+            }) {
+                Ok(()) => {
+                    self.status_message =
+                        format!("Insel #{} um {degrees:+.0}° gedreht", island_id + 1);
+                }
+                Err(err) => {
+                    self.status_message = format!("Drehen fehlgeschlagen: {err}");
+                }
+            }
+            return;
+        }
+
+        let Some(pat) = self.engine.document().pattern.as_ref() else {
+            return;
         };
-        match self.engine.execute(Command::RotateIsland {
-            island_id,
-            delta_rad: degrees.to_radians(),
-        }) {
+        let mut group_bbox = foldcraft_math::BBox2::empty();
+        let mut initial: Vec<(usize, Transform2D)> = Vec::with_capacity(selected.len());
+        for &iid in &selected {
+            if let Some(island) = pat.islands.iter().find(|i| i.id == iid) {
+                let bb = island.sheet_bbox();
+                if bb.is_valid() {
+                    group_bbox.expand_point(bb.min);
+                    group_bbox.expand_point(bb.max);
+                }
+                initial.push((iid, island.transform));
+            }
+        }
+        if initial.is_empty() || !group_bbox.is_valid() {
+            return;
+        }
+        let pivot = group_bbox.center();
+        let updated: Vec<(usize, Transform2D)> = initial
+            .into_iter()
+            .map(|(iid, start_tr)| {
+                let mut next = start_tr;
+                next.rotation_rad = start_tr.rotation_rad + delta_rad;
+                let offset = start_tr.translation - pivot;
+                next.translation = pivot + offset.rotate(delta_rad);
+                (iid, next)
+            })
+            .collect();
+        let count = updated.len();
+        match self.engine.execute(Command::SetIslandTransforms(updated)) {
             Ok(()) => {
-                self.status_message = format!("Insel #{} um {degrees:+.0}° gedreht", island_id + 1);
+                self.status_message = format!("{count} Inseln um {degrees:+.0}° gedreht");
             }
             Err(err) => {
                 self.status_message = format!("Drehen fehlgeschlagen: {err}");
             }
+        }
+    }
+
+    /// Applies an `IslandFlapAction` to all currently selected islands.
+    pub fn apply_selected_islands_flaps(&mut self, action: IslandFlapAction) {
+        let selected = self.interaction.all_selected_islands();
+        if selected.is_empty() {
+            self.status_message = "Keine Insel ausgewählt".to_string();
+            return;
+        }
+        for iid in selected {
+            self.apply_island_flaps(iid, action);
         }
     }
 
@@ -992,6 +1063,7 @@ impl AppController {
         self.interaction.hovered_edge = None;
         self.interaction.hovered_face = None;
         self.interaction.hovered_island = None;
+        self.interaction.hovered_rotate_handle = None;
     }
 
     /// Updates synchronized hover state from pointer position inside the 3D viewport.
@@ -1029,6 +1101,7 @@ impl AppController {
         self.interaction.hovered_edge = hovered_edge;
         self.interaction.hovered_face = hovered_face;
         self.interaction.hovered_island = hovered_island;
+        self.interaction.hovered_rotate_handle = None;
     }
 
     /// Updates synchronized hover state from pointer position inside the 2D sheet viewport.
@@ -1037,6 +1110,17 @@ impl AppController {
             self.clear_hover();
             return;
         };
+        let selected_ids = self.interaction.all_selected_islands();
+        self.interaction.hovered_rotate_handle = pick_2d_rotation_handle(
+            pat,
+            &selected_ids,
+            &self.camera_2d,
+            vp_2d,
+            cursor_px,
+            11.0,
+            &self.interaction.live_island_overrides,
+        );
+
         let edge_tol = if matches!(self.interaction.tool, ToolMode::CutJoin | ToolMode::EditFlaps) {
             11.0
         } else {
@@ -1079,9 +1163,13 @@ impl AppController {
             .or_else(|| picked_edge.map(|(iid, _)| iid));
     }
 
-    /// Clears the current connected-island selection.
+    /// Clears the current single or multi-island selection.
     pub fn clear_selection(&mut self) {
-        if self.interaction.selected_island.take().is_some() {
+        let had_any = self.interaction.selected_island.take().is_some()
+            || !self.interaction.selected_islands.is_empty();
+        self.interaction.selected_islands.clear();
+        self.interaction.hovered_rotate_handle = None;
+        if had_any {
             self.status_message = "Auswahl aufgehoben".to_string();
         }
     }
@@ -1232,9 +1320,36 @@ impl AppController {
         }
     }
 
-    fn select_island_from_hover(&mut self) {
-        self.interaction.selected_island = self.interaction.hovered_island;
-        if let Some(iid) = self.interaction.selected_island {
+    fn set_single_selected_island(&mut self, island_id: Option<usize>) {
+        self.interaction.selected_island = island_id;
+        self.interaction.selected_islands.clear();
+        if let Some(iid) = island_id {
+            self.interaction.selected_islands.insert(iid);
+        }
+    }
+
+    fn select_island_from_hover_ex(&mut self, additive: bool) {
+        let hovered = self.interaction.hovered_island;
+        if additive {
+            if let Some(iid) = hovered {
+                if !self.interaction.selected_islands.remove(&iid) {
+                    self.interaction.selected_islands.insert(iid);
+                    self.interaction.selected_island = Some(iid);
+                } else if self.interaction.selected_island == Some(iid) {
+                    self.interaction.selected_island =
+                        self.interaction.selected_islands.iter().next().copied();
+                }
+            }
+        } else {
+            self.set_single_selected_island(hovered);
+        }
+
+        let count = self.interaction.all_selected_islands().len();
+        if count == 0 {
+            self.status_message = "Auswahl aufgehoben".to_string();
+        } else if count == 1
+            && let Some(iid) = self.interaction.selected_island
+        {
             let face_count = self
                 .engine
                 .document()
@@ -1244,7 +1359,7 @@ impl AppController {
                 .map_or(0, |i| i.faces.len());
             self.status_message = format!("Teil #{} ausgewählt ({face_count} Flächen)", iid + 1);
         } else {
-            self.status_message = "Auswahl aufgehoben".to_string();
+            self.status_message = format!("{count} Inseln ausgewählt");
         }
     }
 
@@ -1302,7 +1417,7 @@ impl AppController {
                 }
             }
             ToolMode::Navigate | ToolMode::MoveRotateIsland | ToolMode::KnifeCut => {
-                self.select_island_from_hover();
+                self.select_island_from_hover_ex(ctrl_held || shift_held);
             }
         }
     }
@@ -1354,7 +1469,10 @@ impl AppController {
                 }
             }
             ToolMode::Navigate | ToolMode::MoveRotateIsland | ToolMode::KnifeCut => {
-                self.select_island_from_hover();
+                // Clicking directly on a green rotation handle keeps the current selection intact.
+                if self.interaction.hovered_rotate_handle.is_none() {
+                    self.select_island_from_hover_ex(ctrl_held || shift_held);
+                }
             }
         }
     }
@@ -1432,7 +1550,7 @@ impl AppController {
                     .as_ref()
                     .map_or(0, |p| p.islands.len());
                 self.clamp_selected_island();
-                self.interaction.selected_island = None;
+                self.set_single_selected_island(None);
                 self.clear_hover();
                 let added = after_islands.saturating_sub(before_islands);
                 if added > 0 {
@@ -1506,9 +1624,83 @@ impl AppController {
         !fits_normal && !fits_rotated
     }
 
+    /// Starts a 2D marquee rectangle selection for multi-selecting islands on empty background.
+    pub fn begin_island_marquee(&mut self, start_px: Vec2) {
+        self.island_marquee_start_px = Some(start_px);
+        self.interaction.island_marquee_rect_2d =
+            Some(Rect2::new(start_px.x, start_px.y, 0.0, 0.0));
+    }
+
+    /// Updates the live 2D island marquee rectangle while dragging.
+    pub fn update_island_marquee(&mut self, current_px: Vec2) {
+        let Some(start) = self.island_marquee_start_px else {
+            return;
+        };
+        let min_x = start.x.min(current_px.x);
+        let min_y = start.y.min(current_px.y);
+        let w = (current_px.x - start.x).abs();
+        let h = (current_px.y - start.y).abs();
+        self.interaction.island_marquee_rect_2d = Some(Rect2::new(min_x, min_y, w, h));
+    }
+
+    /// Finalizes the 2D island marquee drag and selects all islands intersecting the rectangle.
+    pub fn commit_island_marquee(&mut self, vp_2d: Rect2, additive: bool) {
+        self.island_marquee_start_px = None;
+        let Some(rect) = self.interaction.island_marquee_rect_2d.take() else {
+            return;
+        };
+        if rect.width < 3.0 && rect.height < 3.0 {
+            return;
+        }
+        let Some(pat) = self.engine.document().pattern.as_ref() else {
+            return;
+        };
+        let picked = pick_2d_islands_in_rect(
+            pat,
+            &self.camera_2d,
+            vp_2d,
+            rect,
+            &self.interaction.live_island_overrides,
+        );
+        if !additive {
+            self.interaction.selected_islands.clear();
+            self.interaction.selected_island = None;
+        }
+        for iid in picked {
+            self.interaction.selected_islands.insert(iid);
+        }
+        if self
+            .interaction
+            .selected_island
+            .is_none_or(|id| !self.interaction.selected_islands.contains(&id))
+        {
+            self.interaction.selected_island =
+                self.interaction.selected_islands.iter().next().copied();
+        }
+        let count = self.interaction.selected_islands.len();
+        self.status_message = if count == 0 {
+            "Keine Inseln im Auswahlrahmen".to_string()
+        } else if count == 1
+            && let Some(iid) = self.interaction.selected_island
+        {
+            format!("Teil #{} ausgewählt", iid + 1)
+        } else {
+            format!("{count} Inseln ausgewählt")
+        };
+    }
+
+    pub fn cancel_island_marquee(&mut self) {
+        self.island_marquee_start_px = None;
+        self.interaction.island_marquee_rect_2d = None;
+    }
+
     /// Attempts to begin an interactive 2D island move or rotate drag at `cursor_px`.
     ///
-    /// Returns `true` if an island was grabbed (otherwise caller may pan the 2D camera).
+    /// First checks if the cursor grabbed any selected island's green rotation handle;
+    /// otherwise checks if an island was grabbed (dragging all selected islands together
+    /// when the grabbed island is already part of a multi-selection).
+    ///
+    /// Returns `true` if a handle or island was grabbed (otherwise caller may start marquee selection or pan).
     pub fn begin_island_drag(
         &mut self,
         cursor_px: Vec2,
@@ -1518,30 +1710,77 @@ impl AppController {
         let Some(pat) = self.engine.document().pattern.as_ref() else {
             return false;
         };
-        let picked = pick_2d_face_and_island(pat, &self.camera_2d, vp_2d, cursor_px, None)
-            .map(|(iid, _)| iid)
-            .or_else(|| {
-                pick_2d_edge(pat, &self.camera_2d, vp_2d, cursor_px, 6.0, None)
-                    .map(|(iid, _)| iid)
-            });
-        let Some(island_id) = picked else {
-            return false;
-        };
-        let Some(island) = pat.islands.iter().find(|i| i.id == island_id) else {
-            return false;
+
+        let existing_selection = self.interaction.all_selected_islands();
+        let grabbed_handle = pick_2d_rotation_handle(
+            pat,
+            &existing_selection,
+            &self.camera_2d,
+            vp_2d,
+            cursor_px,
+            11.0,
+            &[],
+        );
+
+        let (drag_ids, effective_rotating): (Vec<usize>, bool) = if let Some(hid) = grabbed_handle
+        {
+            // Grabbed the green rotation handle! Rotate all selected islands together (or this island).
+            let ids = if existing_selection.len() > 1 {
+                existing_selection
+            } else {
+                vec![hid]
+            };
+            (ids, true)
+        } else {
+            let picked = pick_2d_face_and_island(pat, &self.camera_2d, vp_2d, cursor_px, None)
+                .map(|(iid, _)| iid)
+                .or_else(|| {
+                    pick_2d_edge(pat, &self.camera_2d, vp_2d, cursor_px, 6.0, None)
+                        .map(|(iid, _)| iid)
+                });
+            let Some(island_id) = picked else {
+                return false;
+            };
+            if self.interaction.is_island_selected(island_id) && existing_selection.len() > 1 {
+                self.interaction.selected_island = Some(island_id);
+                (existing_selection, rotating)
+            } else {
+                self.interaction.selected_island = Some(island_id);
+                self.interaction.selected_islands.clear();
+                self.interaction.selected_islands.insert(island_id);
+                (vec![island_id], rotating)
+            }
         };
 
+        let mut initial_transforms: Vec<(usize, Transform2D)> =
+            Vec::with_capacity(drag_ids.len());
+        let mut group_bbox = foldcraft_math::BBox2::empty();
+        for &iid in &drag_ids {
+            if let Some(island) = pat.islands.iter().find(|i| i.id == iid) {
+                let bb = island.sheet_bbox();
+                if bb.is_valid() {
+                    group_bbox.expand_point(bb.min);
+                    group_bbox.expand_point(bb.max);
+                }
+                initial_transforms.push((iid, island.transform));
+            }
+        }
+        if initial_transforms.is_empty() || !group_bbox.is_valid() {
+            return false;
+        }
+
         let cursor_mm = self.camera_2d.screen_to_mm(cursor_px, vp_2d);
-        let pivot_mm = island.sheet_bbox().center();
+        let pivot_mm = group_bbox.center();
         let rel = cursor_mm - pivot_mm;
         let start_angle_rad = rel.y.atan2(rel.x);
 
-        self.interaction.selected_island = Some(island_id);
-        self.interaction.live_island_override = Some((island_id, island.transform));
+        self.interaction.live_island_override = initial_transforms.first().copied();
+        self.interaction
+            .live_island_overrides
+            .clone_from(&initial_transforms);
         self.active_drag = Some(IslandDragSession {
-            island_id,
-            start_transform: island.transform,
-            rotating,
+            islands: initial_transforms,
+            rotating: effective_rotating,
             pivot_mm,
             start_angle_rad,
             start_cursor_mm: cursor_mm,
@@ -1549,55 +1788,86 @@ impl AppController {
         true
     }
 
-    /// Updates the live preview transform while dragging or rotating an island.
+    /// Updates the live preview transform(s) while dragging or rotating island(s).
     pub fn update_island_drag(&mut self, cursor_px: Vec2, vp_2d: Rect2) {
-        let Some(session) = self.active_drag else {
+        self.update_island_drag_ex(cursor_px, vp_2d, false);
+    }
+
+    /// Updates the live preview transform(s) while dragging or rotating, optionally snapping rotation to 15° steps.
+    pub fn update_island_drag_ex(&mut self, cursor_px: Vec2, vp_2d: Rect2, snap_15_deg: bool) {
+        let Some(session) = self.active_drag.as_ref() else {
             return;
         };
         let cursor_mm = self.camera_2d.screen_to_mm(cursor_px, vp_2d);
-        let mut next = session.start_transform;
+        let mut updated = Vec::with_capacity(session.islands.len());
 
         if session.rotating {
             let rel = cursor_mm - session.pivot_mm;
-            if rel.length() > 1.0 {
-                let current_angle = rel.y.atan2(rel.x);
-                let delta_rad = current_angle - session.start_angle_rad;
-                // Rotate around pivot_mm so the island spins cleanly in place.
-                next.rotation_rad = session.start_transform.rotation_rad + delta_rad;
-                let offset = session.start_transform.translation - session.pivot_mm;
+            let delta_rad = if rel.length() > 1.0 {
+                let raw = rel.y.atan2(rel.x) - session.start_angle_rad;
+                if snap_15_deg {
+                    let step = std::f64::consts::FRAC_PI_6 * 0.5; // 15°
+                    (raw / step).round() * step
+                } else {
+                    raw
+                }
+            } else {
+                0.0
+            };
+            for &(iid, start_tr) in &session.islands {
+                let mut next = start_tr;
+                next.rotation_rad = start_tr.rotation_rad + delta_rad;
+                let offset = start_tr.translation - session.pivot_mm;
                 next.translation = session.pivot_mm + offset.rotate(delta_rad);
+                updated.push((iid, next));
             }
         } else {
             let delta_mm = cursor_mm - session.start_cursor_mm;
-            next.translation = session.start_transform.translation + delta_mm;
+            for &(iid, start_tr) in &session.islands {
+                let mut next = start_tr;
+                next.translation = start_tr.translation + delta_mm;
+                updated.push((iid, next));
+            }
         }
 
-        self.interaction.live_island_override = Some((session.island_id, next));
+        self.interaction.live_island_override = updated.first().copied();
+        self.interaction.live_island_overrides = updated;
     }
 
-    /// Commits the finished island drag as a single atomic Undo/Redo command.
+    /// Commits the finished island (single or group) drag as one atomic Undo/Redo command.
     pub fn commit_island_drag(&mut self) {
         let Some(session) = self.active_drag.take() else {
             return;
         };
-        let Some((island_id, final_transform)) = self.interaction.live_island_override.take()
-        else {
-            return;
-        };
-        if final_transform == session.start_transform {
+        self.interaction.live_island_override = None;
+        let final_transforms = std::mem::take(&mut self.interaction.live_island_overrides);
+        if final_transforms.is_empty() || final_transforms == session.islands {
             return;
         }
-        match self.engine.execute(Command::SetIslandTransform {
-            island_id,
-            transform: final_transform,
-        }) {
+
+        let count = final_transforms.len();
+        let first_id = final_transforms[0].0;
+        let cmd = if count == 1 {
+            Command::SetIslandTransform {
+                island_id: final_transforms[0].0,
+                transform: final_transforms[0].1,
+            }
+        } else {
+            Command::SetIslandTransforms(final_transforms)
+        };
+
+        match self.engine.execute(cmd) {
             Ok(()) => {
                 let action = if session.rotating {
                     "gedreht"
                 } else {
                     "verschoben"
                 };
-                self.status_message = format!("Insel #{} {action}", island_id + 1);
+                self.status_message = if count == 1 {
+                    format!("Insel #{} {action}", first_id + 1)
+                } else {
+                    format!("{count} Inseln {action}")
+                };
             }
             Err(err) => {
                 self.status_message = format!("Transformation fehlgeschlagen: {err}");
@@ -1608,7 +1878,9 @@ impl AppController {
     pub fn cancel_island_drag(&mut self) {
         self.active_drag = None;
         self.interaction.live_island_override = None;
+        self.interaction.live_island_overrides.clear();
         self.cancel_flap_marquee();
+        self.cancel_island_marquee();
         self.cancel_knife_cut();
     }
 
@@ -1710,10 +1982,12 @@ impl AppController {
     fn clamp_selected_island(&mut self) {
         let pat = self.engine.document().pattern.as_ref();
         let count = pat.map_or(0, |p| p.islands.len());
+        self.interaction.selected_islands.retain(|&id| id < count);
         if let Some(sel) = self.interaction.selected_island
             && sel >= count
         {
-            self.interaction.selected_island = None;
+            self.interaction.selected_island =
+                self.interaction.selected_islands.iter().next().copied();
         }
         if let Some(p) = pat {
             self.interaction

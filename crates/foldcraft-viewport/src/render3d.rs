@@ -375,15 +375,17 @@ fn project_mesh(
         (ProjectedMeshVerts::Shared(unsplit), None)
     };
 
-    // Collect 3D face IDs belonging to the currently selected island for synchronized 3D↔2D highlighting.
+    // Collect 3D face IDs belonging to all currently selected islands for synchronized 3D↔2D highlighting.
     let face_count = mesh.faces().len();
     let mut selected_face_mask = vec![false; face_count];
-    if let (Some(pat), Some(sel)) = (pattern, interaction.selected_island)
-        && let Some(island) = pat.islands.iter().find(|i| i.id == sel)
-    {
-        for f in &island.faces {
-            if f.face_id < face_count {
-                selected_face_mask[f.face_id] = true;
+    if let Some(pat) = pattern {
+        for sel in interaction.all_selected_islands() {
+            if let Some(island) = pat.islands.iter().find(|i| i.id == sel) {
+                for f in &island.faces {
+                    if f.face_id < face_count {
+                        selected_face_mask[f.face_id] = true;
+                    }
+                }
             }
         }
     }
