@@ -603,5 +603,46 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn knife_tool_preview_and_one_click_bisect_split_oversized_island() {
+        let mut ctrl = AppController::default();
+        ctrl.load_sample(crate::SampleModel::Cube);
+        ctrl.apply_target_height_mm(300.0);
+
+        let vp_3d = Rect2::new(0.0, 0.0, 600.0, 600.0);
+        let vp_2d = Rect2::new(600.0, 0.0, 600.0, 600.0);
+        let _ = ctrl.build_scenes(vp_3d, vp_2d);
+
+        // 300mm cube net is way larger than a single A4 page
+        assert!(ctrl.is_island_oversized_for_page(0));
+
+        // 1. Live KnifeCut drag preview with 15° snap renders dashed preview line in Scene2D
+        ctrl.set_tool(crate::ToolMode::KnifeCut);
+        ctrl.begin_knife_cut(foldcraft_math::Vec2::new(700.0, 200.0));
+        ctrl.update_knife_cut(foldcraft_math::Vec2::new(820.0, 206.0), true);
+        let (_, scene_2d) = ctrl.build_scenes(vp_3d, vp_2d);
+        assert!(
+            scene_2d
+                .highlight_lines
+                .iter()
+                .any(|l| l.color == crate::palette::ACTION_CUT_PREVIEW
+                    && l.style == crate::LineStyle::Dashed),
+            "active knife drag must render dashed crimson preview cut line"
+        );
+        ctrl.cancel_knife_cut();
+        assert!(!ctrl.is_dragging_knife());
+
+        // 2. 1-click vertical bisect splits selected oversized island cleanly
+        let before = ctrl.document().pattern.as_ref().expect("pat").islands.len();
+        ctrl.interaction.selected_island = Some(0);
+        ctrl.split_selected_island_bisect(true);
+        let after = ctrl.document().pattern.as_ref().expect("pat").islands.len();
+        assert!(
+            after > before,
+            "1-click vertical bisect should split oversized island (before={before}, after={after})"
+        );
+    }
 }
+
 

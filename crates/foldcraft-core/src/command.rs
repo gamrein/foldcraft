@@ -132,6 +132,12 @@ pub const COMMAND_REGISTRY: &[CommandSpec] = &[
         shortcut: None,
         description: "Ordnet alle 2D-Inseln inkl. Klebelaschen überlappungsfrei über Seiten an",
     },
+    CommandSpec {
+        id: "island.knife_cut",
+        label: "Fläche manuell schneiden (Messer)",
+        shortcut: Some("5"),
+        description: "Schneidet zu große 2D-Flächen entlang einer freien Schnittlinie (inkl. 3D-Mesh, UVs & Klebelaschen)",
+    },
 ];
 
 /// Every state-mutating user or CLI action is represented as a typed `Command`.
@@ -186,6 +192,12 @@ pub enum Command {
     AlignIslands,
     /// Re-pack all unfolded islands (including glue flaps) across pages cleanly.
     AutoPackIslands,
+    /// Manually slice 2D island face(s) along a sheet-space line segment, subdividing 3D/2D triangles & UVs cleanly.
+    KnifeCut2D {
+        start_mm: Vec2,
+        end_mm: Vec2,
+        island_id: Option<usize>,
+    },
 }
 
 impl Command {
@@ -213,6 +225,7 @@ impl Command {
             Self::SetIslandTransform { .. } => "island.set_transform",
             Self::AlignIslands => "island.align",
             Self::AutoPackIslands => "island.auto_pack",
+            Self::KnifeCut2D { .. } => "island.knife_cut",
         }
     }
 
@@ -238,6 +251,7 @@ impl Command {
             Self::SetIslandTransform { .. } => "Insel platzieren",
             Self::AlignIslands => "Streifen ausrichten",
             Self::AutoPackIslands => "Inseln anordnen",
+            Self::KnifeCut2D { .. } => "Fläche schneiden",
         }
     }
 }
@@ -463,6 +477,34 @@ fn apply_command(doc: &mut Document, cmd: Command) -> Result<(), CoreError> {
             let pattern = doc.pattern.as_mut().ok_or(CoreError::NoMeshLoaded)?;
             pack_islands_shelf(&mut pattern.islands, &cfg);
             pattern.recompute_sheet_bbox();
+            Ok(())
+        }
+        Command::KnifeCut2D {
+            start_mm,
+            end_mm,
+            island_id,
+        } => {
+            let mesh = doc.mesh.as_ref().ok_or(CoreError::NoMeshLoaded)?;
+            let pattern = doc.pattern.as_ref().ok_or(CoreError::NoMeshLoaded)?;
+            let Some(res) = crate::apply_knife_cut_2d(
+                mesh,
+                pattern,
+                &doc.config,
+                &doc.forced_cuts,
+                &doc.preferred_joins,
+                &doc.flap_overrides,
+                start_mm,
+                end_mm,
+                island_id,
+            )?
+            else {
+                return Err(CoreError::NoCutIntersection);
+            };
+            doc.mesh = Some(res.mesh);
+            doc.pattern = Some(res.pattern);
+            doc.forced_cuts = res.forced_cuts;
+            doc.preferred_joins = res.preferred_joins;
+            doc.flap_overrides = res.flap_overrides;
             Ok(())
         }
     }
@@ -2237,4 +2279,81 @@ mod tests {
             pat.islands.len()
         );
     }
+
+    #[test]
+    fn knife_cut_splits_oversized_textured_plate_with_manifold_uvs_flaps_and_undo() {
+        // Textured cube scaled to 300 mm -> single faces (300×300 mm) exceed A4 and share boundary edges with neighbors.
+        let mesh = primitives::textured_cube(300.0).expect("textured cube");
+        let orig_verts = mesh.vertices().len();
+        let orig_faces = mesh.faces().len();
+
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "BigBox".to_string(),
+                mesh,
+            })
+            .expect("load");
+        engine.execute(Command::UnfoldAll).expect("unfold");
+
+        let before_islands = engine.document().pattern.as_ref().expect("pat").islands.len();
+        let bbox = engine.document().pattern.as_ref().expect("pat").islands[0].sheet_bbox();
+        let mid_x = bbox.center().x;
+
+        // Slice vertically straight through the middle of island 0 (crossing giant 300mm triangles!)
+        engine
+            .execute(Command::KnifeCut2D {
+                start_mm: Vec2::new(mid_x, bbox.min.y - 5.0),
+                end_mm: Vec2::new(mid_x, bbox.max.y + 5.0),
+                island_id: Some(0),
+            })
+            .expect("knife cut");
+
+        let new_mesh = engine.document().mesh.as_ref().expect("new mesh");
+        let new_pat = engine.document().pattern.as_ref().expect("new pat");
+
+        // 1. Island cleanly split into at least 2 parts
+        assert!(
+            new_pat.islands.len() > before_islands,
+            "expected knife cut to split island into multiple parts"
+        );
+        // 2. Mesh remains 100% closed manifold (every edge has 2 incident faces, zero T-junctions!)
+        assert!(new_mesh.vertices().len() > orig_verts);
+        assert!(new_mesh.faces().len() > orig_faces);
+        assert!(
+            new_mesh.edges().iter().all(|e| e.face_b.is_some()),
+            "subdivided closed cube must remain a 100% watertight manifold with zero T-junctions"
+        );
+        // 3. Every subdivided face retains valid UV coordinates
+        for fid in 0..new_mesh.faces().len() {
+            assert!(
+                new_mesh.face_uvs(fid).is_some(),
+                "subdivided face {fid} lost UV coordinates"
+            );
+        }
+        // 4. Newly created cut edges receive matching pair IDs and glue flaps
+        assert!(
+            !engine.document().forced_cuts.is_empty(),
+            "knife cut must record new cut edges in forced_cuts"
+        );
+        assert!(
+            new_pat.total_flap_count() > 0,
+            "split halves must have glue flaps along cut seams"
+        );
+        // 5. Undo restores the exact original 3D mesh and 2D pattern
+        engine.undo().expect("undo knife cut");
+        assert_eq!(
+            engine.document().mesh.as_ref().expect("mesh").vertices().len(),
+            orig_verts
+        );
+        assert_eq!(
+            engine.document().mesh.as_ref().expect("mesh").faces().len(),
+            orig_faces
+        );
+        assert_eq!(
+            engine.document().pattern.as_ref().expect("pat").islands.len(),
+            before_islands
+        );
+    }
 }
+

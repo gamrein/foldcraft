@@ -377,6 +377,9 @@ impl FoldCraftApp {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Num4)) {
                 self.ctrl.set_tool(ToolMode::EditFlaps);
             }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Num5)) {
+                self.ctrl.set_tool(ToolMode::KnifeCut);
+            }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Q)) {
                 self.ctrl.rotate_selected_island_deg(-15.0);
             }
@@ -402,6 +405,8 @@ impl FoldCraftApp {
                     self.ctrl.cancel_island_drag();
                 } else if self.ctrl.is_dragging_flap_marquee() {
                     self.ctrl.cancel_flap_marquee();
+                } else if self.ctrl.is_dragging_knife() {
+                    self.ctrl.cancel_knife_cut();
                 } else if !self.ctrl.interaction.selected_flap_edges.is_empty() {
                     self.ctrl.clear_flap_selection();
                 } else if self.ctrl.interaction.tool != ToolMode::Navigate {
@@ -639,6 +644,7 @@ impl FoldCraftApp {
                 (ToolMode::CutJoin, Icon::CutJoin, "Cut/Join"),
                 (ToolMode::MoveRotateIsland, Icon::MoveIsland, "Insel"),
                 (ToolMode::EditFlaps, Icon::EditFlaps, "Laschen"),
+                (ToolMode::KnifeCut, Icon::Knife, "Messer"),
             ] {
                 if icon_selectable(ui, icon, short_label, active_tool == tool, tool.hint())
                     .clicked()
@@ -881,11 +887,42 @@ impl FoldCraftApp {
                 .as_ref()
                 .and_then(|p| p.islands.iter().find(|i| i.id == sel_id))
                 .map_or(0.0, |i| i.transform.rotation_rad.to_degrees());
+            let oversized = self.ctrl.is_island_oversized_for_page(sel_id);
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.strong(format!("Insel #{}", sel_id + 1));
                 ui.weak(format!("{rot_deg:.0}°"));
+                if oversized {
+                    ui.colored_label(
+                        to_color32(palette::OVERLAP_WARNING),
+                        "Größer als Seite",
+                    )
+                    .on_hover_text(
+                        "Diese Fläche ist größer als der druckbare Seitenbereich — mit 'Teilen' oder dem Messer-Werkzeug (5) zuschneiden",
+                    );
+                }
+                ui.separator();
+                if icon_button(
+                    ui,
+                    Icon::Knife,
+                    Some("│ Teilen"),
+                    true,
+                    "Ausgewählte Insel senkrecht durch die Mitte schneiden (inkl. neuer Klebelaschen)",
+                )
+                .clicked()
+                {
+                    self.ctrl.split_selected_island_bisect(true);
+                }
+                if ui
+                    .button("─ Teilen")
+                    .on_hover_text(
+                        "Ausgewählte Insel waagerecht durch die Mitte schneiden (inkl. neuer Klebelaschen)",
+                    )
+                    .clicked()
+                {
+                    self.ctrl.split_selected_island_bisect(false);
+                }
                 ui.separator();
                 if icon_button(ui, Icon::RotateLeft, Some("-90°"), true, "Um 90° links drehen")
                     .clicked()
@@ -1831,6 +1868,32 @@ impl FoldCraftApp {
                     .camera_2d
                     .pan(Vec2::new(f64::from(d.x), f64::from(d.y)));
             }
+        } else if self.ctrl.interaction.tool == ToolMode::KnifeCut {
+            if response.drag_started_by(PointerButton::Primary)
+                && let Some(start_cursor) = press_origin
+            {
+                self.ctrl.begin_knife_cut(start_cursor);
+            }
+            if self.ctrl.is_dragging_knife() {
+                if response.clicked_by(PointerButton::Secondary) {
+                    self.ctrl.cancel_knife_cut();
+                } else {
+                    if let Some(cursor) = pointer_pos {
+                        self.ctrl.update_knife_cut(cursor, shift_held);
+                    }
+                    if response.drag_stopped() {
+                        self.ctrl.commit_knife_cut(vp);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            } else if response.dragged_by(PointerButton::Secondary)
+                || response.dragged_by(PointerButton::Middle)
+            {
+                let d = response.drag_delta();
+                self.ctrl
+                    .camera_2d
+                    .pan(Vec2::new(f64::from(d.x), f64::from(d.y)));
+            }
         } else if response.dragged() {
             let d = response.drag_delta();
             self.ctrl
@@ -1853,6 +1916,7 @@ impl FoldCraftApp {
             }
             if !self.ctrl.is_dragging_island()
                 && !self.ctrl.is_dragging_flap_marquee()
+                && !self.ctrl.is_dragging_knife()
                 && let Some(p) = hover_pos
             {
                 self.ctrl
@@ -1883,8 +1947,10 @@ impl FoldCraftApp {
                 ui.ctx()
                     .output_mut(|o| o.cursor_icon = egui::CursorIcon::Grab);
             }
-        } else if self.ctrl.interaction.tool == ToolMode::EditFlaps
-            && self.ctrl.is_dragging_flap_marquee()
+        } else if (self.ctrl.interaction.tool == ToolMode::EditFlaps
+            && self.ctrl.is_dragging_flap_marquee())
+            || (self.ctrl.interaction.tool == ToolMode::KnifeCut
+                && (response.hovered() || self.ctrl.is_dragging_knife()))
         {
             ui.ctx()
                 .output_mut(|o| o.cursor_icon = egui::CursorIcon::Crosshair);
@@ -1916,6 +1982,7 @@ impl FoldCraftApp {
         if response.hovered()
             && !self.ctrl.is_dragging_island()
             && !self.ctrl.is_dragging_flap_marquee()
+            && !self.ctrl.is_dragging_knife()
             && let Some(summary) = self.format_hover_summary()
         {
             paint_hover_pill(&clipped, rect, &summary, self.ctrl.theme == UiTheme::Dark);
@@ -1948,7 +2015,14 @@ impl FoldCraftApp {
                             ("Ctrl+E", "1:1 Millimeter-SVG exportieren"),
                             ("Ctrl+U", "Modell neu abwickeln"),
                             ("Ctrl+Z / Ctrl+Y", "Rückgängig / Wiederholen"),
-                            ("1 / 2 / 3 / 4", "Werkzeug: Navigieren / Cut-Join / Insel / Laschen"),
+                            (
+                                "1 / 2 / 3 / 4 / 5",
+                                "Werkzeug: Navigieren / Cut-Join / Insel / Laschen / Messer",
+                            ),
+                            (
+                                "Messer (Modus 5)",
+                                "In 2D Schnittlinie über zu große Fläche ziehen (Shift = 15°-Raster)",
+                            ),
                             ("Shift+Klick (Modus 2)", "Komplette Kanten-Schleife (Loop) trennen / verbinden"),
                             ("Shift+Klick (Modus 4)", "Ganze Naht-Kette (alle Laschen dazwischen) umschalten"),
                             ("Ctrl+Klick / 2D-Rahmen (Modus 4)", "Mehrere Klebelaschen auswählen (+Shift = hinzufügen)"),
@@ -2067,6 +2141,7 @@ impl eframe::App for FoldCraftApp {
             && !hovered_2d
             && !self.ctrl.is_dragging_island()
             && !self.ctrl.is_dragging_flap_marquee()
+            && !self.ctrl.is_dragging_knife()
             && (self.ctrl.interaction.hovered_edge.is_some()
                 || self.ctrl.interaction.hovered_face.is_some()
                 || self.ctrl.interaction.hovered_island.is_some())

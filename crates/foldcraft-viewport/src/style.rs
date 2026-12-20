@@ -17,14 +17,17 @@ pub enum ToolMode {
     MoveRotateIsland,
     /// Click any cut edge in 3D or 2D to cycle its glue flap (Side A / Side B / Off).
     EditFlaps,
+    /// Drag a free straight cut line across oversized 2D island(s) to slice faces cleanly.
+    KnifeCut,
 }
 
 impl ToolMode {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Navigate,
         Self::CutJoin,
         Self::MoveRotateIsland,
         Self::EditFlaps,
+        Self::KnifeCut,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -33,6 +36,7 @@ impl ToolMode {
             Self::CutJoin => "Cut / Join (2)",
             Self::MoveRotateIsland => "Insel bewegen (3)",
             Self::EditFlaps => "Klebelaschen (4)",
+            Self::KnifeCut => "Messer / Teilen (5)",
         }
     }
 
@@ -45,6 +49,9 @@ impl ToolMode {
             Self::MoveRotateIsland => "2D: Links-Drag auf Insel = Verschieben · Shift+Drag / Rechts-Drag = Drehen · Q/E = ±15°",
             Self::EditFlaps => {
                 "Klick=Lasche wechseln · Ctrl+Klick / 2D-Rahmen=Mehrfachauswahl · Space=Auswahl wechseln · Shift+Klick=Naht-Kette · Rechts=Pan"
+            }
+            Self::KnifeCut => {
+                "2D: Linie über zu große Fläche ziehen zum Schneiden · Shift = 15°-Raster (0°/45°/90°) · Rechts-Drag = Pan · Esc = Abbrechen"
             }
         }
     }
@@ -66,6 +73,8 @@ pub struct InteractionState {
     pub selected_flap_edges: BTreeSet<usize>,
     /// Active 2D screen-space marquee box while drag-selecting multiple flaps.
     pub marquee_rect_2d: Option<Rect2>,
+    /// Active 2D screen-space knife cut preview line `(start_px, end_px)` while dragging.
+    pub knife_line_2d: Option<(Vec2, Vec2)>,
     /// Temporary transform override while interactively dragging/rotating an island.
     pub live_island_override: Option<(usize, Transform2D)>,
 }

@@ -22,6 +22,7 @@ pub enum Icon {
     CutJoin,
     MoveIsland,
     EditFlaps,
+    Knife,
     FitView,
     Sun,
     Moon,
@@ -175,6 +176,23 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line_segment([p(0.18, 0.74), p(0.32, 0.28)], stroke);
             painter.line_segment([p(0.32, 0.28), p(0.68, 0.28)], stroke);
             painter.line_segment([p(0.68, 0.28), p(0.82, 0.74)], stroke);
+        }
+        Icon::Knife => {
+            // Craft knife / scalpel blade cutting across a dotted cut line
+            let pts = [
+                p(0.14, 0.86),
+                p(0.36, 0.50),
+                p(0.74, 0.12),
+                p(0.88, 0.26),
+                p(0.50, 0.64),
+                p(0.14, 0.86),
+            ];
+            for seg in pts.windows(2) {
+                painter.line_segment([seg[0], seg[1]], stroke);
+            }
+            // Handle-blade seam + short cut line
+            painter.line_segment([p(0.46, 0.40), p(0.60, 0.54)], thin);
+            painter.line_segment([p(0.64, 0.86), p(0.88, 0.86)], thin);
         }
         Icon::FitView => {
             // 4 corner framing brackets

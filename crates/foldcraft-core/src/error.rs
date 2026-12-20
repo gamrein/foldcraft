@@ -13,6 +13,7 @@ pub enum CoreError {
     InvalidScale(f64),
     NothingToUndo,
     NothingToRedo,
+    NoCutIntersection,
 }
 
 impl fmt::Display for CoreError {
@@ -49,6 +50,7 @@ impl fmt::Display for CoreError {
             Self::InvalidScale(s) => write!(f, "invalid scale value: {s} (must be finite and > 0)"),
             Self::NothingToUndo => write!(f, "nothing to undo"),
             Self::NothingToRedo => write!(f, "nothing to redo"),
+            Self::NoCutIntersection => write!(f, "Schnittlinie hat keine Fläche getroffen"),
         }
     }
 }

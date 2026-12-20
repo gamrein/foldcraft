@@ -499,7 +499,9 @@ fn push_hovered_edge_highlights(
                     }
                 }
                 ToolMode::EditFlaps => palette::ACTION_CUT_PREVIEW,
-                ToolMode::Navigate | ToolMode::MoveRotateIsland => palette::HOVER_EDGE,
+                ToolMode::Navigate | ToolMode::MoveRotateIsland | ToolMode::KnifeCut => {
+                    palette::HOVER_EDGE
+                }
             };
             let p0 = camera.mm_to_screen(transform.apply(edge.p0), viewport);
             let p1 = camera.mm_to_screen(transform.apply(edge.p1), viewport);
@@ -560,7 +562,7 @@ fn push_hovered_edge_highlights(
                     );
                 }
             }
-            ToolMode::Navigate | ToolMode::MoveRotateIsland => {}
+            ToolMode::Navigate | ToolMode::MoveRotateIsland | ToolMode::KnifeCut => {}
         }
     }
 }
@@ -641,6 +643,7 @@ fn push_cross_marker_2d(lines: &mut Vec<DrawLine>, center: Vec2, radius_px: f64,
 
 /// Renders multi-selected flap highlights, their edge-to-edge directional arrows, and the
 /// active 2D marquee selection box.
+#[allow(clippy::too_many_lines)]
 fn push_flap_arrows_and_selection(
     scene: &mut Scene2D,
     pattern: &UnfoldedPattern,
@@ -740,6 +743,43 @@ fn push_flap_arrows_and_selection(
             fill: Some(palette::MARQUEE_FILL),
             stroke: Some((palette::FLAP_SELECTED, 1.8, LineStyle::Dashed)),
         });
+    }
+
+    if let Some((start_px, end_px)) = interaction.knife_line_2d {
+        scene.highlight_lines.push(DrawLine {
+            p0: start_px,
+            p1: end_px,
+            color: palette::ACTION_CUT_PREVIEW,
+            width_px: 2.5,
+            style: LineStyle::Dashed,
+        });
+        push_cross_marker_2d(
+            &mut scene.highlight_lines,
+            start_px,
+            5.0,
+            palette::ACTION_CUT_PREVIEW,
+        );
+        push_cross_marker_2d(
+            &mut scene.highlight_lines,
+            end_px,
+            5.0,
+            palette::ACTION_CUT_PREVIEW,
+        );
+        let start_mm = camera.screen_to_mm(start_px, viewport);
+        let end_mm = camera.screen_to_mm(end_px, viewport);
+        let delta_mm = end_mm - start_mm;
+        let len_mm = delta_mm.length();
+        if len_mm >= 1.0 {
+            let deg = delta_mm.y.atan2(delta_mm.x).to_degrees();
+            let norm_deg = ((deg + 180.0).rem_euclid(180.0)).round();
+            scene.island_labels.push(DrawLabel {
+                pos: Vec2::new(end_px.x + 12.0, end_px.y - 12.0),
+                text: format!("{len_mm:.0} mm · {norm_deg:.0}°"),
+                color: palette::ACTION_CUT_PREVIEW,
+                size_px: 11.5,
+                centered: false,
+            });
+        }
     }
 }
 

@@ -65,6 +65,14 @@ impl Vec2 {
     }
 
     #[inline]
+    pub fn lerp(self, other: Self, t: f64) -> Self {
+        Self::new(
+            self.x + (other.x - self.x) * t,
+            self.y + (other.y - self.y) * t,
+        )
+    }
+
+    #[inline]
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite()
     }
@@ -193,6 +201,15 @@ impl Vec3 {
             self.x.max(other.x),
             self.y.max(other.y),
             self.z.max(other.z),
+        )
+    }
+
+    #[inline]
+    pub fn lerp(self, other: Self, t: f64) -> Self {
+        Self::new(
+            self.x + (other.x - self.x) * t,
+            self.y + (other.y - self.y) * t,
+            self.z + (other.z - self.z) * t,
         )
     }
 

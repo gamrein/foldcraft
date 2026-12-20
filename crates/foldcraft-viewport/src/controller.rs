@@ -102,6 +102,7 @@ pub struct AppController {
     needs_fit_2d: bool,
     active_drag: Option<IslandDragSession>,
     marquee_start_px: Option<Vec2>,
+    knife_start_px: Option<Vec2>,
     split_verts_cache: Option<(SplitCacheKey, Vec<[foldcraft_math::Vec3; 3]>)>,
 }
 
@@ -135,6 +136,7 @@ impl Default for AppController {
             needs_fit_2d: true,
             active_drag: None,
             marquee_start_px: None,
+            knife_start_px: None,
             split_verts_cache: None,
         };
         ctrl.load_sample(SampleModel::Icosahedron);
@@ -159,6 +161,10 @@ impl AppController {
 
     pub fn is_dragging_flap_marquee(&self) -> bool {
         self.marquee_start_px.is_some()
+    }
+
+    pub fn is_dragging_knife(&self) -> bool {
+        self.knife_start_px.is_some()
     }
 
     /// Loads one of the built-in procedural 3D models and unfolds it immediately.
@@ -1295,7 +1301,7 @@ impl AppController {
                     self.clear_flap_selection();
                 }
             }
-            ToolMode::Navigate | ToolMode::MoveRotateIsland => {
+            ToolMode::Navigate | ToolMode::MoveRotateIsland | ToolMode::KnifeCut => {
                 self.select_island_from_hover();
             }
         }
@@ -1347,10 +1353,157 @@ impl AppController {
                     self.clear_flap_selection();
                 }
             }
-            ToolMode::Navigate | ToolMode::MoveRotateIsland => {
+            ToolMode::Navigate | ToolMode::MoveRotateIsland | ToolMode::KnifeCut => {
                 self.select_island_from_hover();
             }
         }
+    }
+
+    /// Starts an interactive 2D knife-cut line drag at `start_px`.
+    pub fn begin_knife_cut(&mut self, start_px: Vec2) {
+        self.knife_start_px = Some(start_px);
+        self.interaction.knife_line_2d = Some((start_px, start_px));
+    }
+
+    /// Updates the live 2D knife-cut line while dragging (`snap_15_deg` snaps to 15° steps: 0°/45°/90°).
+    pub fn update_knife_cut(&mut self, current_px: Vec2, snap_15_deg: bool) {
+        let Some(start) = self.knife_start_px else {
+            return;
+        };
+        let end = if snap_15_deg {
+            let delta = current_px - start;
+            let len = delta.length();
+            if len > 2.0 {
+                let step = std::f64::consts::FRAC_PI_6 * 0.5; // 15°
+                let snapped = (delta.y.atan2(delta.x) / step).round() * step;
+                start + Vec2::new(snapped.cos() * len, snapped.sin() * len)
+            } else {
+                current_px
+            }
+        } else {
+            current_px
+        };
+        self.interaction.knife_line_2d = Some((start, end));
+    }
+
+    /// Commits the finished 2D knife-cut drag, subdividing crossed 2D/3D faces cleanly in one Undo step.
+    pub fn commit_knife_cut(&mut self, vp_2d: Rect2) {
+        self.knife_start_px = None;
+        let Some((start_px, end_px)) = self.interaction.knife_line_2d.take() else {
+            return;
+        };
+        if (end_px - start_px).length() < 6.0 {
+            return;
+        }
+        let start_mm = self.camera_2d.screen_to_mm(start_px, vp_2d);
+        let end_mm = self.camera_2d.screen_to_mm(end_px, vp_2d);
+        self.execute_knife_cut_mm(start_mm, end_mm, None);
+    }
+
+    pub fn cancel_knife_cut(&mut self) {
+        self.knife_start_px = None;
+        self.interaction.knife_line_2d = None;
+    }
+
+    /// Executes a 2D/3D knife cut along `[start_mm, end_mm]` (optionally restricted to one island).
+    pub fn execute_knife_cut_mm(
+        &mut self,
+        start_mm: Vec2,
+        end_mm: Vec2,
+        island_id: Option<usize>,
+    ) {
+        self.cancel_island_drag();
+        let before_islands = self
+            .engine
+            .document()
+            .pattern
+            .as_ref()
+            .map_or(0, |p| p.islands.len());
+        match self.engine.execute(Command::KnifeCut2D {
+            start_mm,
+            end_mm,
+            island_id,
+        }) {
+            Ok(()) => {
+                let after_islands = self
+                    .engine
+                    .document()
+                    .pattern
+                    .as_ref()
+                    .map_or(0, |p| p.islands.len());
+                self.clamp_selected_island();
+                self.interaction.selected_island = None;
+                self.clear_hover();
+                let added = after_islands.saturating_sub(before_islands);
+                if added > 0 {
+                    self.status_message = format!(
+                        "Fläche manuell geschnitten (+{added} Teil(e) · jetzt {after_islands} Inseln)"
+                    );
+                } else {
+                    self.status_message = "Schnittlinie eingefügt".to_string();
+                }
+            }
+            Err(err) => {
+                self.status_message = format!("{err}");
+            }
+        }
+    }
+
+    /// Bisects the currently selected island cleanly through its exact center (vertically or horizontally).
+    pub fn split_selected_island_bisect(&mut self, vertical: bool) {
+        let Some(sel_id) = self.interaction.selected_island else {
+            self.status_message = "Keine Insel ausgewählt".to_string();
+            return;
+        };
+        let Some(bbox) = self
+            .engine
+            .document()
+            .pattern
+            .as_ref()
+            .and_then(|p| p.islands.iter().find(|i| i.id == sel_id))
+            .map(foldcraft_core::UnfoldedIsland::sheet_bbox)
+            .filter(|b| b.is_valid())
+        else {
+            return;
+        };
+        let center = bbox.center();
+        let pad = 2.0;
+        let (start_mm, end_mm) = if vertical {
+            (
+                Vec2::new(center.x, bbox.min.y - pad),
+                Vec2::new(center.x, bbox.max.y + pad),
+            )
+        } else {
+            (
+                Vec2::new(bbox.min.x - pad, center.y),
+                Vec2::new(bbox.max.x + pad, center.y),
+            )
+        };
+        self.execute_knife_cut_mm(start_mm, end_mm, Some(sel_id));
+    }
+
+    /// Returns `true` if `island_id` cannot fit inside the printable area of a single page
+    /// (even if rotated 90°).
+    pub fn is_island_oversized_for_page(&self, island_id: usize) -> bool {
+        let doc = self.engine.document();
+        let Some(island) = doc
+            .pattern
+            .as_ref()
+            .and_then(|p| p.islands.iter().find(|i| i.id == island_id))
+        else {
+            return false;
+        };
+        let bbox = island.sheet_bbox();
+        if !bbox.is_valid() {
+            return false;
+        }
+        let printable_w = (doc.config.page_width_mm - 2.0 * doc.config.page_margin_mm).max(1.0);
+        let printable_h = (doc.config.page_height_mm - 2.0 * doc.config.page_margin_mm).max(1.0);
+        let w = bbox.width();
+        let h = bbox.height();
+        let fits_normal = w <= printable_w + 0.5 && h <= printable_h + 0.5;
+        let fits_rotated = h <= printable_w + 0.5 && w <= printable_h + 0.5;
+        !fits_normal && !fits_rotated
     }
 
     /// Attempts to begin an interactive 2D island move or rotate drag at `cursor_px`.
@@ -1456,6 +1609,7 @@ impl AppController {
         self.active_drag = None;
         self.interaction.live_island_override = None;
         self.cancel_flap_marquee();
+        self.cancel_knife_cut();
     }
 
     /// Fits the 3D camera to the currently loaded mesh bounding box.
