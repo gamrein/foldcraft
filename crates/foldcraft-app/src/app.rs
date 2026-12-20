@@ -1,7 +1,8 @@
-//! Native `eframe` desktop application shell implementing the Pepakura-style
+//! Native `eframe` desktop application shell implementing the Pepakura/Artcraft-style
 //! Split-View workspace (textured 3D viewport left, textured 2D pattern sheet right,
-//! interactive Cut/Join, 2D island move/rotate, glue flaps, Dark/Light theme,
-//! `.foldcraft` project save/load, and 1:1 multi-page PDF/SVG export).
+//! compact single-row icon toolbar, dedicated 3D/2D viewport header bars, calm 3-tab
+//! sidebar without hover jitter, bottom-left viewport hover HUD pills, and a contextual
+//! 2D selection action bar).
 
 use std::path::Path;
 
@@ -15,7 +16,17 @@ use foldcraft_viewport::{
     AppController, PaperPreset, Rect2, SampleModel, ToolMode, UiTheme, palette,
 };
 
+use crate::icons::{Icon, icon_accent_button, icon_button, icon_selectable, icon_tab, paint_hover_pill};
 use crate::painter::{paint_scene_2d, paint_scene_3d, rect_to_viewport, to_color32};
+
+/// Active tab inside the right-hand inspector sidebar (3 calm, scroll-friendly tabs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SidebarTab {
+    #[default]
+    Unfold,
+    View,
+    PrintInfo,
+}
 
 /// Root desktop application implementing `eframe::App`.
 pub struct FoldCraftApp {
@@ -30,12 +41,15 @@ pub struct FoldCraftApp {
     min_width_draft: f64,
     auto_align_draft: bool,
     auto_reunfold: bool,
+    sidebar_tab: SidebarTab,
     show_inspector: bool,
     show_shortcuts_window: bool,
     gpu_textures: Vec<Option<egui::TextureHandle>>,
     uploaded_mesh_gen: u64,
     applied_theme: Option<UiTheme>,
     last_vp_2d: Option<Rect2>,
+    last_page_cols: usize,
+    last_page_rows: usize,
     last_overlap_count: usize,
     last_margin_warn_count: usize,
 }
@@ -61,12 +75,15 @@ impl FoldCraftApp {
             min_width_draft: cfg.min_strip_width_mm,
             auto_align_draft: cfg.auto_align_islands,
             auto_reunfold: false,
+            sidebar_tab: SidebarTab::Unfold,
             show_inspector: true,
             show_shortcuts_window: false,
             gpu_textures: Vec::new(),
             uploaded_mesh_gen: u64::MAX,
             applied_theme: None,
             last_vp_2d: None,
+            last_page_cols: 1,
+            last_page_rows: 1,
             last_overlap_count: 0,
             last_margin_warn_count: 0,
         }
@@ -83,6 +100,63 @@ impl FoldCraftApp {
         self.max_bend_draft = cfg.strip_max_bend_deg;
         self.min_width_draft = cfg.min_strip_width_mm;
         self.auto_align_draft = cfg.auto_align_islands;
+    }
+
+    fn has_pending_unfold(&self) -> bool {
+        let doc_cfg = self.ctrl.document().config;
+        self.strategy_draft != doc_cfg.strategy
+            || self.side_rule_draft != doc_cfg.flaps.side_rule
+            || (self.max_bend_draft - doc_cfg.strip_max_bend_deg).abs() > 1e-3
+            || (self.min_width_draft - doc_cfg.min_strip_width_mm).abs() > 1e-3
+            || self.auto_align_draft != doc_cfg.auto_align_islands
+    }
+
+    fn apply_pending_unfold(&mut self) {
+        self.ctrl.apply_unfold_settings(
+            self.strategy_draft,
+            self.side_rule_draft,
+            self.max_bend_draft,
+            self.min_width_draft,
+            self.auto_align_draft,
+        );
+        self.sync_draft_from_document();
+    }
+
+    fn has_2d_context_selection(&self) -> bool {
+        !self.ctrl.interaction.selected_flap_edges.is_empty()
+            || self.ctrl.interaction.selected_island.is_some()
+    }
+
+    fn format_hover_summary(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::with_capacity(3);
+        if let Some(iid) = self.ctrl.interaction.hovered_island {
+            parts.push(format!("Insel #{}", iid + 1));
+        }
+        if let Some(eid) = self.ctrl.interaction.hovered_edge {
+            let pat = self.ctrl.document().pattern.as_ref();
+            let is_cut = pat.is_some_and(|p| p.cut_edges.contains(&eid));
+            let pair_id = pat.and_then(|p| {
+                p.islands
+                    .iter()
+                    .flat_map(|i| i.edges.iter())
+                    .find(|e| e.mesh_edge_id == eid)
+                    .and_then(|e| e.pair_id)
+            });
+            let state = if is_cut { "Schnittnaht" } else { "Faltkante" };
+            if let Some(pid) = pair_id {
+                parts.push(format!("Kante #{eid} (Paar {pid} · {state})"));
+            } else {
+                parts.push(format!("Kante #{eid} ({state})"));
+            }
+        }
+        if let Some(fid) = self.ctrl.interaction.hovered_face {
+            parts.push(format!("Dreieck #{fid}"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("  ·  "))
+        }
     }
 
     fn sync_theme(&mut self, ctx: &egui::Context) {
@@ -278,7 +352,7 @@ impl FoldCraftApp {
             self.export_pdf_dialog();
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::U)) {
-            self.ctrl.reunfold();
+            self.apply_pending_unfold();
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
             self.ctrl.undo();
@@ -341,7 +415,7 @@ impl FoldCraftApp {
 
     #[allow(clippy::too_many_lines)]
     fn ui_top_bar(&mut self, ui: &mut egui::Ui) {
-        // Menu bar
+        // 1. Clean native-style Menu Bar
         ui.horizontal(|ui| {
             ui.menu_button("Datei", |ui| {
                 if ui.button("Modell / Projekt öffnen… (Ctrl+O)").clicked() {
@@ -416,7 +490,7 @@ impl FoldCraftApp {
                 }
                 ui.separator();
                 if ui.button("Neu abwickeln (Ctrl+U)").clicked() {
-                    self.ctrl.reunfold();
+                    self.apply_pending_unfold();
                     ui.close();
                 }
                 if ui.button("Manuelle Nähte zurücksetzen").clicked() {
@@ -475,7 +549,7 @@ impl FoldCraftApp {
                     ui.close();
                 }
                 ui.separator();
-                ui.checkbox(&mut self.show_inspector, "Inspektor anzeigen");
+                ui.checkbox(&mut self.show_inspector, "Seitenleiste anzeigen");
                 let mut show_tex = self.ctrl.view_3d.show_textures && self.ctrl.view_2d.show_textures;
                 if ui.checkbox(&mut show_tex, "Texturen anzeigen (3D & 2D)").changed() {
                     self.ctrl.view_3d.show_textures = show_tex;
@@ -516,38 +590,57 @@ impl FoldCraftApp {
 
         ui.separator();
 
-        // Quick toolbar with tool selector + core actions
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Öffnen…").clicked() {
+        // 2. Single-row Icon Toolbar (File | Tools | Core Actions | Utilities)
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+
+            // File actions
+            if icon_button(
+                ui,
+                Icon::Open,
+                Some("Öffnen"),
+                true,
+                "3D-Modell (.obj/.stl) oder .foldcraft-Projekt öffnen (Ctrl+O)",
+            )
+            .clicked()
+            {
                 self.open_file_dialog();
             }
+
             let save_tooltip = self.ctrl.current_project_path.as_deref().map_or_else(
                 || "Projekt speichern (Ctrl+S)".to_string(),
                 |p| format!("Direkt speichern in:\n{} (Ctrl+S)", p.display()),
             );
-            if ui
-                .button("Speichern")
-                .on_hover_text(save_tooltip)
-                .clicked()
-            {
+            if icon_button(ui, Icon::Save, Some("Speichern"), true, &save_tooltip).clicked() {
                 self.save_project_direct();
             }
+
             ui.menu_button("Zuletzt ▾", |ui| {
                 self.render_recent_files_menu(ui);
             });
-            if ui.button("PDF…").clicked() {
-                self.export_pdf_dialog();
-            }
-            if ui.button("SVG…").clicked() {
-                self.export_svg_dialog();
-            }
+
+            ui.menu_button("Export ▾", |ui| {
+                if ui.button("Als PDF exportieren… (Ctrl+P)").clicked() {
+                    ui.close();
+                    self.export_pdf_dialog();
+                }
+                if ui.button("Als SVG exportieren… (Ctrl+E)").clicked() {
+                    ui.close();
+                    self.export_svg_dialog();
+                }
+            });
+
             ui.separator();
 
-            // Tool mode segmented buttons
+            // Tool selector with crisp vector icons
             let active_tool = self.ctrl.interaction.tool;
-            for tool in ToolMode::ALL {
-                if ui
-                    .selectable_label(active_tool == tool, tool.label())
+            for (tool, icon, short_label) in [
+                (ToolMode::Navigate, Icon::Navigate, "Navigieren"),
+                (ToolMode::CutJoin, Icon::CutJoin, "Cut/Join"),
+                (ToolMode::MoveRotateIsland, Icon::MoveIsland, "Insel"),
+                (ToolMode::EditFlaps, Icon::EditFlaps, "Laschen"),
+            ] {
+                if icon_selectable(ui, icon, short_label, active_tool == tool, tool.hint())
                     .clicked()
                 {
                     self.ctrl.set_tool(tool);
@@ -555,83 +648,96 @@ impl FoldCraftApp {
             }
 
             ui.separator();
-            if ui
-                .add_enabled(self.ctrl.engine.can_undo(), egui::Button::new("↩ Undo"))
-                .clicked()
+
+            // Undo / Redo / Auto-Pack / Re-Unfold
+            if icon_button(
+                ui,
+                Icon::Undo,
+                None,
+                self.ctrl.engine.can_undo(),
+                "Rückgängig (Ctrl+Z)",
+            )
+            .clicked()
             {
                 self.ctrl.undo();
                 self.sync_draft_from_document();
             }
-            if ui
-                .add_enabled(self.ctrl.engine.can_redo(), egui::Button::new("↪ Redo"))
-                .clicked()
+            if icon_button(
+                ui,
+                Icon::Redo,
+                None,
+                self.ctrl.engine.can_redo(),
+                "Wiederholen (Ctrl+Y)",
+            )
+            .clicked()
             {
                 self.ctrl.redo();
                 self.sync_draft_from_document();
             }
-            if ui.button("Auto-Pack").clicked() {
+            if icon_button(
+                ui,
+                Icon::AutoPack,
+                Some("Pack"),
+                true,
+                "Inseln automatisch neu auf dem Bogen anordnen (Auto-Pack)",
+            )
+            .clicked()
+            {
                 self.ctrl.auto_pack_islands();
             }
 
-            ui.separator();
-            let current_preset = self.ctrl.paper_preset;
-            egui::ComboBox::from_id_salt("paper_preset_combo")
-                .selected_text(current_preset.label())
-                .show_ui(ui, |ui| {
-                    for preset in PaperPreset::ALL {
-                        if ui
-                            .selectable_label(current_preset == preset, preset.label())
-                            .clicked()
-                        {
-                            if preset == PaperPreset::Custom {
-                                self.ctrl.paper_preset = PaperPreset::Custom;
-                            } else {
-                                self.ctrl.set_paper_preset(preset);
-                                self.sync_draft_from_document();
-                            }
-                        }
-                    }
-                });
-
-            ui.separator();
-            let current_axis = self.ctrl.scale_axis;
-            egui::ComboBox::from_id_salt("scale_axis_combo")
-                .width(82.0)
-                .selected_text(current_axis.label())
-                .show_ui(ui, |ui| {
-                    for axis in ScaleAxis::ALL {
-                        if ui
-                            .selectable_label(current_axis == axis, axis.label())
-                            .clicked()
-                        {
-                            self.ctrl.scale_axis = axis;
-                        }
-                    }
-                });
-            ui.add(
-                egui::DragValue::new(&mut self.ctrl.target_height_mm)
-                    .range(5.0..=2000.0)
-                    .speed(1.0)
-                    .suffix(" mm")
-                    .max_decimals(1),
-            );
-            if ui.button("Skalieren").clicked() {
-                let axis = self.ctrl.scale_axis;
-                let dim = self.ctrl.target_height_mm;
-                self.ctrl.apply_target_dimension(axis, dim);
-            }
-
-            ui.separator();
-            if ui.button("3D Fit").clicked() {
-                self.ctrl.fit_3d_camera();
-            }
-            if ui.button("2D Fit").clicked()
-                && let Some(vp2d) = self.last_vp_2d
+            let pending = self.has_pending_unfold();
+            let reunfold_label = if pending {
+                "Abwickeln *"
+            } else {
+                "Abwickeln"
+            };
+            let accent = pending.then_some(Color32::from_rgb(205, 115, 30));
+            if icon_accent_button(
+                ui,
+                Icon::Reunfold,
+                reunfold_label,
+                accent,
+                "Abwicklung mit aktuellen Parametern neu starten (Ctrl+U)",
+            )
+            .clicked()
             {
-                self.ctrl.fit_2d_camera(vp2d);
+                self.apply_pending_unfold();
             }
+
+            // Right-aligned global view toggles
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if icon_button(
+                    ui,
+                    Icon::Sidebar,
+                    None,
+                    true,
+                    "Seitenleiste ein-/ausblenden",
+                )
+                .clicked()
+                {
+                    self.show_inspector = !self.show_inspector;
+                }
+                let (theme_icon, theme_tip) = match self.ctrl.theme {
+                    UiTheme::Dark => (Icon::Sun, "Auf helles Design wechseln"),
+                    UiTheme::Light => (Icon::Moon, "Auf dunkles Design wechseln"),
+                };
+                if icon_button(ui, theme_icon, None, true, theme_tip).clicked() {
+                    self.ctrl.theme = self.ctrl.theme.toggle();
+                }
+            });
+        });
+    }
+
+    fn ui_viewport_3d_header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.strong("3D");
             ui.separator();
-            ui.label("3D Transparenz:");
+
+            ui.spacing_mut().slider_width = 64.0;
+            ui.weak("Transp.");
             let mut transparency_pct = (1.0 - self.ctrl.view_3d.opacity).clamp(0.0, 1.0) * 100.0;
             if ui
                 .add(
@@ -644,7 +750,8 @@ impl FoldCraftApp {
             {
                 self.ctrl.view_3d.opacity = (1.0 - transparency_pct / 100.0).clamp(0.0, 1.0);
             }
-            ui.label("Spalt:");
+
+            ui.weak("Spalt");
             let mut gap_pct = self.ctrl.view_3d.seam_gap.clamp(0.0, 1.0) * 100.0;
             if ui
                 .add(
@@ -652,348 +759,456 @@ impl FoldCraftApp {
                         .suffix("%")
                         .max_decimals(0),
                 )
-                .on_hover_text(
-                    "Abstand zwischen nicht zusammenhängenden Kacheln im 3D-Modell (0% = geschlossen)",
-                )
+                .on_hover_text("Abstand zwischen nicht zusammenhängenden Kacheln im 3D-Modell")
                 .changed()
             {
                 self.ctrl.view_3d.seam_gap = (gap_pct / 100.0).clamp(0.0, 1.0);
             }
+
             ui.checkbox(&mut self.ctrl.view_3d.show_dimensions, "Maße")
-                .on_hover_text("3D-Bemaßungsbox mit physischen Millimeter-Maßen ein-/ausblenden");
+                .on_hover_text("3D-Bemaßungsbox in Millimetern anzeigen");
+            ui.checkbox(&mut self.ctrl.view_3d.show_textures, "Textur")
+                .on_hover_text("3D-Texturen ein-/ausblenden");
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(ui, Icon::FitView, None, true, "3D-Kamera einpassen").clicked() {
+                    self.ctrl.fit_3d_camera();
+                }
+            });
+        });
+    }
+
+    fn ui_viewport_2d_header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.strong("2D");
+            ui.weak(format!(
+                "{}×{} S. · {:.0}%",
+                self.last_page_cols,
+                self.last_page_rows,
+                self.ctrl.camera_2d.pixels_per_mm * 26.458
+            ));
             ui.separator();
-            let theme_btn = match self.ctrl.theme {
-                UiTheme::Dark => "☀ Hell",
-                UiTheme::Light => "🌙 Dunkel",
-            };
-            if ui.button(theme_btn).clicked() {
-                self.ctrl.theme = self.ctrl.theme.toggle();
+
+            ui.checkbox(&mut self.ctrl.view_2d.show_flaps, "Laschen")
+                .on_hover_text("Klebelaschen im 2D-Schnittbogen anzeigen");
+            ui.checkbox(&mut self.ctrl.view_2d.show_edge_ids, "IDs")
+                .on_hover_text("Kanten-Nummern (Paar-IDs) anzeigen");
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if icon_button(ui, Icon::FitView, None, true, "2D-Bogen einpassen").clicked()
+                    && let Some(vp2d) = self.last_vp_2d
+                {
+                    self.ctrl.fit_2d_camera(vp2d);
+                }
+
+                if self.last_overlap_count > 0 {
+                    let msg = format!("{} Überlappung(en)", self.last_overlap_count);
+                    if icon_accent_button(
+                        ui,
+                        Icon::Warning,
+                        &msg,
+                        Some(Color32::from_rgb(195, 65, 50)),
+                        "Klicken um Überlappungen automatisch zu beheben (Auto-Pack)",
+                    )
+                    .clicked()
+                    {
+                        self.ctrl.auto_pack_islands();
+                    }
+                } else if self.last_margin_warn_count > 0 {
+                    let msg = format!("{} am Rand", self.last_margin_warn_count);
+                    if icon_accent_button(
+                        ui,
+                        Icon::Warning,
+                        &msg,
+                        Some(Color32::from_rgb(185, 120, 30)),
+                        "Klicken um Inseln sauber innerhalb der Druckränder anzuordnen (Auto-Pack)",
+                    )
+                    .clicked()
+                    {
+                        self.ctrl.auto_pack_islands();
+                    }
+                }
+            });
+        });
+    }
+
+    /// Calm, stationary context bar under the 2D viewport for selected island or multi-selected flaps.
+    fn ui_viewport_2d_context_bar(&mut self, ui: &mut egui::Ui) {
+        let sel_flap_count = self.ctrl.interaction.selected_flap_edges.len();
+        if sel_flap_count > 0 {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.strong(format!("{sel_flap_count} Lasche(n)"));
+                ui.separator();
+                if icon_button(
+                    ui,
+                    Icon::Swap,
+                    Some("Seite wechseln"),
+                    true,
+                    "Ausgewählte Klebelaschen auf die Partner-Insel wechseln (Space)",
+                )
+                .clicked()
+                {
+                    self.ctrl.apply_multi_flap_action(MultiFlapAction::SwapSide);
+                }
+                if ui.button("Zyklus").clicked() {
+                    self.ctrl.apply_multi_flap_action(MultiFlapAction::Cycle);
+                }
+                if ui.button("Alle aus").clicked() {
+                    self.ctrl.apply_multi_flap_action(MultiFlapAction::TurnOff);
+                }
+                if ui.button("Auto").clicked() {
+                    self.ctrl.apply_multi_flap_action(MultiFlapAction::ResetAuto);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(ui, Icon::Close, None, true, "Laschen-Auswahl aufheben (Esc)")
+                        .clicked()
+                    {
+                        self.ctrl.clear_flap_selection();
+                    }
+                });
+            });
+            return;
+        }
+
+        if let Some(sel_id) = self.ctrl.interaction.selected_island {
+            let rot_deg = self
+                .ctrl
+                .document()
+                .pattern
+                .as_ref()
+                .and_then(|p| p.islands.iter().find(|i| i.id == sel_id))
+                .map_or(0.0, |i| i.transform.rotation_rad.to_degrees());
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.strong(format!("Insel #{}", sel_id + 1));
+                ui.weak(format!("{rot_deg:.0}°"));
+                ui.separator();
+                if icon_button(ui, Icon::RotateLeft, Some("-90°"), true, "Um 90° links drehen")
+                    .clicked()
+                {
+                    self.ctrl.rotate_selected_island_deg(-90.0);
+                }
+                if ui.button("-15°").on_hover_text("Um 15° links drehen (Q)").clicked() {
+                    self.ctrl.rotate_selected_island_deg(-15.0);
+                }
+                if ui.button("+15°").on_hover_text("Um 15° rechts drehen (E)").clicked() {
+                    self.ctrl.rotate_selected_island_deg(15.0);
+                }
+                if icon_button(
+                    ui,
+                    Icon::RotateRight,
+                    Some("+90°"),
+                    true,
+                    "Um 90° rechts drehen",
+                )
+                .clicked()
+                {
+                    self.ctrl.rotate_selected_island_deg(90.0);
+                }
+
+                ui.separator();
+                ui.weak("Laschen:");
+                for (label, action) in [
+                    ("An", IslandFlapAction::AllOn),
+                    ("Aus", IslandFlapAction::AllOff),
+                    ("Umkehren", IslandFlapAction::FlipAll),
+                    ("Oben", IslandFlapAction::OnlyTop),
+                    ("Unten", IslandFlapAction::OnlyBottom),
+                    ("Links", IslandFlapAction::OnlyLeft),
+                    ("Rechts", IslandFlapAction::OnlyRight),
+                ] {
+                    if ui.button(label).clicked() {
+                        self.ctrl.apply_island_flaps(sel_id, action);
+                    }
+                }
+
+                ui.separator();
+                if icon_button(ui, Icon::Close, None, true, "Insel-Auswahl aufheben (Esc)")
+                    .clicked()
+                {
+                    self.ctrl.clear_selection();
+                }
+            });
+        }
+    }
+
+    fn ui_inspector_tabs(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let tab_w = ((ui.available_width() - 4.0) / 3.0).max(60.0);
+            if icon_tab(
+                ui,
+                Icon::TabUnfold,
+                "Abwicklung",
+                self.sidebar_tab == SidebarTab::Unfold,
+                tab_w,
+            )
+            .clicked()
+            {
+                self.sidebar_tab = SidebarTab::Unfold;
+            }
+            if icon_tab(
+                ui,
+                Icon::TabView,
+                "Ansicht",
+                self.sidebar_tab == SidebarTab::View,
+                tab_w,
+            )
+            .clicked()
+            {
+                self.sidebar_tab = SidebarTab::View;
+            }
+            if icon_tab(
+                ui,
+                Icon::TabPrint,
+                "Druck",
+                self.sidebar_tab == SidebarTab::PrintInfo,
+                tab_w,
+            )
+            .clicked()
+            {
+                self.sidebar_tab = SidebarTab::PrintInfo;
             }
         });
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn ui_inspector(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("Inspektor");
-            ui.separator();
-
-            // Live layout warnings
-            if self.last_overlap_count > 0 || self.last_margin_warn_count > 0 {
-                if self.last_overlap_count > 0 {
-                    ui.colored_label(
-                        to_color32(palette::OVERLAP_WARNING),
-                        format!("⚠ {} Insel(n) überlappen im 2D-Bogen!", self.last_overlap_count),
-                    );
-                }
-                if self.last_margin_warn_count > 0 {
-                    ui.colored_label(
-                        to_color32(palette::MARGIN_WARNING),
-                        format!(
-                            "⚠ {} Insel(n) überschreiten den Druckrand",
-                            self.last_margin_warn_count
-                        ),
-                    );
-                }
-                if ui.button("Überlappungen beheben (Auto-Pack)").clicked() {
-                    self.ctrl.auto_pack_islands();
-                }
-                ui.separator();
-            }
-
-            let doc = self.ctrl.document();
-            ui.strong(&doc.name);
-
-            if let Some(mesh) = doc.mesh.as_ref() {
-                let stats = mesh.stats();
-                let size = stats.bbox.size();
+    fn ui_inspector_body(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
                 ui.add_space(4.0);
-                ui.label(format!("Vertices: {}", stats.vertex_count));
-                ui.label(format!("Dreiecke: {}", stats.face_count));
-                ui.label(format!(
-                    "Kanten: {} (Berg: {}, Tal: {}, Flach: {})",
-                    stats.edge_count,
-                    stats.mountain_edge_count,
-                    stats.valley_edge_count,
-                    stats.flat_edge_count
-                ));
-                ui.label(format!(
-                    "Modellgröße: {:.1} × {:.1} × {:.1}",
-                    size.x, size.y, size.z
-                ));
-            }
+                match self.sidebar_tab {
+                    SidebarTab::Unfold => self.ui_tab_unfold(ui),
+                    SidebarTab::View => self.ui_tab_view(ui),
+                    SidebarTab::PrintInfo => self.ui_tab_print_info(ui),
+                }
+                ui.add_space(8.0);
+            });
+    }
 
-            if let Some(pat) = doc.pattern.as_ref() {
-                ui.add_space(6.0);
-                ui.separator();
-                ui.strong("Abwicklung (2D)");
-                ui.label(format!("Inseln (Bauteile): {}", pat.islands.len()));
-                ui.label(format!("Faltkanten: {}", pat.joined_edges.len()));
-                ui.label(format!(
-                    "Schnittkanten: {} (manuell: {} Cut / {} Join)",
-                    pat.cut_edges.len(),
-                    doc.forced_cuts.len(),
-                    doc.preferred_joins.len()
-                ));
-                ui.label(format!(
-                    "Klebelaschen: {} (manuell: {})",
-                    pat.total_flap_count(),
-                    doc.flap_overrides.len()
-                ));
-                ui.label(format!(
-                    "Bogenfläche: {:.1} × {:.1} mm",
-                    pat.sheet_bbox.width(),
-                    pat.sheet_bbox.height()
-                ));
-                ui.label(format!("Maßstab: {:.3} mm/Einheit", doc.config.scale));
-            }
-
-            // Productive Strip & One-Sided Flap Assistant
-            ui.add_space(6.0);
-            ui.separator();
-            egui::CollapsingHeader::new("Streifen & Laschen-Assistent")
-                .default_open(true)
+    #[allow(clippy::too_many_lines)]
+    fn ui_tab_unfold(&mut self, ui: &mut egui::Ui) {
+        // Card 1: Scale / Physical Dimensions
+        section_card(ui, "Modellgröße (Maßstab)", |ui| {
+            egui::Grid::new("grid_scale")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
                 .show(ui, |ui| {
-                    if ui
-                        .button("⚡ Streifen + Einseitige Laschen")
-                        .on_hover_text(
-                            "Schaltet auf Streifen-Abwicklung + automatische Ausrichtung + einseitige Laschen (Oben)",
-                        )
-                        .clicked()
-                    {
-                        self.ctrl.apply_strip_one_side_preset();
-                        self.sync_draft_from_document();
-                    }
-
-                    ui.add_space(4.0);
-                    let mut trigger_auto = false;
-                    ui.horizontal(|ui| {
-                        ui.label("Modus:");
-                        egui::ComboBox::from_id_salt("unfold_strategy_combo")
-                            .selected_text(self.strategy_draft.label())
-                            .show_ui(ui, |ui| {
-                                for strategy in UnfoldStrategy::ALL {
-                                    if ui
-                                        .selectable_label(
-                                            self.strategy_draft == strategy,
-                                            strategy.label(),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.strategy_draft = strategy;
-                                        trigger_auto = true;
-                                    }
+                    ui.label("Achse");
+                    let current_axis = self.ctrl.scale_axis;
+                    egui::ComboBox::from_id_salt("scale_axis_combo")
+                        .width(120.0)
+                        .selected_text(current_axis.label())
+                        .show_ui(ui, |ui| {
+                            for axis in ScaleAxis::ALL {
+                                if ui
+                                    .selectable_label(current_axis == axis, axis.label())
+                                    .clicked()
+                                {
+                                    self.ctrl.scale_axis = axis;
                                 }
-                            });
-                    });
+                            }
+                        });
+                    ui.end_row();
 
+                    ui.label("Zielmaß");
                     ui.horizontal(|ui| {
-                        ui.label("Laschen:");
-                        egui::ComboBox::from_id_salt("flap_side_rule_combo")
-                            .selected_text(self.side_rule_draft.label())
-                            .show_ui(ui, |ui| {
-                                for rule in FlapSideRule::ALL {
-                                    if ui
-                                        .selectable_label(
-                                            self.side_rule_draft == rule,
-                                            rule.label(),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.side_rule_draft = rule;
-                                        trigger_auto = true;
-                                    }
-                                }
-                            });
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Max. Knick:");
-                        let resp = ui
-                            .add(
-                                egui::DragValue::new(&mut self.max_bend_draft)
-                                    .range(0.0..=90.0)
-                                    .speed(1.0)
-                                    .suffix("°")
-                                    .max_decimals(0),
-                            )
-                            .on_hover_text(
-                                "Maximal erlaubter Knickwinkel im Streifen (kleiner = geradere Streifen, Standard 25°)",
-                            );
-                        if resp.drag_stopped() || resp.lost_focus() {
-                            trigger_auto = true;
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Min. Breite:");
-                        let resp = ui
-                            .add(
-                                egui::DragValue::new(&mut self.min_width_draft)
-                                    .range(0.0..=40.0)
-                                    .speed(0.5)
-                                    .suffix(" mm")
-                                    .max_decimals(0),
-                            )
-                            .on_hover_text(
-                                "Fügt schmalere parallele Streifen automatisch seitlich zusammen (bei starker Biegung inkl. Knie-Teilung). 0 mm = aus, Standard 8 mm.",
-                            );
-                        if resp.drag_stopped() || resp.lost_focus() {
-                            trigger_auto = true;
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        if ui
-                            .checkbox(&mut self.auto_align_draft, "Auto-Ausrichten")
-                            .changed()
-                        {
-                            trigger_auto = true;
-                        }
-                        if ui.button("Ausrichten").clicked() {
-                            self.ctrl.align_islands();
-                        }
-                    });
-
-                    let doc_cfg = self.ctrl.document().config;
-                    let has_pending_unfold = self.strategy_draft != doc_cfg.strategy
-                        || self.side_rule_draft != doc_cfg.flaps.side_rule
-                        || (self.max_bend_draft - doc_cfg.strip_max_bend_deg).abs() > 1e-3
-                        || (self.min_width_draft - doc_cfg.min_strip_width_mm).abs() > 1e-3
-                        || self.auto_align_draft != doc_cfg.auto_align_islands;
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let btn_label = if has_pending_unfold {
-                            "🔄 Neu abwickeln *"
-                        } else {
-                            "🔄 Neu abwickeln"
-                        };
-                        let mut btn = egui::Button::new(btn_label);
-                        if has_pending_unfold {
-                            btn = btn.fill(egui::Color32::from_rgb(205, 115, 30));
-                        }
-                        let clicked = ui
-                            .add(btn)
-                            .on_hover_text(
-                                "Startet die Abwicklung mit den eingestellten Parametern neu",
-                            )
-                            .clicked();
-                        ui.checkbox(&mut self.auto_reunfold, "Sofort")
-                            .on_hover_text(
-                                "Wenn aktiv, wird nach jeder Parameter-Änderung automatisch neu abgewickelt",
-                            );
-                        if clicked || (self.auto_reunfold && trigger_auto && has_pending_unfold) {
-                            self.ctrl.apply_unfold_settings(
-                                self.strategy_draft,
-                                self.side_rule_draft,
-                                self.max_bend_draft,
-                                self.min_width_draft,
-                                self.auto_align_draft,
-                            );
-                            self.sync_draft_from_document();
-                        }
-                    });
-                    if has_pending_unfold && !self.auto_reunfold {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(220, 155, 65),
-                            "Parameter geändert — 'Neu abwickeln' klicken zum Übernehmen.",
-                        );
-                    }
-                    ui.weak("Tipp: Shift+Klick in Modus 2 = Kanten-Schleife · Modus 4 = ganze Naht-Kette");
-                });
-
-            // Materials & Textures section
-            ui.add_space(6.0);
-            ui.separator();
-            egui::CollapsingHeader::new("Materialien & Texturen")
-                .default_open(false)
-                .show(ui, |ui| {
-                    let mat_summaries: Vec<(String, [u8; 3], Option<(u32, u32)>)> = self
-                        .ctrl
-                        .document()
-                        .mesh
-                        .as_ref()
-                        .map(|m| {
-                            m.materials()
-                                .iter()
-                                .map(|mat| {
-                                    (
-                                        mat.name.clone(),
-                                        mat.diffuse_color,
-                                        mat.diffuse_texture.as_ref().map(|t| (t.width, t.height)),
-                                    )
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                    if mat_summaries.is_empty() {
-                        ui.weak("Kein .mtl-Material geladen (Tipp: Beispiel 'Texturierter Würfel')");
-                    } else {
-                        for (name, rgb, tex_dims) in mat_summaries {
-                            let swatch = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                            let desc = match tex_dims {
-                                Some((w, h)) => format!("{name} ({w}×{h} px)"),
-                                None => format!("{name} (Farbe)"),
-                            };
-                            legend_row(ui, swatch, &desc);
-                        }
-                    }
-
-                    ui.add_space(4.0);
-                    let mut show_tex =
-                        self.ctrl.view_3d.show_textures && self.ctrl.view_2d.show_textures;
-                    if ui
-                        .checkbox(&mut show_tex, "Texturen anzeigen (3D/2D/Export)")
-                        .changed()
-                    {
-                        self.ctrl.view_3d.show_textures = show_tex;
-                        self.ctrl.view_2d.show_textures = show_tex;
-                        self.ctrl.pdf_options.show_textures = show_tex;
-                    }
-                    if ui
-                        .checkbox(&mut self.flap_draft.color_flaps, "Klebelaschen einfärben")
-                        .changed()
-                    {
-                        self.ctrl.update_flap_config(self.flap_draft);
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label("Beschnitt (Bleed):");
                         ui.add(
-                            egui::DragValue::new(&mut self.ctrl.pdf_options.bleed_mm)
-                                .range(0.0..=5.0)
-                                .speed(0.1)
+                            egui::DragValue::new(&mut self.ctrl.target_height_mm)
+                                .range(5.0..=2000.0)
+                                .speed(1.0)
                                 .suffix(" mm")
                                 .max_decimals(1),
                         );
+                        if ui.button("Skalieren").clicked() {
+                            let axis = self.ctrl.scale_axis;
+                            let dim = self.ctrl.target_height_mm;
+                            self.ctrl.apply_target_dimension(axis, dim);
+                        }
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Textur-Auflösung:");
-                        ui.add(
-                            egui::DragValue::new(&mut self.ctrl.pdf_options.texture_dpi)
-                                .range(72.0..=300.0)
-                                .speed(5.0)
-                                .suffix(" DPI")
+                    ui.end_row();
+                });
+        });
+
+        ui.add_space(6.0);
+
+        // Card 2: Strip & Unfold Assistant
+        section_card(ui, "Streifen & Abwicklung", |ui| {
+            if ui
+                .button("⚡ Streifen + Einseitige Laschen")
+                .on_hover_text(
+                    "Schaltet auf Streifen-Abwicklung + automatische Ausrichtung + einseitige Laschen (Oben)",
+                )
+                .clicked()
+            {
+                self.ctrl.apply_strip_one_side_preset();
+                self.sync_draft_from_document();
+            }
+
+            ui.add_space(6.0);
+            let mut trigger_auto = false;
+            egui::Grid::new("grid_unfold")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Modus");
+                    egui::ComboBox::from_id_salt("unfold_strategy_combo")
+                        .width(142.0)
+                        .selected_text(self.strategy_draft.label())
+                        .show_ui(ui, |ui| {
+                            for strategy in UnfoldStrategy::ALL {
+                                if ui
+                                    .selectable_label(
+                                        self.strategy_draft == strategy,
+                                        strategy.label(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.strategy_draft = strategy;
+                                    trigger_auto = true;
+                                }
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Laschen-Seite");
+                    egui::ComboBox::from_id_salt("flap_side_rule_combo")
+                        .width(142.0)
+                        .selected_text(self.side_rule_draft.label())
+                        .show_ui(ui, |ui| {
+                            for rule in FlapSideRule::ALL {
+                                if ui
+                                    .selectable_label(self.side_rule_draft == rule, rule.label())
+                                    .clicked()
+                                {
+                                    self.side_rule_draft = rule;
+                                    trigger_auto = true;
+                                }
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Max. Knick");
+                    let resp = ui
+                        .add(
+                            egui::DragValue::new(&mut self.max_bend_draft)
+                                .range(0.0..=90.0)
+                                .speed(1.0)
+                                .suffix("°")
                                 .max_decimals(0),
+                        )
+                        .on_hover_text(
+                            "Maximal erlaubter Knickwinkel im Streifen (kleiner = gerader, Standard 25°)",
                         );
-                    });
+                    if resp.drag_stopped() || resp.lost_focus() {
+                        trigger_auto = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("Min. Breite");
+                    let resp = ui
+                        .add(
+                            egui::DragValue::new(&mut self.min_width_draft)
+                                .range(0.0..=40.0)
+                                .speed(0.5)
+                                .suffix(" mm")
+                                .max_decimals(0),
+                        )
+                        .on_hover_text(
+                            "Fügt schmalere parallele Streifen automatisch seitlich zusammen (0 mm = aus, Standard 8 mm)",
+                        );
+                    if resp.drag_stopped() || resp.lost_focus() {
+                        trigger_auto = true;
+                    }
+                    ui.end_row();
                 });
 
-            // Glue flap (Klebelaschen) configuration
-            ui.add_space(6.0);
-            ui.separator();
-            egui::CollapsingHeader::new("Klebelaschen (Flaps)")
-                .default_open(false)
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut self.auto_align_draft, "Auto-Ausrichten")
+                    .changed()
+                {
+                    trigger_auto = true;
+                }
+                if ui.button("Ausrichten").clicked() {
+                    self.ctrl.align_islands();
+                }
+            });
+
+            let has_pending = self.has_pending_unfold();
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let btn_label = if has_pending {
+                    "Neu abwickeln *"
+                } else {
+                    "Neu abwickeln"
+                };
+                let accent = has_pending.then_some(Color32::from_rgb(205, 115, 30));
+                let clicked = icon_accent_button(
+                    ui,
+                    Icon::Reunfold,
+                    btn_label,
+                    accent,
+                    "Startet die Abwicklung mit den eingestellten Parametern neu (Ctrl+U)",
+                )
+                .clicked();
+                ui.checkbox(&mut self.auto_reunfold, "Sofort")
+                    .on_hover_text("Nach jeder Parameter-Änderung automatisch neu abwickeln");
+                if clicked || (self.auto_reunfold && trigger_auto && has_pending) {
+                    self.apply_pending_unfold();
+                }
+            });
+            if has_pending && !self.auto_reunfold {
+                ui.colored_label(
+                    Color32::from_rgb(220, 155, 65),
+                    "Geändert — 'Neu abwickeln' zum Übernehmen.",
+                );
+            }
+        });
+
+        ui.add_space(6.0);
+
+        // Card 3: Global Glue Flap Settings
+        section_card(ui, "Klebelaschen (Global)", |ui| {
+            let mut changed = false;
+            if ui
+                .checkbox(&mut self.flap_draft.enabled, "Klebelaschen aktiv")
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .checkbox(
+                    &mut self.flap_draft.dynamic_height,
+                    "Dynamische Höhe (ans Teil)",
+                )
+                .on_hover_text(
+                    "Passt die Höhe jeder Klebelasche automatisch an Kantenlänge, Bauteil- und Partner-Tiefe an",
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .checkbox(&mut self.flap_draft.color_flaps, "Klebelaschen einfärben")
+                .changed()
+            {
+                changed = true;
+            }
+
+            ui.add_space(4.0);
+            egui::Grid::new("grid_flaps")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
                 .show(ui, |ui| {
-                    let mut changed = false;
-                    if ui
-                        .checkbox(&mut self.flap_draft.enabled, "Klebelaschen aktiv")
-                        .changed()
-                    {
-                        changed = true;
-                    }
+                    ui.label("Form");
                     egui::ComboBox::from_id_salt("flap_style_combo")
+                        .width(136.0)
                         .selected_text(self.flap_draft.style.label())
                         .show_ui(ui, |ui| {
                             for style in FlapStyle::ALL {
@@ -1006,102 +1221,213 @@ impl FoldCraftApp {
                                 }
                             }
                         });
-                    if ui
-                        .checkbox(
-                            &mut self.flap_draft.dynamic_height,
-                            "Dynamische Höhe (ans Teil)",
-                        )
-                        .on_hover_text(
-                            "Passt die Höhe jeder Klebelasche automatisch an Kantenlänge, Bauteil- und Partner-Tiefe an",
-                        )
-                        .changed()
-                    {
+                    ui.end_row();
+
+                    ui.label(if self.flap_draft.dynamic_height {
+                        "Max. Höhe"
+                    } else {
+                        "Höhe"
+                    });
+                    let h_resp = ui.add(
+                        egui::DragValue::new(&mut self.flap_draft.width_mm)
+                            .range(1.5..=25.0)
+                            .speed(0.2)
+                            .suffix(" mm")
+                            .max_decimals(1),
+                    );
+                    if h_resp.drag_stopped() || h_resp.lost_focus() {
                         changed = true;
                     }
-                    ui.horizontal(|ui| {
-                        ui.label(if self.flap_draft.dynamic_height {
-                            "Max. Höhe:"
-                        } else {
-                            "Höhe:"
-                        });
-                        ui.add(
-                            egui::DragValue::new(&mut self.flap_draft.width_mm)
-                                .range(1.5..=25.0)
-                                .speed(0.2)
-                                .suffix(" mm")
-                                .max_decimals(1),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Winkel:");
-                        ui.add(
-                            egui::DragValue::new(&mut self.flap_draft.angle_deg)
-                                .range(20.0..=75.0)
-                                .speed(1.0)
-                                .suffix("°")
-                                .max_decimals(0),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button("Anwenden").clicked() || changed {
-                            self.ctrl.update_flap_config(self.flap_draft);
-                        }
-                        if ui.button("Laschen Reset").clicked() {
-                            self.ctrl.reset_flaps();
-                        }
-                    });
-                    ui.checkbox(&mut self.ctrl.view_2d.show_edge_ids, "Kanten-Nummern (1, 2, …)");
+                    ui.end_row();
+
+                    ui.label("Winkel");
+                    let a_resp = ui.add(
+                        egui::DragValue::new(&mut self.flap_draft.angle_deg)
+                            .range(20.0..=75.0)
+                            .speed(1.0)
+                            .suffix("°")
+                            .max_decimals(0),
+                    );
+                    if a_resp.drag_stopped() || a_resp.lost_focus() {
+                        changed = true;
+                    }
+                    ui.end_row();
                 });
 
-            // Multi-selected glue flaps batch switching panel
-            let sel_flap_count = self.ctrl.interaction.selected_flap_edges.len();
-            if sel_flap_count > 0 || self.ctrl.interaction.tool == ToolMode::EditFlaps {
-                ui.add_space(6.0);
-                ui.separator();
-                if sel_flap_count > 0 {
-                    ui.strong(format!("Ausgewählte Laschen ({sel_flap_count})"));
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Seite wechseln (Space)").clicked() {
-                            self.ctrl.apply_multi_flap_action(MultiFlapAction::SwapSide);
-                        }
-                        if ui.button("Zyklus").clicked() {
-                            self.ctrl.apply_multi_flap_action(MultiFlapAction::Cycle);
-                        }
-                        if ui.button("Alle aus").clicked() {
-                            self.ctrl.apply_multi_flap_action(MultiFlapAction::TurnOff);
-                        }
-                        if ui.button("Auto").clicked() {
-                            self.ctrl.apply_multi_flap_action(MultiFlapAction::ResetAuto);
-                        }
-                        if ui.button("Leeren").clicked() {
-                            self.ctrl.clear_flap_selection();
-                        }
-                    });
-                } else {
-                    ui.small(
-                        "Tipp: Der Pfeil in 2D zeigt von der Partnerkante zur Laschen-Kante. Ctrl+Klick (3D/2D) oder 2D-Rahmen für Mehrfachauswahl.",
-                    );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("Anwenden").clicked() || changed {
+                    self.ctrl.update_flap_config(self.flap_draft);
+                }
+                if ui.button("Laschen Reset").clicked() {
+                    self.ctrl.reset_flaps();
+                }
+            });
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn ui_tab_view(&mut self, ui: &mut egui::Ui) {
+        // Card 1: 3D View Options
+        section_card(ui, "3D-Ansicht", |ui| {
+            ui.checkbox(&mut self.ctrl.view_3d.show_shaded, "Schattierte Flächen");
+            ui.checkbox(&mut self.ctrl.view_3d.show_textures, "3D Texturen");
+            ui.checkbox(
+                &mut self.ctrl.view_3d.show_fold_colors,
+                "Trennlinien (verbundene Kacheln)",
+            )
+            .on_hover_text(
+                "Wenn deaktiviert, werden Trennstriche zusammenhängender Kacheln nur beim Hovern gezeigt",
+            );
+            ui.checkbox(
+                &mut self.ctrl.view_3d.highlight_cut_seams,
+                "Schnittkanten hervorheben",
+            );
+            ui.checkbox(&mut self.ctrl.view_3d.show_wireframe, "Drahtgitter");
+            ui.checkbox(&mut self.ctrl.view_3d.show_ground_grid, "Bodenraster");
+            ui.checkbox(&mut self.ctrl.view_3d.backface_culling, "Backface Culling");
+        });
+
+        ui.add_space(6.0);
+
+        // Card 2: 2D Sheet Options
+        section_card(ui, "2D-Schnittbogen", |ui| {
+            ui.checkbox(&mut self.ctrl.view_2d.show_page_grid, "Papierseiten");
+            ui.checkbox(&mut self.ctrl.view_2d.show_page_margins, "Druckränder");
+            ui.checkbox(&mut self.ctrl.view_2d.fill_islands, "Bauteile füllen");
+            ui.checkbox(&mut self.ctrl.view_2d.show_textures, "2D Texturen");
+            ui.checkbox(&mut self.ctrl.view_2d.show_island_labels, "Insel-Nummern");
+            ui.checkbox(&mut self.ctrl.view_2d.show_flat_edges, "Flache Nähte");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Falten ab Winkel:");
+                ui.add(
+                    egui::DragValue::new(&mut self.ctrl.view_2d.min_fold_angle_deg)
+                        .range(0.0..=45.0)
+                        .speed(0.5)
+                        .suffix("°")
+                        .max_decimals(1),
+                );
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // Card 3: Materials & Textures
+        section_card(ui, "Materialien & Texturen", |ui| {
+            let mat_summaries: Vec<(String, [u8; 3], Option<(u32, u32)>)> = self
+                .ctrl
+                .document()
+                .mesh
+                .as_ref()
+                .map(|m| {
+                    m.materials()
+                        .iter()
+                        .map(|mat| {
+                            (
+                                mat.name.clone(),
+                                mat.diffuse_color,
+                                mat.diffuse_texture.as_ref().map(|t| (t.width, t.height)),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            if mat_summaries.is_empty() {
+                ui.weak("Kein .mtl-Material geladen");
+            } else {
+                for (name, rgb, tex_dims) in mat_summaries {
+                    let swatch = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                    let desc = match tex_dims {
+                        Some((w, h)) => format!("{name} ({w}×{h} px)"),
+                        None => format!("{name} (Farbe)"),
+                    };
+                    legend_row(ui, swatch, &desc);
                 }
             }
 
-            // Print & multi-page PDF settings
-            ui.add_space(6.0);
-            ui.separator();
-            egui::CollapsingHeader::new("Druck & PDF-Export")
-                .default_open(false)
+            ui.add_space(4.0);
+            let mut show_tex =
+                self.ctrl.view_3d.show_textures && self.ctrl.view_2d.show_textures;
+            if ui
+                .checkbox(&mut show_tex, "Alle Texturen (3D/2D/Export)")
+                .changed()
+            {
+                self.ctrl.view_3d.show_textures = show_tex;
+                self.ctrl.view_2d.show_textures = show_tex;
+                self.ctrl.pdf_options.show_textures = show_tex;
+            }
+            egui::Grid::new("grid_tex_export")
+                .num_columns(2)
+                .spacing([8.0, 4.0])
                 .show(ui, |ui| {
+                    ui.label("Beschnitt (Bleed)");
+                    ui.add(
+                        egui::DragValue::new(&mut self.ctrl.pdf_options.bleed_mm)
+                            .range(0.0..=5.0)
+                            .speed(0.1)
+                            .suffix(" mm")
+                            .max_decimals(1),
+                    );
+                    ui.end_row();
+
+                    ui.label("Auflösung");
+                    ui.add(
+                        egui::DragValue::new(&mut self.ctrl.pdf_options.texture_dpi)
+                            .range(72.0..=300.0)
+                            .speed(5.0)
+                            .suffix(" DPI")
+                            .max_decimals(0),
+                    );
+                    ui.end_row();
+                });
+        });
+
+        ui.add_space(6.0);
+
+        // Card 4: Line Legend
+        section_card(ui, "Linienlegende", |ui| {
+            legend_row(ui, to_color32(palette::CUT_LINE_2D), "Schnittkante (2D)");
+            legend_row(ui, to_color32(palette::CUT_LINE_3D), "Schnittnaht (3D orange)");
+            legend_row(ui, to_color32(palette::MOUNTAIN_FOLD), "Bergfalte (rot gestrichelt)");
+            legend_row(ui, to_color32(palette::VALLEY_FOLD), "Talfalte (blau Strich-Punkt)");
+            legend_row(ui, to_color32(palette::HOVER_EDGE), "3D↔2D Hover / Partnernaht");
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn ui_tab_print_info(&mut self, ui: &mut egui::Ui) {
+        // Card 1: Paper & PDF/SVG Export
+        section_card(ui, "Papier & Druck-Export", |ui| {
+            egui::Grid::new("grid_paper")
+                .num_columns(2)
+                .spacing([8.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Format");
+                    let current_preset = self.ctrl.paper_preset;
+                    egui::ComboBox::from_id_salt("paper_preset_combo")
+                        .width(136.0)
+                        .selected_text(current_preset.label())
+                        .show_ui(ui, |ui| {
+                            for preset in PaperPreset::ALL {
+                                if ui
+                                    .selectable_label(current_preset == preset, preset.label())
+                                    .clicked()
+                                {
+                                    if preset == PaperPreset::Custom {
+                                        self.ctrl.paper_preset = PaperPreset::Custom;
+                                    } else {
+                                        self.ctrl.set_paper_preset(preset);
+                                        self.sync_draft_from_document();
+                                    }
+                                }
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label("Schnitt / Falte");
                     ui.horizontal(|ui| {
-                        ui.label("Falten ab Winkel:");
-                        ui.add(
-                            egui::DragValue::new(&mut self.ctrl.view_2d.min_fold_angle_deg)
-                                .range(0.0..=45.0)
-                                .speed(0.5)
-                                .suffix("°")
-                                .max_decimals(1),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Schnitt / Falte:");
                         ui.add(
                             egui::DragValue::new(&mut self.ctrl.pdf_options.cut_stroke_mm)
                                 .range(0.1..=1.5)
@@ -1117,278 +1443,220 @@ impl FoldCraftApp {
                                 .max_decimals(2),
                         );
                     });
-                    ui.checkbox(
-                        &mut self.ctrl.pdf_options.show_registration_marks,
-                        "Passmarken (Ecken)",
-                    );
-                    ui.checkbox(
-                        &mut self.ctrl.pdf_options.show_header_footer,
-                        "Kopf-/Fußzeile + 50mm-Test",
-                    );
-                    ui.checkbox(
-                        &mut self.ctrl.pdf_options.skip_empty_pages,
-                        "Leere Seiten überspringen",
-                    );
-
-                    ui.add_space(4.0);
-                    ui.label("Papier & Rand (mm):");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut self.custom_page_w)
-                                .range(50.0..=1500.0)
-                                .speed(1.0)
-                                .prefix("B ")
-                                .max_decimals(0),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut self.custom_page_h)
-                                .range(50.0..=1500.0)
-                                .speed(1.0)
-                                .prefix("H ")
-                                .max_decimals(0),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut self.custom_margin)
-                                .range(0.0..=60.0)
-                                .speed(0.5)
-                                .prefix("R ")
-                                .max_decimals(0),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button("Papier anwenden").clicked() {
-                            self.ctrl.set_custom_paper_mm(
-                                self.custom_page_w,
-                                self.custom_page_h,
-                                self.custom_margin,
-                            );
-                        }
-                        if ui.button("Als PDF speichern…").clicked() {
-                            self.export_pdf_dialog();
-                        }
-                    });
+                    ui.end_row();
                 });
 
-            // Selected island manipulation controls
-            if let Some(sel_id) = self.ctrl.interaction.selected_island {
-                let rot_deg = self
-                    .ctrl
-                    .document()
-                    .pattern
-                    .as_ref()
-                    .and_then(|p| p.islands.iter().find(|i| i.id == sel_id))
-                    .map_or(0.0, |i| i.transform.rotation_rad.to_degrees());
-
-                ui.add_space(6.0);
-                ui.separator();
-                ui.strong(format!("Ausgewählte Insel #{}", sel_id + 1));
-                ui.label(format!("Drehung: {rot_deg:.1}°"));
-                ui.horizontal(|ui| {
-                    if ui.button("-90°").clicked() {
-                        self.ctrl.rotate_selected_island_deg(-90.0);
-                    }
-                    if ui.button("-15°").clicked() {
-                        self.ctrl.rotate_selected_island_deg(-15.0);
-                    }
-                    if ui.button("+15°").clicked() {
-                        self.ctrl.rotate_selected_island_deg(15.0);
-                    }
-                    if ui.button("+90°").clicked() {
-                        self.ctrl.rotate_selected_island_deg(90.0);
-                    }
-                });
-                ui.add_space(4.0);
-                ui.label("Laschen dieser Insel:");
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Alle an").clicked() {
-                        self.ctrl
-                            .apply_island_flaps(sel_id, IslandFlapAction::AllOn);
-                    }
-                    if ui.button("Alle aus").clicked() {
-                        self.ctrl
-                            .apply_island_flaps(sel_id, IslandFlapAction::AllOff);
-                    }
-                    if ui.button("Umkehren").clicked() {
-                        self.ctrl
-                            .apply_island_flaps(sel_id, IslandFlapAction::FlipAll);
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Nur Oben").clicked() {
-                        self.ctrl
-                            .apply_island_flaps(sel_id, IslandFlapAction::OnlyTop);
-                    }
-                    if ui.button("Nur Unten").clicked() {
-                        self.ctrl
-                            .apply_island_flaps(sel_id, IslandFlapAction::OnlyBottom);
-                    }
-                    if ui.button("Nur Links").clicked() {
-                        self.ctrl
-                            .apply_island_flaps(sel_id, IslandFlapAction::OnlyLeft);
-                    }
-                    if ui.button("Nur Rechts").clicked() {
-                        self.ctrl
-                            .apply_island_flaps(sel_id, IslandFlapAction::OnlyRight);
-                    }
-                });
+            ui.add_space(4.0);
+            ui.weak("Papier & Rand (mm):");
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::DragValue::new(&mut self.custom_page_w)
+                        .range(50.0..=1500.0)
+                        .speed(1.0)
+                        .prefix("B ")
+                        .max_decimals(0),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut self.custom_page_h)
+                        .range(50.0..=1500.0)
+                        .speed(1.0)
+                        .prefix("H ")
+                        .max_decimals(0),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut self.custom_margin)
+                        .range(0.0..=60.0)
+                        .speed(0.5)
+                        .prefix("R ")
+                        .max_decimals(0),
+                );
+            });
+            if ui.button("Papier anwenden").clicked() {
+                self.ctrl.set_custom_paper_mm(
+                    self.custom_page_w,
+                    self.custom_page_h,
+                    self.custom_margin,
+                );
             }
 
-            // Live hover inspection readout
-            if self.ctrl.interaction.hovered_edge.is_some()
-                || self.ctrl.interaction.hovered_face.is_some()
-            {
-                ui.add_space(6.0);
-                ui.separator();
-                ui.strong("Hover-Inspektion (3D↔2D)");
-                if let Some(eid) = self.ctrl.interaction.hovered_edge {
-                    let pat = self.ctrl.document().pattern.as_ref();
-                    let is_cut = pat.is_some_and(|p| p.cut_edges.contains(&eid));
-                    let pair_id = pat.and_then(|p| {
-                        p.islands
-                            .iter()
-                            .flat_map(|i| i.edges.iter())
-                            .find(|e| e.mesh_edge_id == eid)
-                            .and_then(|e| e.pair_id)
-                    });
-                    let state = if is_cut { "Schnittnaht" } else { "Faltkante" };
-                    if let Some(pid) = pair_id {
-                        ui.label(format!("Kante #{eid} · Paar-ID {pid} ({state})"));
-                    } else {
-                        ui.label(format!("Kante #{eid}: {state}"));
+            ui.add_space(4.0);
+            ui.checkbox(
+                &mut self.ctrl.pdf_options.show_registration_marks,
+                "Passmarken (Ecken)",
+            );
+            ui.checkbox(
+                &mut self.ctrl.pdf_options.show_header_footer,
+                "Kopf-/Fußzeile + 50mm-Test",
+            );
+            ui.checkbox(
+                &mut self.ctrl.pdf_options.skip_empty_pages,
+                "Leere Seiten überspringen",
+            );
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if icon_button(
+                    ui,
+                    Icon::Export,
+                    Some("PDF…"),
+                    true,
+                    "Mehrseitiges 1:1 Druck-PDF exportieren (Ctrl+P)",
+                )
+                .clicked()
+                {
+                    self.export_pdf_dialog();
+                }
+                if icon_button(
+                    ui,
+                    Icon::Export,
+                    Some("SVG…"),
+                    true,
+                    "1:1 Millimeter-SVG exportieren (Ctrl+E)",
+                )
+                .clicked()
+                {
+                    self.export_svg_dialog();
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+
+        // Card 2: Compact Model & Pattern Statistics
+        let doc = self.ctrl.document();
+        let doc_name = doc.name.clone();
+        let mesh_stats = doc.mesh.as_ref().map(foldcraft_core::Mesh::stats);
+        let pat_summary = doc.pattern.as_ref().map(|pat| {
+            (
+                pat.islands.len(),
+                pat.joined_edges.len(),
+                pat.cut_edges.len(),
+                doc.forced_cuts.len(),
+                doc.preferred_joins.len(),
+                pat.total_flap_count(),
+                doc.flap_overrides.len(),
+                pat.sheet_bbox.width(),
+                pat.sheet_bbox.height(),
+                doc.config.scale,
+            )
+        });
+
+        section_card(ui, "Modell- & Bogen-Info", |ui| {
+            ui.strong(&doc_name);
+            ui.add_space(2.0);
+            egui::Grid::new("grid_stats")
+                .num_columns(2)
+                .spacing([12.0, 3.0])
+                .show(ui, |ui| {
+                    if let Some(stats) = mesh_stats {
+                        let size = stats.bbox.size();
+                        ui.weak("Geometrie");
+                        ui.label(format!("{} V · {} △", stats.vertex_count, stats.face_count));
+                        ui.end_row();
+
+                        ui.weak("Kanten");
+                        ui.label(format!(
+                            "{} (B:{} T:{} F:{})",
+                            stats.edge_count,
+                            stats.mountain_edge_count,
+                            stats.valley_edge_count,
+                            stats.flat_edge_count
+                        ));
+                        ui.end_row();
+
+                        ui.weak("Größe (3D)");
+                        ui.label(format!("{:.1} × {:.1} × {:.1}", size.x, size.y, size.z));
+                        ui.end_row();
+                    }
+                    if let Some((
+                        islands,
+                        joined,
+                        cuts,
+                        forced_cuts,
+                        pref_joins,
+                        flaps,
+                        flap_ov,
+                        sw,
+                        sh,
+                        scale,
+                    )) = pat_summary
+                    {
+                        ui.weak("Inseln");
+                        ui.label(format!("{islands} Bauteile"));
+                        ui.end_row();
+
+                        ui.weak("Falt / Schnitt");
+                        ui.label(format!("{joined} / {cuts}"));
+                        ui.end_row();
+
+                        ui.weak("Manuelle Nähte");
+                        ui.label(format!("{forced_cuts} Cut · {pref_joins} Join"));
+                        ui.end_row();
+
+                        ui.weak("Klebelaschen");
+                        ui.label(format!("{flaps} (manuell: {flap_ov})"));
+                        ui.end_row();
+
+                        ui.weak("Bogenfläche");
+                        ui.label(format!("{sw:.0} × {sh:.0} mm"));
+                        ui.end_row();
+
+                        ui.weak("Maßstab");
+                        ui.label(format!("{scale:.3} mm/Einh."));
+                        ui.end_row();
+                    }
+                });
+        });
+
+        ui.add_space(6.0);
+
+        // Card 3: Undo/Redo Command History
+        section_card(ui, "Befehlsverlauf", |ui| {
+            let undo_labels = self.ctrl.engine.undo_labels();
+            let redo_labels = self.ctrl.engine.redo_labels();
+            if undo_labels.is_empty() && redo_labels.is_empty() {
+                ui.weak("Noch keine Aktionen");
+            } else {
+                let mut target_undo: Option<usize> = None;
+                let mut target_redo: Option<usize> = None;
+
+                for (idx, label) in undo_labels.iter().enumerate() {
+                    let is_current = idx + 1 == undo_labels.len();
+                    let prefix = if is_current { "● " } else { "  " };
+                    if ui
+                        .selectable_label(is_current, format!("{prefix}{}. {label}", idx + 1))
+                        .clicked()
+                        && !is_current
+                    {
+                        target_undo = Some(idx + 1);
                     }
                 }
-                if let Some(fid) = self.ctrl.interaction.hovered_face {
-                    ui.label(format!("Dreieck #{fid}"));
+                for (idx, label) in redo_labels.iter().enumerate() {
+                    if ui
+                        .selectable_label(
+                            false,
+                            egui::RichText::new(format!("  ↪ {label}")).weak(),
+                        )
+                        .clicked()
+                    {
+                        target_redo = Some(idx + 1);
+                    }
                 }
-                if let Some(iid) = self.ctrl.interaction.hovered_island {
-                    ui.label(format!("Bauteil-Insel #{}", iid + 1));
+
+                if let Some(len) = target_undo {
+                    self.ctrl.engine.undo_to(len);
+                    self.sync_draft_from_document();
+                    self.ctrl.status_message = "Verlaufsschritt wiederhergestellt".to_string();
+                } else if let Some(steps) = target_redo {
+                    self.ctrl.engine.redo_steps(steps);
+                    self.sync_draft_from_document();
+                    self.ctrl.status_message = "Verlaufsschritt erneut ausgeführt".to_string();
                 }
             }
-
-            // Interactive Undo/Redo Command History
-            ui.add_space(6.0);
-            ui.separator();
-            egui::CollapsingHeader::new("Befehlsverlauf (Undo/Redo)")
-                .default_open(false)
-                .show(ui, |ui| {
-                    let undo_labels = self.ctrl.engine.undo_labels();
-                    let redo_labels = self.ctrl.engine.redo_labels();
-                    if undo_labels.is_empty() && redo_labels.is_empty() {
-                        ui.weak("Noch keine Aktionen");
-                    } else {
-                        let mut target_undo: Option<usize> = None;
-                        let mut target_redo: Option<usize> = None;
-
-                        for (idx, label) in undo_labels.iter().enumerate() {
-                            let is_current = idx + 1 == undo_labels.len();
-                            let prefix = if is_current { "● " } else { "  " };
-                            if ui
-                                .selectable_label(is_current, format!("{prefix}{}. {label}", idx + 1))
-                                .clicked()
-                                && !is_current
-                            {
-                                target_undo = Some(idx + 1);
-                            }
-                        }
-                        for (idx, label) in redo_labels.iter().enumerate() {
-                            if ui
-                                .selectable_label(
-                                    false,
-                                    egui::RichText::new(format!("  ↪ {label}")).weak(),
-                                )
-                                .clicked()
-                            {
-                                target_redo = Some(idx + 1);
-                            }
-                        }
-
-                        if let Some(len) = target_undo {
-                            self.ctrl.engine.undo_to(len);
-                            self.sync_draft_from_document();
-                            self.ctrl.status_message = "Verlaufsschritt wiederhergestellt".to_string();
-                        } else if let Some(steps) = target_redo {
-                            self.ctrl.engine.redo_steps(steps);
-                            self.sync_draft_from_document();
-                            self.ctrl.status_message = "Verlaufsschritt erneut ausgeführt".to_string();
-                        }
-                    }
-                });
-
-            ui.add_space(6.0);
-            ui.separator();
-            egui::CollapsingHeader::new("Darstellung")
-                .default_open(false)
-                .show(ui, |ui| {
-                    ui.strong("3D-Ansicht");
-                    let mut transp = (1.0 - self.ctrl.view_3d.opacity).clamp(0.0, 1.0) * 100.0;
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut transp, 0.0..=100.0)
-                                .text("Transparenz")
-                                .suffix("%")
-                                .max_decimals(0),
-                        )
-                        .changed()
-                    {
-                        self.ctrl.view_3d.opacity = (1.0 - transp / 100.0).clamp(0.0, 1.0);
-                    }
-                    let mut gap_pct = self.ctrl.view_3d.seam_gap.clamp(0.0, 1.0) * 100.0;
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut gap_pct, 0.0..=100.0)
-                                .text("Kachel-Spalt")
-                                .suffix("%")
-                                .max_decimals(0),
-                        )
-                        .on_hover_text(
-                            "Abstand zwischen nicht zusammenhängenden Kacheln an Schnittnähten",
-                        )
-                        .changed()
-                    {
-                        self.ctrl.view_3d.seam_gap = (gap_pct / 100.0).clamp(0.0, 1.0);
-                    }
-                    ui.checkbox(&mut self.ctrl.view_3d.show_dimensions, "3D Bemaßung (mm)");
-                    ui.checkbox(
-                        &mut self.ctrl.view_3d.show_fold_colors,
-                        "Trennlinien (verbundene Kacheln)",
-                    )
-                    .on_hover_text(
-                        "Wenn deaktiviert, werden Trennstriche zusammenhängender Kacheln nur beim Hovern gezeigt",
-                    );
-                    ui.checkbox(&mut self.ctrl.view_3d.show_shaded, "Schattierte Flächen");
-                    ui.checkbox(&mut self.ctrl.view_3d.show_textures, "3D Texturen");
-                    ui.checkbox(&mut self.ctrl.view_3d.show_wireframe, "Drahtgitter");
-                    ui.checkbox(
-                        &mut self.ctrl.view_3d.highlight_cut_seams,
-                        "Schnittkanten hervorheben",
-                    );
-                    ui.checkbox(&mut self.ctrl.view_3d.show_ground_grid, "Bodenraster");
-                    ui.checkbox(&mut self.ctrl.view_3d.backface_culling, "Backface Culling");
-
-                    ui.add_space(4.0);
-                    ui.strong("2D-Schnittbogen");
-                    ui.checkbox(&mut self.ctrl.view_2d.show_page_grid, "Papierseiten");
-                    ui.checkbox(&mut self.ctrl.view_2d.show_page_margins, "Druckränder");
-                    ui.checkbox(&mut self.ctrl.view_2d.fill_islands, "Bauteile füllen");
-                    ui.checkbox(&mut self.ctrl.view_2d.show_textures, "2D Texturen");
-                    ui.checkbox(&mut self.ctrl.view_2d.show_flaps, "Klebelaschen anzeigen");
-                    ui.checkbox(&mut self.ctrl.view_2d.show_edge_ids, "Kanten-Nummern (IDs)");
-                    ui.checkbox(&mut self.ctrl.view_2d.show_island_labels, "Insel-Nummern");
-                    ui.checkbox(&mut self.ctrl.view_2d.show_flat_edges, "Flache Nähte");
-                });
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.strong("Linienlegende");
-            legend_row(ui, to_color32(palette::CUT_LINE_2D), "Schnittkante (2D)");
-            legend_row(ui, to_color32(palette::CUT_LINE_3D), "Schnittnaht (3D orange)");
-            legend_row(ui, to_color32(palette::MOUNTAIN_FOLD), "Bergfalte (rot gestrichelt)");
-            legend_row(ui, to_color32(palette::VALLEY_FOLD), "Talfalte (blau Strich-Punkt)");
-            legend_row(ui, to_color32(palette::HOVER_EDGE), "3D↔2D Hover / Partnernaht");
         });
     }
 
-    fn ui_viewport_3d(&mut self, ui: &mut egui::Ui) -> Rect2 {
+    fn ui_viewport_3d(&mut self, ui: &mut egui::Ui) -> (Rect2, bool) {
         let available = ui.available_size();
         let (response, painter) = ui.allocate_painter(available, Sense::click_and_drag());
         let rect = response.rect;
@@ -1464,18 +1732,18 @@ impl FoldCraftApp {
         let clipped = painter.with_clip_rect(rect);
         paint_scene_3d(&clipped, &scene_3d, &self.gpu_textures);
 
-        clipped.text(
-            rect.min + EguiVec2::new(10.0, 10.0),
-            egui::Align2::LEFT_TOP,
-            format!("3D-Modell · {}", self.ctrl.interaction.tool.label()),
-            egui::FontId::proportional(12.0),
-            to_color32(self.ctrl.theme.overlay_text_color()),
-        );
+        // Calm bottom-left hover inspection pill (only inside hovered viewport, zero sidebar jump!)
+        if response.hovered()
+            && !is_camera_dragging
+            && let Some(summary) = self.format_hover_summary()
+        {
+            paint_hover_pill(&clipped, rect, &summary, self.ctrl.theme == UiTheme::Dark);
+        }
 
-        vp
+        (vp, response.hovered())
     }
 
-    fn ui_viewport_2d(&mut self, ui: &mut egui::Ui) -> Rect2 {
+    fn ui_viewport_2d(&mut self, ui: &mut egui::Ui) -> (Rect2, bool) {
         let available = ui.available_size();
         let (response, painter) = ui.allocate_painter(available, Sense::click_and_drag());
         let rect = response.rect;
@@ -1636,45 +1904,24 @@ impl FoldCraftApp {
         }
 
         let scene_2d = self.ctrl.build_scene_2d_for_viewport(vp);
+        self.last_page_cols = scene_2d.page_cols;
+        self.last_page_rows = scene_2d.page_rows;
         self.last_overlap_count = scene_2d.overlapping_islands.len();
         self.last_margin_warn_count = scene_2d.out_of_margin_islands.len();
 
         let clipped = painter.with_clip_rect(rect);
         paint_scene_2d(&clipped, &scene_2d, &self.gpu_textures);
 
-        clipped.text(
-            rect.min + EguiVec2::new(10.0, 10.0),
-            egui::Align2::LEFT_TOP,
-            format!(
-                "2D-Schnittbogen ({}×{} Seiten · {:.0}%)",
-                scene_2d.page_cols,
-                scene_2d.page_rows,
-                self.ctrl.camera_2d.pixels_per_mm * 26.458
-            ),
-            egui::FontId::proportional(12.0),
-            to_color32(self.ctrl.theme.overlay_text_color()),
-        );
-
-        // Live top-right warning badge in 2D viewport
-        if self.last_overlap_count > 0 {
-            clipped.text(
-                egui::pos2(rect.max.x - 10.0, rect.min.y + 10.0),
-                egui::Align2::RIGHT_TOP,
-                format!("⚠ {} Überlappung(en)", self.last_overlap_count),
-                egui::FontId::proportional(12.0),
-                to_color32(palette::OVERLAP_WARNING),
-            );
-        } else if self.last_margin_warn_count > 0 {
-            clipped.text(
-                egui::pos2(rect.max.x - 10.0, rect.min.y + 10.0),
-                egui::Align2::RIGHT_TOP,
-                format!("⚠ {} Insel(n) am Rand", self.last_margin_warn_count),
-                egui::FontId::proportional(12.0),
-                to_color32(palette::MARGIN_WARNING),
-            );
+        // Calm bottom-left hover inspection pill (only inside hovered viewport, zero sidebar jump!)
+        if response.hovered()
+            && !self.ctrl.is_dragging_island()
+            && !self.ctrl.is_dragging_flap_marquee()
+            && let Some(summary) = self.format_hover_summary()
+        {
+            paint_hover_pill(&clipped, rect, &summary, self.ctrl.theme == UiTheme::Dark);
         }
 
-        vp
+        (vp, response.hovered())
     }
 
     fn ui_shortcuts_window(&mut self, ctx: &egui::Context) {
@@ -1692,7 +1939,10 @@ impl FoldCraftApp {
                     .show(ui, |ui| {
                         for (key, desc) in [
                             ("Ctrl+O", "3D-Modell (.obj/.stl) oder .foldcraft-Projekt öffnen"),
-                            ("Ctrl+S", "Projekt direkt speichern (überschreibt aktuelle .foldcraft-Datei)"),
+                            (
+                                "Ctrl+S",
+                                "Projekt direkt speichern (überschreibt aktuelle .foldcraft-Datei)",
+                            ),
                             ("Ctrl+Shift+S", "Projekt unter neuem Namen speichern…"),
                             ("Ctrl+P", "Mehrseitiges 1:1 Druck-PDF exportieren"),
                             ("Ctrl+E", "1:1 Millimeter-SVG exportieren"),
@@ -1742,38 +1992,115 @@ impl eframe::App for FoldCraftApp {
         if self.show_inspector {
             egui::Panel::right("inspector_panel")
                 .resizable(true)
-                .default_size(276.0)
-                .min_size(220.0)
+                .default_size(286.0)
+                .min_size(240.0)
                 .show(ui, |ui| {
-                    self.ui_inspector(ui);
+                    let tab_frame = egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(4, 4))
+                        .stroke(egui::Stroke::NONE);
+                    egui::Panel::top("inspector_tabs_bar")
+                        .frame(tab_frame)
+                        .show(ui, |ui| {
+                            self.ui_inspector_tabs(ui);
+                        });
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            self.ui_inspector_body(ui);
+                        });
                 });
         }
+
+        let mut hovered_3d = false;
+        let mut hovered_2d = false;
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
                 let default_left = (ui.available_width() * 0.48).max(240.0);
+                let vp_bar_frame = header_bar_frame(ui);
+
                 egui::Panel::left("viewport_3d_panel")
                     .resizable(true)
                     .default_size(default_left)
-                    .min_size(200.0)
+                    .min_size(220.0)
                     .frame(egui::Frame::NONE)
                     .show(ui, |ui| {
-                        let _ = self.ui_viewport_3d(ui);
+                        egui::Panel::top("vp3d_header")
+                            .frame(vp_bar_frame)
+                            .show(ui, |ui| {
+                                self.ui_viewport_3d_header(ui);
+                            });
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ui, |ui| {
+                                let (_, h3) = self.ui_viewport_3d(ui);
+                                hovered_3d = h3;
+                            });
                     });
 
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
                     .show(ui, |ui| {
-                        let _ = self.ui_viewport_2d(ui);
+                        egui::Panel::top("vp2d_header")
+                            .frame(vp_bar_frame)
+                            .show(ui, |ui| {
+                                self.ui_viewport_2d_header(ui);
+                            });
+                        if self.has_2d_context_selection() {
+                            egui::Panel::bottom("vp2d_context_bar")
+                                .frame(vp_bar_frame)
+                                .show(ui, |ui| {
+                                    self.ui_viewport_2d_context_bar(ui);
+                                });
+                        }
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ui, |ui| {
+                                let (_, h2) = self.ui_viewport_2d(ui);
+                                hovered_2d = h2;
+                            });
                     });
             });
+
+        if !hovered_3d
+            && !hovered_2d
+            && !self.ctrl.is_dragging_island()
+            && !self.ctrl.is_dragging_flap_marquee()
+            && (self.ctrl.interaction.hovered_edge.is_some()
+                || self.ctrl.interaction.hovered_face.is_some()
+                || self.ctrl.interaction.hovered_island.is_some())
+        {
+            self.ctrl.clear_hover();
+        }
     }
+}
+
+fn header_bar_frame(ui: &egui::Ui) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(ui.visuals().panel_fill)
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .stroke(egui::Stroke::new(
+            1.0,
+            ui.visuals().widgets.noninteractive.bg_stroke.color,
+        ))
+}
+
+fn section_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .corner_radius(egui::CornerRadius::same(6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.strong(title);
+            ui.add_space(4.0);
+            add_contents(ui);
+        });
 }
 
 fn legend_row(ui: &mut egui::Ui, color: Color32, text: &str) {
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 10.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(EguiVec2::new(14.0, 10.0), Sense::hover());
         ui.painter()
             .rect_filled(rect, egui::CornerRadius::same(2), color);
         ui.label(text);

@@ -7,6 +7,7 @@
 //! Metal on macOS, Vulkan on Linux).
 
 mod app;
+mod icons;
 mod painter;
 
 use std::path::PathBuf;
