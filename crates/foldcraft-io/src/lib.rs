@@ -6,7 +6,9 @@
 //! - Millimeter-accurate `.svg` & multi-page 1:1 `.pdf` vector exporters (with baked UV textures & bleed)
 //! - Self-contained `.foldcraft` project files
 
+mod dxf;
 mod error;
+pub mod gltf;
 pub mod image_codec;
 pub mod mtl;
 pub mod obj;
@@ -20,13 +22,15 @@ use std::path::Path;
 
 use foldcraft_core::Mesh;
 
+pub use dxf::{DxfExportOptions, export_dxf, write_dxf_file};
 pub use error::IoError;
+pub use gltf::{load_gltf, parse_gltf_bytes};
 pub use image_codec::{base64_decode, base64_encode, decode_image_bytes, decode_image_file, encode_png};
 pub use mtl::{load_mtl, parse_mtl, write_mtl_and_textures};
 pub use obj::{load_obj, mesh_to_obj, parse_obj, parse_obj_with_base_dir, write_obj_with_materials};
 pub use pdf::{
     PdfExportOptions, PdfExportSummary, export_pdf_bytes, export_pdf_bytes_with_materials,
-    write_pdf_file, write_pdf_file_with_materials,
+    parse_page_range, write_pdf_file, write_pdf_file_with_materials,
 };
 pub use project::{load_project_file, parse_project, save_project_file, serialize_project};
 pub use stl::{load_stl, mesh_to_stl_binary, parse_stl};
@@ -36,7 +40,7 @@ pub use svg::{
 };
 pub use texture_bake::{BakedIslandImage, bake_island_texture};
 
-/// Loads a 3D mesh from disk, detecting `.obj` or `.stl` by file extension.
+/// Loads a 3D mesh from disk, detecting `.obj`, `.stl`, `.gltf`, or `.glb` by file extension.
 pub fn load_mesh_file(path: &Path) -> Result<Mesh, IoError> {
     let ext = path
         .extension()
@@ -46,6 +50,7 @@ pub fn load_mesh_file(path: &Path) -> Result<Mesh, IoError> {
     match ext.as_str() {
         "obj" => load_obj(path),
         "stl" => load_stl(path),
+        "glb" | "gltf" => load_gltf(path),
         other => Err(IoError::UnsupportedFormat(other.to_string())),
     }
 }

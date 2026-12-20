@@ -10,11 +10,16 @@ use foldcraft_core::{
     MultiFlapAction, ScaleAxis, UnfoldStrategy, find_edge_loop, find_seam_chain, primitives,
 };
 use foldcraft_io::{
-    PdfExportOptions, PdfExportSummary, SvgExportOptions, load_mesh_file, load_project_file,
-    save_project_file, write_pdf_file_with_materials, write_svg_file_with_materials,
+    DxfExportOptions, PdfExportOptions, PdfExportSummary, SvgExportOptions, load_mesh_file,
+    load_project_file, save_project_file, write_dxf_file, write_pdf_file_with_materials,
+    write_svg_file_with_materials,
 };
 use foldcraft_math::{Transform2D, Vec2};
 
+use crate::persistence::{
+    MAX_RECENT_FILES, default_autosave_path, default_recent_files_store_path,
+    load_recent_files_from_path, normalize_recent_path, save_recent_files_to_path,
+};
 use crate::{
     InteractionState, IslandAlignMode, OrbitCamera3D, PaperPreset, Rect2, Scene2D, Scene3D,
     SheetCamera2D, ToolMode, UiTheme, View2DOptions, View3DOptions, build_scene_2d_full,
@@ -84,6 +89,8 @@ pub struct AppController {
     pub view_3d: View3DOptions,
     pub view_2d: View2DOptions,
     pub pdf_options: PdfExportOptions,
+    /// Export SVG with Inkscape/Cricut/Silhouette layer attributes and without fills/labels/background.
+    pub svg_plotter_mode: bool,
     pub interaction: InteractionState,
     pub paper_preset: PaperPreset,
     pub scale_axis: ScaleAxis,
@@ -123,6 +130,7 @@ impl Default for AppController {
             view_3d: View3DOptions::default(),
             view_2d: View2DOptions::default(),
             pdf_options: PdfExportOptions::default(),
+            svg_plotter_mode: false,
             interaction: InteractionState::default(),
             paper_preset: PaperPreset::A4,
             scale_axis: ScaleAxis::Height,
@@ -488,11 +496,29 @@ impl AppController {
             color_flaps: doc.config.flaps.color_flaps,
             show_island_labels: self.view_2d.show_island_labels,
             show_edge_ids: self.view_2d.show_edge_ids,
+            plotter_mode: self.svg_plotter_mode,
             ..SvgExportOptions::default()
         };
         write_svg_file_with_materials(path, pattern, materials, &doc.name, &opts)
             .map_err(|e| format!("SVG-Export fehlgeschlagen: {e}"))?;
         self.status_message = format!("SVG exportiert: {}", path.display());
+        Ok(())
+    }
+
+    /// Exports the currently unfolded 2D pattern as an ASCII DXF R12 file with semantic layers.
+    pub fn export_dxf_file(&mut self, path: &Path) -> Result<(), String> {
+        let doc = self.engine.document();
+        let pattern = doc
+            .pattern
+            .as_ref()
+            .ok_or_else(|| "Kein abgewickeltes Schnittmuster vorhanden".to_string())?;
+        let opts = DxfExportOptions {
+            show_flaps: self.view_2d.show_flaps && doc.config.flaps.enabled,
+            show_flat_edges: self.view_2d.show_flat_edges,
+        };
+        write_dxf_file(path, pattern, &opts)
+            .map_err(|e| format!("DXF-Export fehlgeschlagen: {e}"))?;
+        self.status_message = format!("DXF exportiert: {}", path.display());
         Ok(())
     }
 
@@ -2340,8 +2366,6 @@ impl AppController {
     }
 }
 
-const MAX_RECENT_FILES: usize = 10;
-
 fn paper_preset_for_dims(width_mm: f64, height_mm: f64) -> PaperPreset {
     for preset in [PaperPreset::A4, PaperPreset::A3, PaperPreset::Letter] {
         let (pw, ph) = preset.dimensions_mm();
@@ -2350,90 +2374,5 @@ fn paper_preset_for_dims(width_mm: f64, height_mm: f64) -> PaperPreset {
         }
     }
     PaperPreset::Custom
-}
-
-fn normalize_recent_path(path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(path)
-    } else {
-        path.to_path_buf()
-    }
-}
-
-fn default_recent_files_store_path() -> Option<PathBuf> {
-    if cfg!(target_os = "windows") {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return Some(PathBuf::from(appdata).join("FoldCraft").join("recent_files.txt"));
-        }
-        return std::env::var_os("USERPROFILE")
-            .map(|home| PathBuf::from(home).join(".foldcraft_recent.txt"));
-    }
-    if cfg!(target_os = "macos") {
-        return std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("FoldCraft")
-                .join("recent_files.txt")
-        });
-    }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("foldcraft").join("recent_files.txt"));
-    }
-    std::env::var_os("HOME").map(|home| {
-        PathBuf::from(home)
-            .join(".config")
-            .join("foldcraft")
-            .join("recent_files.txt")
-    })
-}
-
-fn default_autosave_path() -> Option<PathBuf> {
-    default_recent_files_store_path()
-        .and_then(|p| p.parent().map(|dir| dir.join("autosave.foldcraft")))
-}
-
-fn load_recent_files_from_path(path: &Path) -> Vec<PathBuf> {
-    let Ok(content) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let pb = PathBuf::from(trimmed);
-        if !out.contains(&pb) {
-            out.push(pb);
-            if out.len() >= MAX_RECENT_FILES {
-                break;
-            }
-        }
-    }
-    out
-}
-
-fn save_recent_files_to_path(path: &Path, files: &[PathBuf]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let mut content = String::new();
-    for file in files.iter().take(MAX_RECENT_FILES) {
-        if let Some(s) = file.to_str()
-            && !s.contains('\n')
-            && !s.contains('\r')
-        {
-            content.push_str(s);
-            content.push('\n');
-        }
-    }
-    fs::write(path, content)
 }
 

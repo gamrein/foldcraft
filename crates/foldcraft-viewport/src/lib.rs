@@ -9,6 +9,7 @@
 mod camera2d;
 mod camera3d;
 mod controller;
+mod persistence;
 mod picking;
 mod preview;
 mod render2d;

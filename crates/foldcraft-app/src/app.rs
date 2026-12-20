@@ -54,6 +54,7 @@ pub struct FoldCraftApp {
     last_page_rows: usize,
     last_overlap_count: usize,
     last_margin_warn_count: usize,
+    pdf_page_range_input: String,
 }
 
 impl FoldCraftApp {
@@ -90,6 +91,7 @@ impl FoldCraftApp {
             last_page_rows: 1,
             last_overlap_count: 0,
             last_margin_warn_count: 0,
+            pdf_page_range_input: String::new(),
         }
     }
 
@@ -225,8 +227,19 @@ impl FoldCraftApp {
             .new_file_dialog()
             .set_title("3D-Modell oder Projekt öffnen")
             .add_filter(
-                "3D-Modelle & Projekte (OBJ, STL, FoldCraft)",
-                &["obj", "stl", "foldcraft", "OBJ", "STL", "FOLDCRAFT"],
+                "3D-Modelle & Projekte (OBJ, STL, glTF/GLB, FoldCraft)",
+                &[
+                    "obj",
+                    "stl",
+                    "gltf",
+                    "glb",
+                    "foldcraft",
+                    "OBJ",
+                    "STL",
+                    "GLTF",
+                    "GLB",
+                    "FOLDCRAFT",
+                ],
             )
             .pick_file();
         if let Some(path) = picked {
@@ -313,7 +326,28 @@ impl FoldCraftApp {
         }
     }
 
+    fn export_dxf_dialog(&mut self) {
+        let default_name = format!("{}.dxf", self.ctrl.document().name.replace(' ', "_"));
+        let picked = self
+            .new_file_dialog()
+            .set_title("Schnittmuster als DXF R12 exportieren (Plotter/CAD)")
+            .set_file_name(&default_name)
+            .add_filter("DXF CAD/Plotter", &["dxf"])
+            .save_file();
+        if let Some(path) = picked
+            && let Err(err) = self.ctrl.export_dxf_file(&path)
+        {
+            self.ctrl.status_message = err;
+        }
+    }
+
     fn export_pdf_dialog(&mut self) {
+        let trimmed = self.pdf_page_range_input.trim();
+        self.ctrl.pdf_options.page_range = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
         let default_name = format!("{}.pdf", self.ctrl.document().name.replace(' ', "_"));
         let picked = self
             .new_file_dialog()
@@ -488,6 +522,10 @@ impl FoldCraftApp {
                 if ui.button("Als SVG exportieren… (Ctrl+E)").clicked() {
                     ui.close();
                     self.export_svg_dialog();
+                }
+                if ui.button("Als DXF exportieren… (Plotter/CAD)").clicked() {
+                    ui.close();
+                    self.export_dxf_dialog();
                 }
                 ui.separator();
                 if ui.button("Beenden").clicked() {
@@ -686,6 +724,10 @@ impl FoldCraftApp {
                 if ui.button("Als SVG exportieren… (Ctrl+E)").clicked() {
                     ui.close();
                     self.export_svg_dialog();
+                }
+                if ui.button("Als DXF exportieren… (Plotter/CAD)").clicked() {
+                    ui.close();
+                    self.export_dxf_dialog();
                 }
             });
 
@@ -1672,6 +1714,23 @@ impl FoldCraftApp {
                 &mut self.ctrl.pdf_options.skip_empty_pages,
                 "Leere Seiten überspringen",
             );
+            ui.checkbox(
+                &mut self.ctrl.svg_plotter_mode,
+                "Plotter-SVG (Inkscape-Ebenen, ohne Füllung)",
+            )
+            .on_hover_text(
+                "Exportiert SVG mit Ebenen für Cricut, Silhouette & Inkscape ohne Hintergrund/Text",
+            );
+
+            ui.horizontal(|ui| {
+                ui.label("PDF-Seiten:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.pdf_page_range_input)
+                        .desired_width(96.0)
+                        .hint_text("Alle (z.B. 1-3, 5)"),
+                )
+                .on_hover_text("Optionaler Seitenbereich beim Nachdrucken, z.B. 1-3, 5");
+            });
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -1696,6 +1755,17 @@ impl FoldCraftApp {
                 .clicked()
                 {
                     self.export_svg_dialog();
+                }
+                if icon_button(
+                    ui,
+                    Icon::Export,
+                    Some("DXF…"),
+                    true,
+                    "DXF R12 mit Ebenen CUT / MOUNTAIN_FOLD / VALLEY_FOLD exportieren",
+                )
+                .clicked()
+                {
+                    self.export_dxf_dialog();
                 }
             });
         });

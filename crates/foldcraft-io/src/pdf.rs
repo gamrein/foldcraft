@@ -53,6 +53,8 @@ pub struct PdfExportOptions {
     pub show_header_footer: bool,
     /// Skip grid pages that contain no island geometry.
     pub skip_empty_pages: bool,
+    /// Optional 1-based page selection (e.g. `"1-3, 5"`). `None` or empty exports all active pages.
+    pub page_range: Option<String>,
 }
 
 impl Default for PdfExportOptions {
@@ -74,8 +76,63 @@ impl Default for PdfExportOptions {
             show_registration_marks: true,
             show_header_footer: true,
             skip_empty_pages: true,
+            page_range: None,
         }
     }
+}
+
+/// Parses a 1-based page selection string such as `"1-3, 5"`, `"-2"`, or `"4-"` into
+/// a sorted, deduplicated list of valid 1-based page numbers within `1..=total_pages`.
+#[must_use]
+pub fn parse_page_range(spec: &str, total_pages: usize) -> Vec<usize> {
+    if total_pages == 0 {
+        return Vec::new();
+    }
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return (1..=total_pages).collect();
+    }
+
+    let mut pages = Vec::new();
+    for part in trimmed.split([',', ';']) {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = token.split_once('-') {
+            let start = if start_s.trim().is_empty() {
+                1
+            } else if let Ok(v) = start_s.trim().parse::<usize>() {
+                v
+            } else {
+                continue;
+            };
+            let end = if end_s.trim().is_empty() {
+                total_pages
+            } else if let Ok(v) = end_s.trim().parse::<usize>() {
+                v
+            } else {
+                continue;
+            };
+            if start == 0 && end == 0 {
+                continue;
+            }
+            let lo = start.min(end).max(1);
+            let hi = start.max(end).min(total_pages);
+            if lo <= hi {
+                pages.extend(lo..=hi);
+            }
+        } else if let Ok(page) = token.parse::<usize>()
+            && page >= 1
+            && page <= total_pages
+        {
+            pages.push(page);
+        }
+    }
+
+    pages.sort_unstable();
+    pages.dedup();
+    pages
 }
 
 /// Summary metadata returned after exporting a multi-page PDF.
@@ -135,6 +192,14 @@ pub fn export_pdf_bytes_with_materials(
         active_pages.push((0, 0));
     }
 
+    let total_unfiltered = active_pages.len();
+    let selected_indices: Vec<usize> = options
+        .page_range
+        .as_deref()
+        .map(|spec| parse_page_range(spec, total_unfiltered))
+        .filter(|list| !list.is_empty())
+        .unwrap_or_else(|| (1..=total_unfiltered).collect());
+
     // Bake per-island UV textures once and share them across all PDF pages that intersect each island.
     let mut baked_images: Vec<(usize, BakedIslandImage)> = Vec::new();
     if options.fill_faces && options.show_textures && !materials.is_empty() {
@@ -147,11 +212,10 @@ pub fn export_pdf_bytes_with_materials(
         }
     }
 
-    let total_pages = active_pages.len();
-    let page_streams: Vec<String> = active_pages
+    let page_streams: Vec<String> = selected_indices
         .iter()
-        .enumerate()
-        .map(|(page_idx, &(col, row))| {
+        .map(|&page_num| {
+            let (col, row) = active_pages[page_num - 1];
             build_page_stream(
                 pattern,
                 materials,
@@ -159,8 +223,8 @@ pub fn export_pdf_bytes_with_materials(
                 title,
                 options,
                 PageGeometry {
-                    page_num: page_idx + 1,
-                    total_pages,
+                    page_num,
+                    total_pages: total_unfiltered,
                     col,
                     row,
                     width_mm: pw,
@@ -179,7 +243,7 @@ pub fn export_pdf_bytes_with_materials(
         ph * PT_PER_MM,
     );
     let summary = PdfExportSummary {
-        page_count: total_pages,
+        page_count: selected_indices.len(),
         grid_cols,
         grid_rows,
         byte_len: bytes.len(),
@@ -967,5 +1031,24 @@ mod tests {
         );
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains(&format!("/Count {}", summary.page_count)));
+
+        let filtered_opts = PdfExportOptions {
+            page_range: Some("1, 3".to_string()),
+            ..PdfExportOptions::default()
+        };
+        let (filtered_bytes, filtered_summary) =
+            export_pdf_bytes(pat, &doc.config, &doc.name, &filtered_opts);
+        assert_eq!(filtered_summary.page_count, 2);
+        let filtered_text = String::from_utf8_lossy(&filtered_bytes);
+        assert!(filtered_text.contains("/Count 2"));
+    }
+
+    #[test]
+    fn parses_page_range_specs() {
+        assert_eq!(parse_page_range("", 5), vec![1, 2, 3, 4, 5]);
+        assert_eq!(parse_page_range("1-3, 5", 5), vec![1, 2, 3, 5]);
+        assert_eq!(parse_page_range("4, 2-3, 2, 99", 5), vec![2, 3, 4]);
+        assert_eq!(parse_page_range("-2, 4-", 5), vec![1, 2, 4, 5]);
+        assert_eq!(parse_page_range("99", 5), [] as [usize; 0]);
     }
 }
