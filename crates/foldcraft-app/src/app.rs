@@ -103,6 +103,7 @@ impl FoldCraftApp {
         self.custom_page_w = cfg.page_width_mm;
         self.custom_page_h = cfg.page_height_mm;
         self.custom_margin = cfg.page_margin_mm;
+        self.island_spacing_draft = cfg.island_spacing_mm;
         self.strategy_draft = cfg.strategy;
         self.side_rule_draft = cfg.flaps.side_rule;
         self.max_bend_draft = cfg.strip_max_bend_deg;
@@ -338,6 +339,24 @@ impl FoldCraftApp {
             .save_file();
         if let Some(path) = picked
             && let Err(err) = self.ctrl.export_dxf_file(&path)
+        {
+            self.ctrl.status_message = err;
+        }
+    }
+
+    fn export_guide_pdf_dialog(&mut self) {
+        let default_name = format!(
+            "{}_anleitung.pdf",
+            self.ctrl.document().name.replace(' ', "_")
+        );
+        let picked = self
+            .new_file_dialog()
+            .set_title("Bauanleitung als farbiges PDF exportieren (A4)")
+            .set_file_name(&default_name)
+            .add_filter("PDF-Bauanleitung", &["pdf"])
+            .save_file();
+        if let Some(path) = picked
+            && let Err(err) = self.ctrl.export_guide_pdf_file(&path)
         {
             self.ctrl.status_message = err;
         }
