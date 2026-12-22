@@ -945,6 +945,22 @@ impl AppController {
         }
     }
 
+    /// Updates minimum island clearance (mm) and re-packs islands without losing manual edits.
+    pub fn set_island_spacing_mm(&mut self, spacing_mm: f64) {
+        self.cancel_island_drag();
+        let clamped = spacing_mm.clamp(0.0, 50.0);
+        match self.engine.execute(Command::SetIslandSpacing(clamped)) {
+            Ok(()) => {
+                self.needs_fit_2d = true;
+                self.status_message =
+                    format!("Insel-Abstand: {clamped:.1} mm (neu angeordnet)");
+            }
+            Err(err) => {
+                self.status_message = format!("Abstand-Fehler: {err}");
+            }
+        }
+    }
+
     /// Cuts or joins an entire 3D edge loop starting at `edge_id` in one Undo step.
     pub fn toggle_edge_loop(&mut self, edge_id: usize) {
         self.cancel_island_drag();

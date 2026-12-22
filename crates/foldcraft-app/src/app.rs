@@ -35,6 +35,7 @@ pub struct FoldCraftApp {
     custom_page_w: f64,
     custom_page_h: f64,
     custom_margin: f64,
+    island_spacing_draft: f64,
     strategy_draft: UnfoldStrategy,
     side_rule_draft: FlapSideRule,
     max_bend_draft: f64,
@@ -72,6 +73,7 @@ impl FoldCraftApp {
             custom_page_w: cfg.page_width_mm,
             custom_page_h: cfg.page_height_mm,
             custom_margin: cfg.page_margin_mm,
+            island_spacing_draft: cfg.island_spacing_mm,
             strategy_draft: cfg.strategy,
             side_rule_draft: cfg.flaps.side_rule,
             max_bend_draft: cfg.strip_max_bend_deg,
@@ -1700,6 +1702,29 @@ impl FoldCraftApp {
                     self.custom_margin,
                 );
             }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Min. Abstand (mm):");
+                let resp = ui.add(
+                    egui::DragValue::new(&mut self.island_spacing_draft)
+                        .range(0.0..=50.0)
+                        .speed(0.5)
+                        .max_decimals(1),
+                );
+                if resp.lost_focus()
+                    || (resp.changed() && !ui.input(|i| i.pointer.any_down()))
+                    || ui
+                        .button("Anordnen")
+                        .on_hover_text(
+                            "Inseln papiersparend anordnen und Klebekanten/Laschen aufeinander ausrichten",
+                        )
+                        .clicked()
+                {
+                    self.ctrl
+                        .set_island_spacing_mm(self.island_spacing_draft);
+                }
+            });
 
             ui.add_space(4.0);
             ui.checkbox(

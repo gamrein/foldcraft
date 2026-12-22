@@ -4825,10 +4825,145 @@ fn compute_adjacency_order(
     order
 }
 
+#[derive(Clone, Copy)]
+struct CutEdgeLocal {
+    island_idx: usize,
+    /// Midpoint relative to the island's `local_bbox.min`.
+    mid: Vec2,
+    /// Unit outward normal pointing away from the island interior (toward the gluing partner).
+    outward: Vec2,
+    len: f64,
+    has_flap: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SeamAnchor {
+    nbr_mid: Vec2,
+    nbr_out: Vec2,
+    my_mid_raw: Vec2,
+    my_out_raw: Vec2,
+    weight: f64,
+}
+
+struct RotatedAnchor {
+    my_mid_rot: Vec2,
+    nbr_mid: Vec2,
+    nbr_out: Vec2,
+    facing_cost: f64,
+    weight: f64,
+}
+
+fn rotate_cardinal_vec(v: Vec2, rot_k: u8) -> Vec2 {
+    match rot_k & 3 {
+        0 => v,
+        1 => Vec2::new(-v.y, v.x),
+        2 => Vec2::new(-v.x, -v.y),
+        _ => Vec2::new(v.y, -v.x),
+    }
+}
+
+fn rotate_cardinal_point(p: Vec2, raw_w: f64, raw_h: f64, rot_k: u8) -> Vec2 {
+    match rot_k & 3 {
+        0 => p,
+        1 => Vec2::new(raw_h - p.y, p.x),
+        2 => Vec2::new(raw_w - p.x, raw_h - p.y),
+        _ => Vec2::new(p.y, raw_w - p.x),
+    }
+}
+
+fn rotated_size(raw_w: f64, raw_h: f64, rot_k: u8) -> (f64, f64) {
+    if rot_k & 1 == 0 {
+        (raw_w, raw_h)
+    } else {
+        (raw_h, raw_w)
+    }
+}
+
+/// Computes a unit outward normal for a cut edge in island-local 2D coordinates.
+fn cut_edge_outward_normal(island: &UnfoldedIsland, edge: &IslandEdge) -> Vec2 {
+    let mid = (edge.p0 + edge.p1) * 0.5;
+    let Some(dir) = (edge.p1 - edge.p0).normalized() else {
+        return Vec2::new(0.0, 1.0);
+    };
+    let perp = Vec2::new(-dir.y, dir.x);
+
+    // If a glue flap is attached to this edge, the flap centroid directly gives the outward side.
+    if let Some(flap) = island
+        .flaps
+        .iter()
+        .find(|f| f.mesh_edge_id == edge.mesh_edge_id)
+    {
+        let mut fc = Vec2::ZERO;
+        for &p in &flap.polygon {
+            fc += p;
+        }
+        if !flap.polygon.is_empty() {
+            fc = fc * (1.0 / (flap.polygon.len() as f64));
+            let to_flap = fc - mid;
+            if to_flap.length_sq() > 1e-9 {
+                return if to_flap.dot(perp) >= 0.0 { perp } else { -perp };
+            }
+        }
+    }
+
+    // Otherwise orient away from the owning triangle's centroid (exact even for concave islands).
+    let mut best_face: Option<(f64, Vec2)> = None;
+    for f in &island.faces {
+        let mut d0 = f64::INFINITY;
+        let mut d1 = f64::INFINITY;
+        for &v in &f.vertices_2d {
+            d0 = d0.min((v - edge.p0).length_sq());
+            d1 = d1.min((v - edge.p1).length_sq());
+        }
+        let err = d0 + d1;
+        if best_face.is_none_or(|(be, _)| err < be) {
+            best_face = Some((err, tri_centroid_2d(f.vertices_2d)));
+        }
+    }
+    if let Some((_, face_c)) = best_face {
+        let to_face = face_c - mid;
+        if to_face.length_sq() > 1e-12 {
+            return if to_face.dot(perp) < 0.0 { perp } else { -perp };
+        }
+    }
+    perp
+}
+
+/// Maps each `mesh_edge_id` to its cut-edge occurrences (midpoint relative to `local_bbox.min`).
+fn build_cut_edge_map(islands: &[UnfoldedIsland]) -> HashMap<usize, Vec<CutEdgeLocal>> {
+    let mut map: HashMap<usize, Vec<CutEdgeLocal>> = HashMap::new();
+    for (idx, island) in islands.iter().enumerate() {
+        let origin = if island.local_bbox.is_valid() {
+            island.local_bbox.min
+        } else {
+            Vec2::ZERO
+        };
+        for edge in &island.edges {
+            if edge.kind == PatternEdgeKind::Cut {
+                let len = edge.p0.distance(edge.p1);
+                if len <= 1e-6 {
+                    continue;
+                }
+                let mid = (edge.p0 + edge.p1) * 0.5 - origin;
+                let outward = cut_edge_outward_normal(island, edge);
+                map.entry(edge.mesh_edge_id).or_default().push(CutEdgeLocal {
+                    island_idx: idx,
+                    mid,
+                    outward,
+                    len,
+                    has_flap: edge.has_flap,
+                });
+            }
+        }
+    }
+    map
+}
+
 struct MaxRectsPage {
     free_rects: Vec<BBox2>,
-    /// Placed items on this page: `(island_idx, page_local_bbox, rotated_90)`.
-    placed: Vec<(usize, BBox2, bool)>,
+    used_bbox: BBox2,
+    /// Placed items on this page: `(island_idx, page_local_bbox, rot_k)`.
+    placed: Vec<(usize, BBox2, u8)>,
 }
 
 impl MaxRectsPage {
@@ -4838,62 +4973,150 @@ impl MaxRectsPage {
                 min: Vec2::new(margin, margin),
                 max: Vec2::new(margin + usable_w, margin + usable_h),
             }],
+            used_bbox: BBox2::empty(),
             placed: Vec::new(),
         }
     }
 
-    /// Finds the best placement `(min_pt, w, h, rot_90, score)` inside this page's free rects,
-    /// pulling gluing partners close together and aligning parallel strip orientations.
-    #[allow(clippy::too_many_arguments)]
+    fn used_area(&self) -> f64 {
+        if self.used_bbox.is_valid() {
+            self.used_bbox.width() * self.used_bbox.height()
+        } else {
+            0.0
+        }
+    }
+
+    /// Finds the best placement `(min_pt, w, h, rot_k, score)` inside this page's free rects,
+    /// testing all 4 cardinal rotations (`0°/90°/180°/270°`) so glued edges and flaps face
+    /// each other closely while keeping the used paper area compact.
+    #[allow(clippy::too_many_lines)]
     fn find_best_slot(
         &self,
         raw_w: f64,
         raw_h: f64,
-        neighbor_target: Option<Vec2>,
-        preferred_rot_90: Option<bool>,
-    ) -> Option<(Vec2, f64, f64, bool, f64)> {
-        let mut best: Option<(Vec2, f64, f64, bool, f64)> = None;
-        let orientations = [(false, raw_w, raw_h), (true, raw_h, raw_w)];
+        anchors: &[SeamAnchor],
+        spacing: f64,
+    ) -> Option<(Vec2, f64, f64, u8, f64)> {
+        let mut best: Option<(Vec2, f64, f64, u8, f64)> = None;
+        let old_area = self.used_area();
+        let total_w: f64 = anchors.iter().map(|a| a.weight).sum();
 
-        for &fr in &self.free_rects {
-            let fw = fr.width();
-            let fh = fr.height();
-            for (rot_90, w, h) in orientations {
+        for rot_k in 0..4u8 {
+            let (w, h) = rotated_size(raw_w, raw_h, rot_k);
+            let rot_anchors: Vec<RotatedAnchor> = anchors
+                .iter()
+                .map(|a| {
+                    let my_mid_rot = rotate_cardinal_point(a.my_mid_raw, raw_w, raw_h, rot_k);
+                    let my_out_rot = rotate_cardinal_vec(a.my_out_raw, rot_k);
+                    RotatedAnchor {
+                        my_mid_rot,
+                        nbr_mid: a.nbr_mid,
+                        nbr_out: a.nbr_out,
+                        // 0.0 when outward normals are anti-parallel (edges/flaps face each other).
+                        facing_cost: f64::midpoint(1.0, my_out_rot.dot(a.nbr_out)),
+                        weight: a.weight,
+                    }
+                })
+                .collect();
+
+            let weighted_ideal = if total_w > 0.0 {
+                let mut sum = Vec2::ZERO;
+                for a in &rot_anchors {
+                    sum += (a.nbr_mid + a.nbr_out * spacing - a.my_mid_rot) * a.weight;
+                }
+                Some(sum * (1.0 / total_w))
+            } else {
+                None
+            };
+            let strongest_ideal = rot_anchors
+                .iter()
+                .max_by(|a, b| a.weight.total_cmp(&b.weight))
+                .map(|a| a.nbr_mid + a.nbr_out * spacing - a.my_mid_rot);
+
+            let rot_tie_break = match rot_k {
+                0 => 0.0,
+                2 => 2.0,
+                _ => 6.0,
+            };
+
+            for &fr in &self.free_rects {
+                let fw = fr.width();
+                let fh = fr.height();
                 if w > fw + 1e-3 || h > fh + 1e-3 {
                     continue;
                 }
                 let max_x = (fr.max.x - w).max(fr.min.x);
                 let max_y = (fr.max.y - h).max(fr.min.y);
+                let short_side_fit = (fw - w).min(fh - h).max(0.0);
 
-                let mut candidates = [Vec2::ZERO; 6];
-                candidates[0] = Vec2::new(fr.min.x, fr.min.y);
-                let cand_count = if let Some(target) = neighbor_target {
-                    let cx = (target.x - w * 0.5).clamp(fr.min.x, max_x);
-                    let cy = (target.y - h * 0.5).clamp(fr.min.y, max_y);
+                let mut candidates = [Vec2::ZERO; 10];
+                candidates[0] = fr.min;
+                let mut cand_count = 1usize;
+                if let Some(ideal) = weighted_ideal {
+                    let ix = ideal.x.clamp(fr.min.x, max_x);
+                    let iy = ideal.y.clamp(fr.min.y, max_y);
                     candidates[1] = Vec2::new(max_x, fr.min.y);
                     candidates[2] = Vec2::new(fr.min.x, max_y);
                     candidates[3] = Vec2::new(max_x, max_y);
-                    candidates[4] = Vec2::new(cx, fr.min.y);
-                    candidates[5] = Vec2::new(fr.min.x, cy);
-                    6
-                } else {
-                    1
-                };
-
-                let rot_penalty = match preferred_rot_90 {
-                    Some(pref) if pref != rot_90 => 28.0,
-                    None if rot_90 => 10.0, // default upright (0°) when no vertical neighbor dictates 90°
-                    _ => 0.0,
-                };
-                let short_side_fit = (fw - w).min(fh - h).max(0.0);
+                    candidates[4] = Vec2::new(ix, iy);
+                    candidates[5] = Vec2::new(ix, fr.min.y);
+                    candidates[6] = Vec2::new(fr.min.x, iy);
+                    candidates[7] = Vec2::new(ix, max_y);
+                    candidates[8] = Vec2::new(max_x, iy);
+                    cand_count = 9;
+                    if let Some(strong) = strongest_ideal {
+                        candidates[9] = Vec2::new(
+                            strong.x.clamp(fr.min.x, max_x),
+                            strong.y.clamp(fr.min.y, max_y),
+                        );
+                        cand_count = 10;
+                    }
+                }
 
                 for &pos in &candidates[..cand_count] {
-                    let center = Vec2::new(pos.x + w * 0.5, pos.y + h * 0.5);
-                    let dist_cost = neighbor_target.map_or(0.0, |t| center.distance(t) * 3.0);
-                    let score =
-                        dist_cost + rot_penalty + short_side_fit * 0.35 + pos.y * 0.12 + pos.x * 0.04;
+                    let placed_box = BBox2 {
+                        min: pos,
+                        max: Vec2::new(pos.x + w, pos.y + h),
+                    };
+                    let mut new_used = self.used_bbox;
+                    new_used.expand_point(placed_box.min);
+                    new_used.expand_point(placed_box.max);
+                    let area_growth = (new_used.width() * new_used.height() - old_area).max(0.0);
+
+                    let score = if total_w > 0.0 {
+                        let mut dist_sum = 0.0;
+                        let mut facing_sum = 0.0;
+                        let mut side_sum = 0.0;
+                        for a in &rot_anchors {
+                            let my_mid = pos + a.my_mid_rot;
+                            let delta = my_mid - a.nbr_mid;
+                            let d = delta.length();
+                            dist_sum += d * a.weight;
+                            facing_sum += a.facing_cost * a.weight;
+                            let side_cost = if d > 1e-6 {
+                                (1.0 - (delta * (1.0 / d)).dot(a.nbr_out)) * 0.5
+                            } else {
+                                0.0
+                            };
+                            side_sum += side_cost * a.weight;
+                        }
+                        let inv_w = 1.0 / total_w;
+                        let seam_score = (dist_sum * inv_w) * 3.0
+                            + (facing_sum * inv_w) * 42.0
+                            + (side_sum * inv_w) * 46.0;
+                        let compact_score =
+                            area_growth * 0.004 + short_side_fit * 0.30 + pos.y * 0.12 + pos.x * 0.04;
+                        seam_score + compact_score + rot_tie_break
+                    } else {
+                        area_growth * 0.015
+                            + short_side_fit * 0.50
+                            + pos.y * 0.16
+                            + pos.x * 0.06
+                            + rot_tie_break
+                    };
+
                     if best.is_none_or(|b| score < b.4 - 1e-6) {
-                        best = Some((pos, w, h, rot_90, score));
+                        best = Some((pos, w, h, rot_k, score));
                     }
                 }
             }
@@ -4902,8 +5125,10 @@ impl MaxRectsPage {
     }
 
     /// Commits a placed rectangle and updates the MaxRects free-space list with `spacing` clearance.
-    fn commit_placement(&mut self, island_idx: usize, placed_box: BBox2, rot_90: bool, spacing: f64) {
-        self.placed.push((island_idx, placed_box, rot_90));
+    fn commit_placement(&mut self, island_idx: usize, placed_box: BBox2, rot_k: u8, spacing: f64) {
+        self.placed.push((island_idx, placed_box, rot_k));
+        self.used_bbox.expand_point(placed_box.min);
+        self.used_bbox.expand_point(placed_box.max);
         let excl = BBox2 {
             min: Vec2::new(placed_box.min.x - spacing, placed_box.min.y - spacing),
             max: Vec2::new(placed_box.max.x + spacing, placed_box.max.y + spacing),
@@ -4959,29 +5184,22 @@ impl MaxRectsPage {
                 pruned.push(*a);
             }
         }
-        if pruned.len() > 64 {
+        if pruned.len() > 128 {
             pruned.sort_by(|a, b| {
                 (b.width() * b.height()).total_cmp(&(a.width() * a.height()))
             });
-            pruned.truncate(64);
+            pruned.truncate(128);
         }
         self.free_rects = pruned;
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct PageAffinity {
-    total_w: f64,
-    weighted_center: Vec2,
-    strongest_seam: f64,
-    strongest_rot: Option<bool>,
-}
-
-/// Adjacency-clustered, multi-page, flap-aware 2D MaxRects packer.
+/// Adjacency-clustered, multi-page, seam-aligned 2D MaxRects packer.
 ///
-/// Groups islands that glue together onto the same page and places them physically adjacent
-/// with consistent parallel orientation (rotating 90° when beneficial or needed to fit a page),
-/// while strictly guaranteeing `island_spacing_mm` clearance and printable page margins.
+/// Groups islands that glue together onto the same page and rotates them among
+/// `0°/90°/180°/270°` so matching gluing edges and flaps face each other closely,
+/// fills leftover pockets on earlier pages before opening new sheets, and strictly
+/// guarantees `island_spacing_mm` clearance and printable page margins.
 #[allow(clippy::too_many_lines)]
 pub fn pack_islands_shelf(islands: &mut [UnfoldedIsland], config: &UnfoldConfig) {
     let pw = config.page_width_mm.max(40.0);
@@ -4999,6 +5217,15 @@ pub fn pack_islands_shelf(islands: &mut [UnfoldedIsland], config: &UnfoldConfig)
     }
 
     let adj = build_island_adjacency(islands);
+    let cut_edge_map = build_cut_edge_map(islands);
+    let mut island_shared_edges: Vec<Vec<usize>> = vec![Vec::new(); islands.len()];
+    for (&eid, occs) in &cut_edge_map {
+        if occs.len() == 2 && occs[0].island_idx != occs[1].island_idx {
+            island_shared_edges[occs[0].island_idx].push(eid);
+            island_shared_edges[occs[1].island_idx].push(eid);
+        }
+    }
+
     let has_any_seam = adj.iter().any(|m| !m.is_empty());
     let order = if has_any_seam {
         compute_adjacency_order(islands, &adj)
@@ -5020,58 +5247,80 @@ pub fn pack_islands_shelf(islands: &mut [UnfoldedIsland], config: &UnfoldConfig)
     };
 
     let mut pages: Vec<MaxRectsPage> = vec![MaxRectsPage::new(margin, usable_w, usable_h)];
-    let mut island_page: Vec<Option<(usize, BBox2, bool)>> = vec![None; islands.len()];
+    let mut island_page: Vec<Option<(usize, BBox2, u8)>> = vec![None; islands.len()];
 
     for idx in order {
         let raw_w = islands[idx].local_bbox.width();
         let raw_h = islands[idx].local_bbox.height();
 
-        // Rank existing pages by shared gluing-seam length with `idx` so partners stay on the same sheet.
-        let mut page_affinity: BTreeMap<usize, PageAffinity> = BTreeMap::new();
-        for (&nbr, &seam_w) in &adj[idx] {
-            if let Some((p_idx, nbr_box, nbr_rot)) = island_page[nbr] {
-                let entry = page_affinity.entry(p_idx).or_default();
-                entry.total_w += seam_w;
-                entry.weighted_center += nbr_box.center() * seam_w;
-                if seam_w > entry.strongest_seam {
-                    entry.strongest_seam = seam_w;
-                    entry.strongest_rot = Some(nbr_rot);
-                }
+        // Group seam anchors by the page of the already-placed gluing partner.
+        let mut page_anchors: BTreeMap<usize, (f64, Vec<SeamAnchor>)> = BTreeMap::new();
+        for &eid in &island_shared_edges[idx] {
+            let Some(occs) = cut_edge_map.get(&eid) else {
+                continue;
+            };
+            let (me, nbr) = if occs[0].island_idx == idx {
+                (occs[0], occs[1])
+            } else {
+                (occs[1], occs[0])
+            };
+            let Some((p_idx, nbr_box, nbr_rot)) = island_page[nbr.island_idx] else {
+                continue;
+            };
+            let nbr_raw_w = islands[nbr.island_idx].local_bbox.width();
+            let nbr_raw_h = islands[nbr.island_idx].local_bbox.height();
+            let nbr_mid =
+                nbr_box.min + rotate_cardinal_point(nbr.mid, nbr_raw_w, nbr_raw_h, nbr_rot);
+            let nbr_out = rotate_cardinal_vec(nbr.outward, nbr_rot);
+            let flap_bonus = if me.has_flap || nbr.has_flap {
+                1.25
+            } else {
+                1.0
+            };
+            let w = f64::midpoint(me.len, nbr.len).max(1e-3) * flap_bonus;
+            let entry = page_anchors.entry(p_idx).or_insert((0.0, Vec::new()));
+            entry.0 += w;
+            entry.1.push(SeamAnchor {
+                nbr_mid,
+                nbr_out,
+                my_mid_raw: me.mid,
+                my_out_raw: me.outward,
+                weight: w,
+            });
+        }
+
+        // Check affinity pages first (strongest shared seam first), then all remaining pages
+        // in ascending order so leftover gaps on earlier sheets are filled before adding a page.
+        let mut candidate_pages: Vec<usize> = page_anchors.keys().copied().collect();
+        candidate_pages.sort_by(|&a, &b| {
+            let wa = page_anchors.get(&a).map_or(0.0, |v| v.0);
+            let wb = page_anchors.get(&b).map_or(0.0, |v| v.0);
+            wb.total_cmp(&wa).then_with(|| a.cmp(&b))
+        });
+        for p_idx in 0..pages.len() {
+            if !candidate_pages.contains(&p_idx) {
+                candidate_pages.push(p_idx);
             }
         }
 
-        let mut candidate_pages: Vec<usize> = page_affinity.keys().copied().collect();
-        candidate_pages.sort_by(|&a, &b| {
-            let wa = page_affinity.get(&a).map_or(0.0, |v| v.total_w);
-            let wb = page_affinity.get(&b).map_or(0.0, |v| v.total_w);
-            wb.total_cmp(&wa).then_with(|| b.cmp(&a))
-        });
-        let last_page = pages.len() - 1;
-        if !candidate_pages.contains(&last_page) {
-            candidate_pages.push(last_page);
-        }
-
-        let mut chosen: Option<(usize, Vec2, f64, f64, bool)> = None;
+        let mut chosen: Option<(usize, Vec2, f64, f64, u8)> = None;
         for &p_idx in &candidate_pages {
-            let (target, pref_rot) = match page_affinity.get(&p_idx) {
-                Some(aff) if aff.total_w > 0.0 => (
-                    Some(aff.weighted_center * (1.0 / aff.total_w)),
-                    aff.strongest_rot,
-                ),
-                _ => (None, None),
-            };
-            if let Some((pos, w, h, rot_90, _)) =
-                pages[p_idx].find_best_slot(raw_w, raw_h, target, pref_rot)
+            let anchors = page_anchors
+                .get(&p_idx)
+                .map_or(&[][..], |v| v.1.as_slice());
+            if let Some((pos, w, h, rot_k, _)) =
+                pages[p_idx].find_best_slot(raw_w, raw_h, anchors, spacing)
             {
-                chosen = Some((p_idx, pos, w, h, rot_90));
+                chosen = Some((p_idx, pos, w, h, rot_k));
                 break;
             }
         }
 
-        let (page_col, local_min, w, h, rot_90) = if let Some(hit) = chosen {
+        let last_page = pages.len() - 1;
+        let (page_col, local_min, w, h, rot_k) = if let Some(hit) = chosen {
             hit
         } else {
-            // Open a new page if no existing candidate page has room.
+            // Open a new page if no existing page has room.
             let new_page_idx = if pages[last_page].placed.is_empty() {
                 last_page
             } else {
@@ -5080,34 +5329,24 @@ pub fn pack_islands_shelf(islands: &mut [UnfoldedIsland], config: &UnfoldConfig)
             };
             let fits_upright = raw_w <= usable_w + 1e-3 && raw_h <= usable_h + 1e-3;
             let fits_rotated = raw_h <= usable_w + 1e-3 && raw_w <= usable_h + 1e-3;
-            let rotate = if fits_upright {
-                false
-            } else if fits_rotated {
-                true
+            let rot_k = if fits_upright {
+                0
             } else {
-                (raw_w > raw_h) == (usable_h > usable_w)
+                u8::from(fits_rotated || ((raw_w > raw_h) == (usable_h > usable_w)))
             };
-            let (box_w, box_h) = if rotate {
-                (raw_h, raw_w)
-            } else {
-                (raw_w, raw_h)
-            };
-            (new_page_idx, Vec2::new(margin, margin), box_w, box_h, rotate)
+            let (box_w, box_h) = rotated_size(raw_w, raw_h, rot_k);
+            (new_page_idx, Vec2::new(margin, margin), box_w, box_h, rot_k)
         };
 
         let placed_box = BBox2 {
             min: local_min,
             max: Vec2::new(local_min.x + w, local_min.y + h),
         };
-        pages[page_col].commit_placement(idx, placed_box, rot_90, spacing);
-        island_page[idx] = Some((page_col, placed_box, rot_90));
+        pages[page_col].commit_placement(idx, placed_box, rot_k, spacing);
+        island_page[idx] = Some((page_col, placed_box, rot_k));
 
         let target_min = Vec2::new(page_col as f64 * pw + local_min.x, local_min.y);
-        let rot = if rot_90 {
-            std::f64::consts::FRAC_PI_2
-        } else {
-            0.0
-        };
+        let rot = f64::from(rot_k) * std::f64::consts::FRAC_PI_2;
         islands[idx].transform = Transform2D::new(Vec2::ZERO, rot);
         let current_min = islands[idx].sheet_bbox().min;
         islands[idx].transform.translation = target_min - current_min;

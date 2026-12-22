@@ -200,6 +200,8 @@ pub enum Command {
     AlignIslands,
     /// Re-pack all unfolded islands (including glue flaps) across pages cleanly.
     AutoPackIslands,
+    /// Set the minimum clearance between packed islands in millimeters and re-pack in place.
+    SetIslandSpacing(f64),
     /// Manually slice 2D island face(s) along a sheet-space line segment, subdividing 3D/2D triangles & UVs cleanly.
     KnifeCut2D {
         start_mm: Vec2,
@@ -237,6 +239,7 @@ impl Command {
             }
             Self::AlignIslands => "island.align",
             Self::AutoPackIslands => "island.auto_pack",
+            Self::SetIslandSpacing(_) => "island.spacing",
             Self::KnifeCut2D { .. } => "island.knife_cut",
             Self::AutoSplitForPage(_) => "island.auto_split",
         }
@@ -265,6 +268,7 @@ impl Command {
             Self::SetIslandTransforms(_) => "Inseln platzieren",
             Self::AlignIslands => "Streifen ausrichten",
             Self::AutoPackIslands => "Inseln anordnen",
+            Self::SetIslandSpacing(_) => "Insel-Abstand",
             Self::KnifeCut2D { .. } => "Fläche schneiden",
             Self::AutoSplitForPage(_) => "Auto-Split für Seite",
         }
@@ -545,6 +549,18 @@ fn apply_command(doc: &mut Document, cmd: Command) -> Result<(), CoreError> {
             let pattern = doc.pattern.as_mut().ok_or(CoreError::NoMeshLoaded)?;
             pack_islands_shelf(&mut pattern.islands, &cfg);
             pattern.recompute_sheet_bbox();
+            Ok(())
+        }
+        Command::SetIslandSpacing(spacing_mm) => {
+            if !spacing_mm.is_finite() {
+                return Err(CoreError::InvalidScale(spacing_mm));
+            }
+            doc.config.island_spacing_mm = spacing_mm.clamp(0.0, 50.0);
+            let cfg = doc.config;
+            if let Some(pattern) = doc.pattern.as_mut() {
+                pack_islands_shelf(&mut pattern.islands, &cfg);
+                pattern.recompute_sheet_bbox();
+            }
             Ok(())
         }
         Command::KnifeCut2D {
@@ -2527,6 +2543,103 @@ mod tests {
                 printable_h
             );
         }
+    }
+
+    #[test]
+    fn seam_aligned_packer_faces_gluing_edges_and_respects_spacing() {
+        let vase = build_sculpted_vase_mesh(10, 12, 42.0, 260.0);
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "VasePack".to_string(),
+                mesh: vase,
+            })
+            .expect("load");
+        let mut cfg = engine.document().config;
+        cfg.strategy = crate::UnfoldStrategy::RingsZ;
+        cfg.strip_max_bend_deg = 25.0;
+        cfg.auto_align_islands = true;
+        cfg.island_spacing_mm = 12.0;
+        engine.execute(Command::UpdateConfig(cfg)).expect("unfold");
+
+        let large_bbox = engine
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pat")
+            .sheet_bbox;
+        let large_area = large_bbox.width() * large_bbox.height();
+
+        // Add a manual cut, then tighten spacing via SetIslandSpacing without losing the cut.
+        let joined_edge = *engine
+            .document()
+            .pattern
+            .as_ref()
+            .expect("pat")
+            .joined_edges
+            .iter()
+            .next()
+            .expect("joined edge");
+        engine
+            .execute(Command::ToggleCutEdge(joined_edge))
+            .expect("manual cut");
+        engine
+            .execute(Command::SetIslandSpacing(2.0))
+            .expect("tighten spacing");
+
+        let pat = engine.document().pattern.as_ref().expect("pat");
+        assert!(engine.document().forced_cuts.contains(&joined_edge));
+        assert!((engine.document().config.island_spacing_mm - 2.0).abs() < 1e-6);
+        assert!(
+            pat.overlapping_islands(1e-3).is_empty(),
+            "tightened islands must not overlap"
+        );
+        let tight_area = pat.sheet_bbox.width() * pat.sheet_bbox.height();
+        assert!(
+            tight_area < large_area,
+            "smaller spacing should save paper: {tight_area:.1} vs {large_area:.1}"
+        );
+
+        // Verify shared cut seams tend to face each other (negative dot product of outward normals).
+        let mut occs: std::collections::HashMap<usize, Vec<(Vec2, Vec2)>> =
+            std::collections::HashMap::new();
+        for isl in &pat.islands {
+            for e in &isl.edges {
+                if e.kind != crate::PatternEdgeKind::Cut {
+                    continue;
+                }
+                let p0 = isl.to_sheet(e.p0);
+                let p1 = isl.to_sheet(e.p1);
+                let Some(dir) = (p1 - p0).normalized() else {
+                    continue;
+                };
+                let mid = (p0 + p1) * 0.5;
+                let perp = Vec2::new(-dir.y, dir.x);
+                let out = if let Some(flap) = isl.flaps.iter().find(|f| f.mesh_edge_id == e.mesh_edge_id) {
+                    let c = flap.polygon.iter().copied().fold(Vec2::ZERO, |acc, v| acc + isl.to_sheet(v))
+                        * (1.0 / flap.polygon.len() as f64);
+                    if (c - mid).dot(perp) >= 0.0 { perp } else { -perp }
+                } else {
+                    let c = isl.sheet_bbox().center();
+                    if (c - mid).dot(perp) < 0.0 { perp } else { -perp }
+                };
+                occs.entry(e.mesh_edge_id).or_default().push((mid, out));
+            }
+        }
+        let mut dot_sum = 0.0;
+        let mut dot_cnt = 0usize;
+        for pair in occs.values() {
+            if pair.len() == 2 {
+                dot_sum += pair[0].1.dot(pair[1].1);
+                dot_cnt += 1;
+            }
+        }
+        assert!(dot_cnt > 0);
+        let avg_dot = dot_sum / dot_cnt as f64;
+        assert!(
+            avg_dot < 0.0,
+            "expected average outward-normal dot < 0 (facing seams), got {avg_dot:.3}"
+        );
     }
 }
 
