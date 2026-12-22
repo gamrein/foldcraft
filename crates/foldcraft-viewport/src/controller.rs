@@ -490,6 +490,10 @@ impl AppController {
             .ok_or_else(|| "Kein abgewickeltes Schnittmuster vorhanden".to_string())?;
         let materials = doc.mesh.as_deref().map_or(&[][..], foldcraft_core::Mesh::materials);
         let opts = SvgExportOptions {
+            cut_stroke_mm: self.pdf_options.cut_stroke_mm,
+            cut_color_gray: self.pdf_options.cut_color_gray,
+            fold_stroke_mm: self.pdf_options.fold_stroke_mm,
+            show_fold_lines: self.pdf_options.show_fold_lines,
             show_flat_edges: self.view_2d.show_flat_edges,
             fill_faces: self.view_2d.fill_islands,
             show_textures: self.view_2d.show_textures && self.pdf_options.show_textures,
@@ -498,7 +502,7 @@ impl AppController {
             show_flaps: self.view_2d.show_flaps && doc.config.flaps.enabled,
             color_flaps: doc.config.flaps.color_flaps,
             show_island_labels: self.view_2d.show_island_labels,
-            show_edge_ids: self.view_2d.show_edge_ids,
+            show_edge_ids: self.pdf_options.show_edge_ids,
             plotter_mode: self.svg_plotter_mode,
             ..SvgExportOptions::default()
         };
@@ -538,7 +542,6 @@ impl AppController {
         opts.show_textures = self.view_2d.show_textures && self.pdf_options.show_textures;
         opts.show_flaps = self.view_2d.show_flaps && doc.config.flaps.enabled;
         opts.color_flaps = doc.config.flaps.color_flaps;
-        opts.show_edge_ids = self.view_2d.show_edge_ids;
         opts.show_island_labels = self.view_2d.show_island_labels;
         opts.min_fold_angle_deg = self.view_2d.min_fold_angle_deg;
 

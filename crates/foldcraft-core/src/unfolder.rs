@@ -136,7 +136,7 @@ impl Default for UnfoldConfig {
             page_height_mm: 297.0,
             page_margin_mm: 12.0,
             overlap_epsilon_mm: 1e-3,
-            texture_bleed_mm: 1.5,
+            texture_bleed_mm: 0.0,
             strategy: UnfoldStrategy::Compact,
             strip_max_bend_deg: 25.0,
             min_strip_width_mm: 8.0,

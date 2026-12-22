@@ -1673,17 +1673,34 @@ impl FoldCraftApp {
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::DragValue::new(&mut self.ctrl.pdf_options.cut_stroke_mm)
-                                .range(0.1..=1.5)
+                                .range(0.05..=2.0)
                                 .speed(0.05)
                                 .suffix(" mm")
                                 .max_decimals(2),
-                        );
+                        )
+                        .on_hover_text("Dicke der Schnittkanten (PDF & SVG)");
                         ui.add(
                             egui::DragValue::new(&mut self.ctrl.pdf_options.fold_stroke_mm)
-                                .range(0.1..=1.2)
+                                .range(0.05..=1.5)
                                 .speed(0.05)
                                 .suffix(" mm")
                                 .max_decimals(2),
+                        )
+                        .on_hover_text("Dicke der Falzkanten (PDF & SVG)");
+                    });
+                    ui.end_row();
+
+                    ui.label("Schnittfarbe");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(
+                            &mut self.ctrl.pdf_options.cut_color_gray,
+                            false,
+                            "Schwarz",
+                        );
+                        ui.selectable_value(
+                            &mut self.ctrl.pdf_options.cut_color_gray,
+                            true,
+                            "Dezent Grau",
                         );
                     });
                     ui.end_row();
@@ -1746,6 +1763,22 @@ impl FoldCraftApp {
             });
 
             ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut self.ctrl.pdf_options.show_fold_lines,
+                    "Falzkanten drucken",
+                )
+                .on_hover_text(
+                    "Innere Berg-/Talfalzkanten drucken (Laschen-Falzlinien bleiben immer sichtbar)",
+                );
+                ui.checkbox(
+                    &mut self.ctrl.pdf_options.show_edge_ids,
+                    "Kanten-Nr. drucken",
+                )
+                .on_hover_text(
+                    "Klebepaar-Nummern im PDF/SVG drucken (unabhängig vom 2D-Editor)",
+                );
+            });
             ui.checkbox(
                 &mut self.ctrl.pdf_options.show_registration_marks,
                 "Passmarken (Ecken)",

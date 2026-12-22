@@ -24,8 +24,12 @@ const PT_PER_MM: f64 = 72.0 / 25.4;
 pub struct PdfExportOptions {
     /// Stroke width of exterior cut lines in millimeters.
     pub cut_stroke_mm: f64,
+    /// Use a subtle gray for cut lines instead of black (easier to hide under glue/paper edges).
+    pub cut_color_gray: bool,
     /// Stroke width of mountain & valley fold lines in millimeters.
     pub fold_stroke_mm: f64,
+    /// Draw interior mountain & valley fold lines on islands (default: `false`; flap hinges remain visible).
+    pub show_fold_lines: bool,
     /// Mountain fold dash/gap lengths in millimeters `(dash, gap)`.
     pub mountain_dash_mm: (f64, f64),
     /// Valley fold dash-dot pattern in millimeters `[dash, gap, dot, gap]`.
@@ -62,17 +66,19 @@ impl Default for PdfExportOptions {
     fn default() -> Self {
         Self {
             cut_stroke_mm: 0.35,
+            cut_color_gray: false,
             fold_stroke_mm: 0.25,
+            show_fold_lines: false,
             mountain_dash_mm: (4.0, 2.0),
             valley_dash_mm: [4.0, 1.4, 0.8, 1.4],
             min_fold_angle_deg: 5.0,
             fill_faces: true,
             show_textures: true,
-            bleed_mm: 1.5,
+            bleed_mm: 0.0,
             texture_dpi: 150.0,
             show_flaps: true,
             color_flaps: false,
-            show_edge_ids: true,
+            show_edge_ids: false,
             show_island_labels: true,
             show_registration_marks: true,
             show_header_footer: true,
@@ -529,6 +535,7 @@ fn emit_pdf_folds(
         page,
         PatternEdgeKind::Mountain,
         options.show_flaps,
+        options.show_fold_lines,
         min_fold_rad,
     );
 
@@ -548,6 +555,7 @@ fn emit_pdf_folds(
         page,
         PatternEdgeKind::Valley,
         options.show_flaps,
+        options.show_fold_lines,
         min_fold_rad,
     );
 }
@@ -558,17 +566,20 @@ fn emit_fold_segments(
     page: PageGeometry,
     kind: PatternEdgeKind,
     show_flaps: bool,
+    show_inner_folds: bool,
     min_fold_rad: f64,
 ) {
     for island in &pattern.islands {
         if !island_intersects_page(island, page) {
             continue;
         }
-        for edge in &island.edges {
-            if edge.kind == kind && edge.dihedral_angle_rad.abs() >= min_fold_rad {
-                let a = page.to_pdf_pt(island.to_sheet(edge.p0));
-                let b = page.to_pdf_pt(island.to_sheet(edge.p1));
-                let _ = writeln!(s, "{:.3} {:.3} m {:.3} {:.3} l S", a.0, a.1, b.0, b.1);
+        if show_inner_folds {
+            for edge in &island.edges {
+                if edge.kind == kind && edge.dihedral_angle_rad.abs() >= min_fold_rad {
+                    let a = page.to_pdf_pt(island.to_sheet(edge.p0));
+                    let b = page.to_pdf_pt(island.to_sheet(edge.p1));
+                    let _ = writeln!(s, "{:.3} {:.3} m {:.3} {:.3} l S", a.0, a.1, b.0, b.1);
+                }
             }
         }
         if show_flaps {
@@ -589,8 +600,13 @@ fn emit_pdf_cuts(
     page: PageGeometry,
     options: &PdfExportOptions,
 ) {
-    let cut_w_pt = (options.cut_stroke_mm * PT_PER_MM).max(0.25);
-    let _ = writeln!(s, "1 J 1 j {cut_w_pt:.3} w 0.067 0.094 0.153 RG [] 0 d");
+    let cut_w_pt = (options.cut_stroke_mm * PT_PER_MM).max(0.14);
+    let cut_rgb = if options.cut_color_gray {
+        "0.451 0.490 0.541"
+    } else {
+        "0.067 0.094 0.153"
+    };
+    let _ = writeln!(s, "1 J 1 j {cut_w_pt:.3} w {cut_rgb} RG [] 0 d");
 
     for island in &pattern.islands {
         if !island_intersects_page(island, page) {
@@ -1056,5 +1072,37 @@ mod tests {
         assert_eq!(parse_page_range("4, 2-3, 2, 99", 5), vec![2, 3, 4]);
         assert_eq!(parse_page_range("-2, 4-", 5), vec![1, 2, 4, 5]);
         assert_eq!(parse_page_range("99", 5), [] as [usize; 0]);
+    }
+
+    #[test]
+    fn print_defaults_and_gray_cut_lines_work() {
+        let defaults = PdfExportOptions::default();
+        assert!(defaults.bleed_mm.abs() < 1e-9);
+        assert!(!defaults.show_fold_lines);
+        assert!(!defaults.show_edge_ids);
+        assert!(!defaults.cut_color_gray);
+
+        let cube = primitives::cube(40.0).expect("cube");
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "PrintCube".to_string(),
+                mesh: cube,
+            })
+            .expect("load");
+        engine.execute(Command::UnfoldAll).expect("unfold");
+
+        let doc = engine.document();
+        let pat = doc.pattern.as_ref().expect("pattern");
+
+        let gray_opts = PdfExportOptions {
+            cut_color_gray: true,
+            cut_stroke_mm: 0.70,
+            ..defaults
+        };
+        let (gray_bytes, _) = export_pdf_bytes(pat, &doc.config, &doc.name, &gray_opts);
+        let gray_text = String::from_utf8_lossy(&gray_bytes);
+        assert!(gray_text.contains("0.451 0.490 0.541 RG"));
+        assert!(gray_text.contains("1.984 w"));
     }
 }
