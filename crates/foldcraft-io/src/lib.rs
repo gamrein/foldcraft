@@ -11,6 +11,7 @@ pub mod deflate;
 mod dxf;
 mod error;
 pub mod gltf;
+pub mod guide_pdf;
 pub mod image_codec;
 pub mod mtl;
 pub mod obj;
@@ -28,6 +29,9 @@ pub use deflate::{gzip_compress, gzip_decompress, is_gzip, is_zip, unzip_first_f
 pub use dxf::{DxfExportOptions, export_dxf, write_dxf_file};
 pub use error::IoError;
 pub use gltf::{load_gltf, parse_gltf_bytes};
+pub use guide_pdf::{
+    GuidePdfOptions, GuidePdfSummary, export_guide_pdf_bytes, write_guide_pdf_file,
+};
 pub use image_codec::{base64_decode, base64_encode, decode_image_bytes, decode_image_file, encode_png};
 pub use mtl::{load_mtl, parse_mtl, write_mtl_and_textures};
 pub use obj::{load_obj, mesh_to_obj, parse_obj, parse_obj_with_base_dir, write_obj_with_materials};

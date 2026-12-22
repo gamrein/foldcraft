@@ -775,7 +775,7 @@ fn emit_pdf_text(s: &mut String, x_pt: f64, y_pt: f64, size_pt: f64, text: &str)
     );
 }
 
-fn escape_pdf_string(input: &str) -> String {
+pub(crate) fn escape_pdf_string(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
@@ -813,7 +813,7 @@ fn island_intersects_page(island: &UnfoldedIsland, page: PageGeometry) -> bool {
 
 /// Assembles a valid PDF 1.4 binary with exact byte-offset `xref` table and optional Image XObjects.
 #[allow(clippy::too_many_lines)]
-fn assemble_pdf_document(
+pub(crate) fn assemble_pdf_document(
     page_streams: &[String],
     baked_images: &[(usize, BakedIslandImage)],
     title: &str,

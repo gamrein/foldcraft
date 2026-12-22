@@ -10,9 +10,9 @@ use foldcraft_core::{
     MultiFlapAction, ScaleAxis, UnfoldStrategy, find_edge_loop, find_seam_chain, primitives,
 };
 use foldcraft_io::{
-    DxfExportOptions, PdfExportOptions, PdfExportSummary, SvgExportOptions, load_mesh_file,
-    load_project_file, save_project_file, write_dxf_file, write_pdf_file_with_materials,
-    write_svg_file_with_materials,
+    DxfExportOptions, GuidePdfOptions, GuidePdfSummary, PdfExportOptions, PdfExportSummary,
+    SvgExportOptions, load_mesh_file, load_project_file, save_project_file, write_dxf_file,
+    write_guide_pdf_file, write_pdf_file_with_materials, write_svg_file_with_materials,
 };
 use foldcraft_math::{Transform2D, Vec2};
 
@@ -89,6 +89,8 @@ pub struct AppController {
     pub view_3d: View3DOptions,
     pub view_2d: View2DOptions,
     pub pdf_options: PdfExportOptions,
+    /// Options for the printable PDF assembly guide (`Bauanleitung`).
+    pub guide_options: GuidePdfOptions,
     /// Export SVG with Inkscape/Cricut/Silhouette layer attributes and without fills/labels/background.
     pub svg_plotter_mode: bool,
     pub interaction: InteractionState,
@@ -130,6 +132,7 @@ impl Default for AppController {
             view_3d: View3DOptions::default(),
             view_2d: View2DOptions::default(),
             pdf_options: PdfExportOptions::default(),
+            guide_options: GuidePdfOptions::default(),
             svg_plotter_mode: false,
             interaction: InteractionState::default(),
             paper_preset: PaperPreset::A4,
@@ -545,6 +548,36 @@ impl AppController {
         self.status_message = format!(
             "PDF exportiert ({} Seite(n)): {}",
             summary.page_count,
+            path.display()
+        );
+        Ok(summary)
+    }
+
+    /// Exports a colored printable A4 PDF assembly guide (`Bauanleitung`) for the current model.
+    pub fn export_guide_pdf_file(&mut self, path: &Path) -> Result<GuidePdfSummary, String> {
+        let doc = self.engine.document();
+        let mesh = doc
+            .mesh
+            .as_deref()
+            .ok_or_else(|| "Kein 3D-Modell geladen".to_string())?;
+        let pattern = doc
+            .pattern
+            .as_ref()
+            .ok_or_else(|| "Kein abgewickeltes Schnittmuster vorhanden".to_string())?;
+
+        let summary = write_guide_pdf_file(
+            path,
+            mesh,
+            pattern,
+            &doc.config,
+            &doc.name,
+            &self.guide_options,
+        )
+        .map_err(|e| format!("Bauanleitung-Export fehlgeschlagen: {e}"))?;
+        self.status_message = format!(
+            "Bauanleitung exportiert ({} Seite(n), {} Schritte): {}",
+            summary.page_count,
+            summary.step_count,
             path.display()
         );
         Ok(summary)

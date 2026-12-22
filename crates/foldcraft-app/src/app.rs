@@ -1793,6 +1793,38 @@ impl FoldCraftApp {
                     self.export_dxf_dialog();
                 }
             });
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            ui.strong("Bauanleitung (PDF)");
+            ui.horizontal(|ui| {
+                ui.label("Schritte/Seite:");
+                for n in [1usize, 2, 4, 6, 8] {
+                    let selected = self.ctrl.guide_options.steps_per_page == n;
+                    if ui.selectable_label(selected, format!("{n}")).clicked() {
+                        self.ctrl.guide_options.steps_per_page = n;
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut self.ctrl.guide_options.include_parts_index,
+                    "Teile-Übersicht",
+                );
+                ui.checkbox(&mut self.ctrl.guide_options.colored, "Farbig");
+            });
+            if icon_button(
+                ui,
+                Icon::Export,
+                Some("Bauanleitung PDF…"),
+                true,
+                "Druckbare Schritt-für-Schritt-Bauanleitung als farbiges A4-PDF exportieren",
+            )
+            .clicked()
+            {
+                self.export_guide_pdf_dialog();
+            }
         });
 
         ui.add_space(6.0);

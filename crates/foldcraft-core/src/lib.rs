@@ -6,6 +6,7 @@
 //! spanning-tree & linear strip/ring unfolding engine, one-sided collision-checked
 //! glue flap generator, multi-page 2D packer, document state, and undo/redo command engine.
 
+mod assembly;
 mod command;
 mod document;
 mod error;
@@ -16,6 +17,7 @@ mod mesh;
 pub mod primitives;
 mod unfolder;
 
+pub use assembly::{AssemblyPlan, AssemblyStep, build_assembly_plan};
 pub use command::{COMMAND_REGISTRY, Command, CommandEngine, CommandRecord, CommandSpec};
 pub use document::{Document, ScaleAxis};
 pub use error::CoreError;
