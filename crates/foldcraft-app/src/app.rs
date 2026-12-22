@@ -1832,6 +1832,10 @@ impl FoldCraftApp {
                     "Teile-Übersicht",
                 );
                 ui.checkbox(&mut self.ctrl.guide_options.colored, "Farbig");
+                ui.checkbox(&mut self.ctrl.guide_options.show_textures, "Textur (dezent)")
+                    .on_hover_text(
+                        "Druckt die 2D-Textur aufgehellt unter die Falz- und Klebelinien (Standard: aus)",
+                    );
             });
             if icon_button(
                 ui,

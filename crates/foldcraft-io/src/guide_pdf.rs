@@ -9,7 +9,7 @@
 //!
 //! Zero external crates and zero `unsafe` code.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -18,15 +18,20 @@ use foldcraft_core::{
     AssemblyPlan, AssemblyStep, Mesh, PatternEdgeKind, UnfoldConfig, UnfoldedIsland,
     UnfoldedPattern, build_assembly_plan,
 };
-use foldcraft_math::{Vec2, Vec3};
+use foldcraft_math::{Transform2D, Vec2, Vec3};
 
 use crate::IoError;
 use crate::pdf::{assemble_pdf_document, escape_pdf_string};
+use crate::texture_bake::{BakedIslandImage, bake_island_texture};
 
 const PT_PER_MM: f64 = 72.0 / 25.4;
 const A4_W_MM: f64 = 210.0;
 const A4_H_MM: f64 = 297.0;
 const MARGIN_MM: f64 = 12.0;
+/// Resolution used when baking subtle 2D mini-preview textures (kept light for fast PDFs).
+const GUIDE_TEX_DPI: f64 = 72.0;
+/// Opacity of subtle guide textures blended over white paper (`0.40` keeps fold lines crisp).
+const GUIDE_TEX_OPACITY: f64 = 0.40;
 
 /// Options controlling the generated PDF assembly guide.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +42,8 @@ pub struct GuidePdfOptions {
     pub include_parts_index: bool,
     /// Use full color shading (always `true` by default; `false` renders grayscale/toner-saver).
     pub colored: bool,
+    /// Print a subtle, lightened 2D texture onto island previews (default: `false`).
+    pub show_textures: bool,
 }
 
 impl Default for GuidePdfOptions {
@@ -45,6 +52,7 @@ impl Default for GuidePdfOptions {
             steps_per_page: 4,
             include_parts_index: true,
             colored: true,
+            show_textures: false,
         }
     }
 }
@@ -130,6 +138,11 @@ pub fn export_guide_pdf_bytes(
     let m = MARGIN_MM * PT_PER_MM;
 
     let mat_colors = compute_material_colors(mesh);
+    let (baked_images, island_tex_map) = if options.show_textures && mesh.has_textures() {
+        bake_subtle_island_textures(pattern, mesh, options.colored)
+    } else {
+        (Vec::new(), HashMap::new())
+    };
     let mut page_streams: Vec<String> = Vec::new();
 
     // 1. Cover / overview page
@@ -153,6 +166,8 @@ pub fn export_guide_pdf_bytes(
             &plan,
             title,
             options.colored,
+            &baked_images,
+            &island_tex_map,
             pw,
             ph,
             m,
@@ -208,6 +223,8 @@ pub fn export_guide_pdf_bytes(
                 step,
                 &mat_colors,
                 options.colored,
+                &baked_images,
+                &island_tex_map,
                 rect,
             );
         }
@@ -232,7 +249,7 @@ pub fn export_guide_pdf_bytes(
 
     // Back-patch total page count in footers cleanly if desired (simple page number already shown).
     let guide_title = format!("{title} - Bauanleitung");
-    let bytes = assemble_pdf_document(&page_streams, &[], &guide_title, pw, ph);
+    let bytes = assemble_pdf_document(&page_streams, &baked_images, &guide_title, pw, ph);
     let summary = GuidePdfSummary {
         page_count: page_streams.len(),
         step_count: plan.steps.len(),
@@ -240,6 +257,50 @@ pub fn export_guide_pdf_bytes(
         byte_len: bytes.len(),
     };
     (bytes, summary)
+}
+
+/// Bakes each textured island in its unrotated local frame and softens RGB toward white
+/// so fold lines and active seam highlights stay easy to read.
+fn bake_subtle_island_textures(
+    pattern: &UnfoldedPattern,
+    mesh: &Mesh,
+    colored: bool,
+) -> (Vec<(usize, BakedIslandImage)>, HashMap<usize, usize>) {
+    let materials = mesh.materials();
+    let mut baked_list: Vec<(usize, BakedIslandImage)> = Vec::new();
+    let mut map: HashMap<usize, usize> = HashMap::new();
+
+    for (idx, island) in pattern.islands.iter().enumerate() {
+        let mut local_island = island.clone();
+        local_island.transform = Transform2D::IDENTITY;
+        let Some(mut baked) = bake_island_texture(&local_island, materials, GUIDE_TEX_DPI, 0.0)
+        else {
+            continue;
+        };
+        let opacity = GUIDE_TEX_OPACITY;
+        let white_mix = 1.0 - opacity;
+        for px in baked.image.rgba.as_chunks_mut::<4>().0 {
+            if px[3] == 0 {
+                continue;
+            }
+            let (base_r, base_g, base_b) = if colored {
+                (f64::from(px[0]), f64::from(px[1]), f64::from(px[2]))
+            } else {
+                let luma = 0.299 * f64::from(px[0])
+                    + 0.587 * f64::from(px[1])
+                    + 0.114 * f64::from(px[2]);
+                (luma, luma, luma)
+            };
+            px[0] = (base_r * opacity + 255.0 * white_mix).round().clamp(0.0, 255.0) as u8;
+            px[1] = (base_g * opacity + 255.0 * white_mix).round().clamp(0.0, 255.0) as u8;
+            px[2] = (base_b * opacity + 255.0 * white_mix).round().clamp(0.0, 255.0) as u8;
+        }
+        let img_idx = baked_list.len();
+        baked_list.push((island.id, baked));
+        map.insert(idx, img_idx);
+    }
+
+    (baked_list, map)
 }
 
 fn grid_for_steps_per_page(requested: usize) -> (usize, usize) {
@@ -551,11 +612,14 @@ fn render_cover_page(
     s
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_parts_index_pages(
     pattern: &UnfoldedPattern,
     plan: &AssemblyPlan,
     title: &str,
     colored: bool,
+    baked_images: &[(usize, BakedIslandImage)],
+    island_tex_map: &HashMap<usize, usize>,
     pw: f64,
     ph: f64,
     m: f64,
@@ -613,10 +677,14 @@ fn render_parts_index_pages(
                 &format!("Bogen {}", step.sheet_page),
             );
             let island = &pattern.islands[step.island_idx];
+            let tex_ref = island_tex_map
+                .get(&step.island_idx)
+                .map(|&k| (k, &baked_images[k].1));
             draw_2d_island_mini(
                 &mut s,
                 island,
                 &BTreeSet::new(),
+                tex_ref,
                 colored,
                 RectPt {
                     x: rect.x + 8.0,
@@ -651,6 +719,8 @@ fn draw_step_card(
     step: &AssemblyStep,
     mat_colors: &[Rgb],
     colored: bool,
+    baked_images: &[(usize, BakedIslandImage)],
+    island_tex_map: &HashMap<usize, usize>,
     rect: RectPt,
 ) {
     draw_card_frame(s, rect, Rgb::new(1.0, 1.0, 1.0));
@@ -768,10 +838,14 @@ fn draw_step_card(
     );
 
     let active_pids: BTreeSet<usize> = step.active_pair_ids.iter().copied().collect();
+    let tex_ref = island_tex_map
+        .get(&step.island_idx)
+        .map(|&k| (k, &baked_images[k].1));
     draw_2d_island_mini(
         s,
         &pattern.islands[step.island_idx],
         &active_pids,
+        tex_ref,
         colored,
         RectPt {
             x: mini2d_rect.x + 6.0,
@@ -1036,10 +1110,12 @@ fn render_3d_preview(
     let _ = writeln!(s, "Q");
 }
 
+#[allow(clippy::too_many_lines)]
 fn draw_2d_island_mini(
     s: &mut String,
     island: &UnfoldedIsland,
     active_pair_ids: &BTreeSet<usize>,
+    tex_ref: Option<(usize, &BakedIslandImage)>,
     colored: bool,
     rect: RectPt,
 ) {
@@ -1080,8 +1156,12 @@ fn draw_2d_island_mini(
         let _ = writeln!(s, "h B");
     }
 
-    // 2. Island faces (light teal)
-    let face_fill = Rgb::new(0.84, 0.94, 0.96).for_mode(colored);
+    // 2. Island faces (white paper base when textured, light teal otherwise)
+    let face_fill = if tex_ref.is_some() {
+        Rgb::new(1.0, 1.0, 1.0)
+    } else {
+        Rgb::new(0.84, 0.94, 0.96).for_mode(colored)
+    };
     let _ = writeln!(s, "{:.3} {:.3} {:.3} rg", face_fill.r, face_fill.g, face_fill.b);
     for f in &island.faces {
         let p0 = map(f.vertices_2d[0]);
@@ -1091,6 +1171,18 @@ fn draw_2d_island_mini(
             s,
             "{:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l h f",
             p0.0, p0.1, p1.0, p1.1, p2.0, p2.1
+        );
+    }
+
+    // 2b. Optional subtle 2D texture (baked in unrotated local coordinates)
+    if let Some((img_idx, baked)) = tex_ref {
+        let bl = map(Vec2::new(baked.origin_mm.x, baked.origin_mm.y + baked.height_mm));
+        let img_width_pt = baked.width_mm * scale;
+        let img_height_pt = baked.height_mm * scale;
+        let _ = writeln!(
+            s,
+            "q {img_width_pt:.3} 0 0 {img_height_pt:.3} {:.3} {:.3} cm /Im{img_idx} Do Q",
+            bl.0, bl.1
         );
     }
 
@@ -1289,6 +1381,7 @@ mod tests {
                 steps_per_page: 2,
                 include_parts_index: false,
                 colored: true,
+                show_textures: false,
             },
         );
         let (_, sum6) = export_guide_pdf_bytes(
@@ -1300,6 +1393,7 @@ mod tests {
                 steps_per_page: 6,
                 include_parts_index: false,
                 colored: false,
+                show_textures: false,
             },
         );
         assert_eq!(sum2.steps_per_page, 2);
@@ -1307,5 +1401,39 @@ mod tests {
         assert_eq!(sum2.page_count, 1 + plan.steps.len().div_ceil(2));
         assert_eq!(sum6.page_count, 1 + plan.steps.len().div_ceil(6));
         assert!(sum2.page_count >= sum6.page_count);
+    }
+
+    #[test]
+    fn subtle_textures_are_opt_in_and_embedded_when_enabled() {
+        let cube = primitives::textured_cube(40.0).expect("textured cube");
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "WuerfelTex".to_string(),
+                mesh: cube,
+            })
+            .expect("load");
+        engine.execute(Command::UnfoldAll).expect("unfold");
+
+        let doc = engine.document();
+        let mesh = doc.mesh.as_ref().expect("mesh");
+        let pat = doc.pattern.as_ref().expect("pattern");
+
+        let default_opts = GuidePdfOptions::default();
+        assert!(!default_opts.show_textures);
+        let (off_bytes, _) =
+            export_guide_pdf_bytes(mesh, pat, &doc.config, &doc.name, &default_opts);
+        let off_text = String::from_utf8_lossy(&off_bytes);
+        assert!(!off_text.contains("/Subtype /Image"));
+
+        let on_opts = GuidePdfOptions {
+            show_textures: true,
+            ..default_opts
+        };
+        let (on_bytes, _) = export_guide_pdf_bytes(mesh, pat, &doc.config, &doc.name, &on_opts);
+        let on_text = String::from_utf8_lossy(&on_bytes);
+        assert!(on_text.contains("/Subtype /Image"));
+        assert!(on_text.contains("/Filter /FlateDecode"));
+        assert!(on_text.contains("/Im0 Do"));
     }
 }
