@@ -1779,13 +1779,22 @@ impl FoldCraftApp {
                     "Klebepaar-Nummern im PDF/SVG drucken (unabhängig vom 2D-Editor)",
                 );
             });
-            ui.checkbox(
-                &mut self.ctrl.pdf_options.show_island_labels,
-                "Insel-Nr. drucken",
-            )
-            .on_hover_text(
-                "Insel-Nummern (#1, #2, …) im PDF/SVG drucken (unabhängig vom 2D-Editor)",
-            );
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut self.ctrl.pdf_options.show_cut_lines,
+                    "Schnittkanten drucken",
+                )
+                .on_hover_text(
+                    "Äußere Schnittkanten ohne Klebelasche drucken (Laschen-Konturen bleiben immer sichtbar)",
+                );
+                ui.checkbox(
+                    &mut self.ctrl.pdf_options.show_island_labels,
+                    "Insel-Nr. drucken",
+                )
+                .on_hover_text(
+                    "Insel-Nummern (#1, #2, …) im PDF/SVG drucken (unabhängig vom 2D-Editor)",
+                );
+            });
             ui.checkbox(
                 &mut self.ctrl.pdf_options.show_registration_marks,
                 "Passmarken (Ecken)",

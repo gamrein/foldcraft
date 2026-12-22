@@ -488,6 +488,7 @@ impl AppController {
             .ok_or_else(|| "Kein abgewickeltes Schnittmuster vorhanden".to_string())?;
         let materials = doc.mesh.as_deref().map_or(&[][..], foldcraft_core::Mesh::materials);
         let opts = SvgExportOptions {
+            show_cut_lines: self.pdf_options.show_cut_lines,
             cut_stroke_mm: self.pdf_options.cut_stroke_mm,
             cut_color_gray: self.pdf_options.cut_color_gray,
             fold_stroke_mm: self.pdf_options.fold_stroke_mm,

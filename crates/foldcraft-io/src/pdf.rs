@@ -22,6 +22,8 @@ const PT_PER_MM: f64 = 72.0 / 25.4;
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct PdfExportOptions {
+    /// Draw exterior cut lines on edges without glue flaps (default: `false`; flap outlines remain visible).
+    pub show_cut_lines: bool,
     /// Stroke width of exterior cut lines in millimeters.
     pub cut_stroke_mm: f64,
     /// Use a subtle gray for cut lines instead of black (easier to hide under glue/paper edges).
@@ -65,6 +67,7 @@ pub struct PdfExportOptions {
 impl Default for PdfExportOptions {
     fn default() -> Self {
         Self {
+            show_cut_lines: false,
             cut_stroke_mm: 0.35,
             cut_color_gray: false,
             fold_stroke_mm: 0.25,
@@ -626,11 +629,13 @@ fn emit_pdf_cuts(
         if !island_intersects_page(island, page) {
             continue;
         }
-        for edge in &island.edges {
-            if edge.kind == PatternEdgeKind::Cut && (!options.show_flaps || !edge.has_flap) {
-                let a = page.to_pdf_pt(island.to_sheet(edge.p0));
-                let b = page.to_pdf_pt(island.to_sheet(edge.p1));
-                let _ = writeln!(s, "{:.3} {:.3} m {:.3} {:.3} l S", a.0, a.1, b.0, b.1);
+        if options.show_cut_lines {
+            for edge in &island.edges {
+                if edge.kind == PatternEdgeKind::Cut && (!options.show_flaps || !edge.has_flap) {
+                    let a = page.to_pdf_pt(island.to_sheet(edge.p0));
+                    let b = page.to_pdf_pt(island.to_sheet(edge.p1));
+                    let _ = writeln!(s, "{:.3} {:.3} m {:.3} {:.3} l S", a.0, a.1, b.0, b.1);
+                }
             }
         }
         if options.show_flaps {
@@ -1092,6 +1097,7 @@ mod tests {
     fn print_defaults_and_gray_cut_lines_work() {
         let defaults = PdfExportOptions::default();
         assert!(defaults.bleed_mm.abs() < 1e-9);
+        assert!(!defaults.show_cut_lines);
         assert!(!defaults.show_fold_lines);
         assert!(!defaults.show_edge_ids);
         assert!(!defaults.show_island_labels);

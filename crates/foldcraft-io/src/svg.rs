@@ -18,6 +18,8 @@ use crate::IoError;
 pub struct SvgExportOptions {
     /// Extra white margin around the bounding box of all islands (mm).
     pub padding_mm: f64,
+    /// Whether to draw exterior cut lines on edges without glue flaps (default: `false`; flap outlines remain visible).
+    pub show_cut_lines: bool,
     /// Stroke width of exterior cut lines (mm).
     pub cut_stroke_mm: f64,
     /// Use a subtle gray for cut lines instead of black.
@@ -53,6 +55,7 @@ impl Default for SvgExportOptions {
     fn default() -> Self {
         Self {
             padding_mm: 10.0,
+            show_cut_lines: false,
             cut_stroke_mm: 0.35,
             cut_color_gray: false,
             fold_stroke_mm: 0.25,
@@ -319,15 +322,17 @@ fn emit_line_layers(out: &mut String, pattern: &UnfoldedPattern, options: &SvgEx
         options.cut_stroke_mm
     );
     for island in &pattern.islands {
-        for edge in &island.edges {
-            if edge.kind == PatternEdgeKind::Cut && (!options.show_flaps || !edge.has_flap) {
-                let p0 = island.to_sheet(edge.p0);
-                let p1 = island.to_sheet(edge.p1);
-                let _ = writeln!(
-                    out,
-                    r#"    <line x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}"/>"#,
-                    p0.x, p0.y, p1.x, p1.y
-                );
+        if options.show_cut_lines {
+            for edge in &island.edges {
+                if edge.kind == PatternEdgeKind::Cut && (!options.show_flaps || !edge.has_flap) {
+                    let p0 = island.to_sheet(edge.p0);
+                    let p1 = island.to_sheet(edge.p1);
+                    let _ = writeln!(
+                        out,
+                        r#"    <line x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}"/>"#,
+                        p0.x, p0.y, p1.x, p1.y
+                    );
+                }
             }
         }
         if options.show_flaps {
@@ -468,12 +473,16 @@ mod tests {
         let pattern = engine.document().pattern.as_ref().expect("pattern");
         let defaults = SvgExportOptions::default();
         assert!(defaults.bleed_mm.abs() < 1e-9);
+        assert!(!defaults.show_cut_lines);
         assert!(!defaults.show_fold_lines);
         assert!(!defaults.show_edge_ids);
+        assert!(!defaults.show_island_labels);
         let default_svg = export_svg(pattern, "L-Prism", &defaults);
         assert!(!default_svg.contains(r#"id="edge-ids""#));
+        assert!(default_svg.contains("<polyline "));
 
         let opts = SvgExportOptions {
+            show_cut_lines: true,
             show_fold_lines: true,
             show_edge_ids: true,
             cut_color_gray: true,
