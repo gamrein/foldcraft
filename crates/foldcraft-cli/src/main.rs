@@ -652,7 +652,7 @@ OPTIONS:
     --no-align                   Disable automatic horizontal alignment of unfolded strips
     --flap-width <MM>            Glue flap height in mm (default: 6)
     --fold-threshold-deg <DEG>   Hide folds flatter than angle threshold in PDF (default: 5)
-    --bleed-mm <MM>              Cut-edge texture bleed margin in mm (default: 1.5)
+    --bleed-mm <MM>              Cut-edge texture bleed margin in mm (default: 0.0)
     --color-flaps                Tint glue flaps using neighboring face material color
     --no-textures                Disable baked UV textures in SVG/PDF output
     --no-flaps                   Disable glue flaps

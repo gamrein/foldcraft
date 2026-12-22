@@ -64,7 +64,7 @@ impl Default for SvgExportOptions {
             texture_dpi: 150.0,
             show_flaps: true,
             color_flaps: false,
-            show_island_labels: true,
+            show_island_labels: false,
             show_edge_ids: false,
             plotter_mode: false,
         }

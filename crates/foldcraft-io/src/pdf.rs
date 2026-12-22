@@ -79,7 +79,7 @@ impl Default for PdfExportOptions {
             show_flaps: true,
             color_flaps: false,
             show_edge_ids: false,
-            show_island_labels: true,
+            show_island_labels: false,
             show_registration_marks: true,
             show_header_footer: true,
             skip_empty_pages: true,
@@ -506,9 +506,23 @@ fn emit_pdf_fills(
         let (x_pt, y_pt) = page.to_pdf_pt(bl_mm);
         let w_pt = baked.width_mm * PT_PER_MM;
         let h_pt = baked.height_mm * PT_PER_MM;
+        let _ = writeln!(s, "q");
+        if options.bleed_mm <= 0.01 && !island.faces.is_empty() {
+            for face in &island.faces {
+                let p0 = page.to_pdf_pt(island.to_sheet(face.vertices_2d[0]));
+                let p1 = page.to_pdf_pt(island.to_sheet(face.vertices_2d[1]));
+                let p2 = page.to_pdf_pt(island.to_sheet(face.vertices_2d[2]));
+                let _ = writeln!(
+                    s,
+                    "{:.3} {:.3} m {:.3} {:.3} l {:.3} {:.3} l h",
+                    p0.0, p0.1, p1.0, p1.1, p2.0, p2.1
+                );
+            }
+            let _ = writeln!(s, "W n");
+        }
         let _ = writeln!(
             s,
-            "q {w_pt:.3} 0 0 {h_pt:.3} {x_pt:.3} {y_pt:.3} cm /Im{img_idx} Do Q"
+            "{w_pt:.3} 0 0 {h_pt:.3} {x_pt:.3} {y_pt:.3} cm /Im{img_idx} Do Q"
         );
     }
 }
@@ -1080,9 +1094,10 @@ mod tests {
         assert!(defaults.bleed_mm.abs() < 1e-9);
         assert!(!defaults.show_fold_lines);
         assert!(!defaults.show_edge_ids);
+        assert!(!defaults.show_island_labels);
         assert!(!defaults.cut_color_gray);
 
-        let cube = primitives::cube(40.0).expect("cube");
+        let cube = primitives::textured_cube(40.0).expect("textured cube");
         let mut engine = CommandEngine::default();
         engine
             .execute(Command::LoadMesh {
@@ -1093,6 +1108,7 @@ mod tests {
         engine.execute(Command::UnfoldAll).expect("unfold");
 
         let doc = engine.document();
+        let mesh = doc.mesh.as_ref().expect("mesh");
         let pat = doc.pattern.as_ref().expect("pattern");
 
         let gray_opts = PdfExportOptions {
@@ -1100,9 +1116,11 @@ mod tests {
             cut_stroke_mm: 0.70,
             ..defaults
         };
-        let (gray_bytes, _) = export_pdf_bytes(pat, &doc.config, &doc.name, &gray_opts);
+        let (gray_bytes, _) =
+            export_pdf_bytes_with_materials(pat, mesh.materials(), &doc.config, &doc.name, &gray_opts);
         let gray_text = String::from_utf8_lossy(&gray_bytes);
         assert!(gray_text.contains("0.451 0.490 0.541 RG"));
         assert!(gray_text.contains("1.984 w"));
+        assert!(gray_text.contains("W n\n"));
     }
 }

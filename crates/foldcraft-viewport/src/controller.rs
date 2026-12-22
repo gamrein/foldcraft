@@ -257,7 +257,6 @@ impl AppController {
         }
         self.paper_preset =
             paper_preset_for_dims(doc.config.page_width_mm, doc.config.page_height_mm);
-        self.pdf_options.bleed_mm = doc.config.texture_bleed_mm;
         self.pdf_options.color_flaps = doc.config.flaps.color_flaps;
         self.engine = CommandEngine::new(doc);
         // Mark restored autosave as dirty (via one virtual untouched note? Wait — keep current_project_path unchanged so Save prompts if needed).
@@ -467,7 +466,6 @@ impl AppController {
         }
         self.paper_preset =
             paper_preset_for_dims(doc.config.page_width_mm, doc.config.page_height_mm);
-        self.pdf_options.bleed_mm = doc.config.texture_bleed_mm;
         self.pdf_options.color_flaps = doc.config.flaps.color_flaps;
         self.engine = CommandEngine::new(doc);
         self.engine.mark_saved();
@@ -501,7 +499,7 @@ impl AppController {
             texture_dpi: self.pdf_options.texture_dpi,
             show_flaps: self.view_2d.show_flaps && doc.config.flaps.enabled,
             color_flaps: doc.config.flaps.color_flaps,
-            show_island_labels: self.view_2d.show_island_labels,
+            show_island_labels: self.pdf_options.show_island_labels,
             show_edge_ids: self.pdf_options.show_edge_ids,
             plotter_mode: self.svg_plotter_mode,
             ..SvgExportOptions::default()
@@ -542,7 +540,6 @@ impl AppController {
         opts.show_textures = self.view_2d.show_textures && self.pdf_options.show_textures;
         opts.show_flaps = self.view_2d.show_flaps && doc.config.flaps.enabled;
         opts.color_flaps = doc.config.flaps.color_flaps;
-        opts.show_island_labels = self.view_2d.show_island_labels;
         opts.min_fold_angle_deg = self.view_2d.min_fold_angle_deg;
 
         let summary =

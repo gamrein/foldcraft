@@ -41,7 +41,7 @@ impl Default for View2DOptions {
             show_textures: true,
             show_flaps: true,
             show_edge_ids: true,
-            show_island_labels: true,
+            show_island_labels: false,
             min_fold_angle_deg: 5.0,
         }
     }

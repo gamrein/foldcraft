@@ -56,7 +56,7 @@ pub fn bake_island_texture(
     }
 
     let bleed = bleed_mm.clamp(0.0, 10.0);
-    let pad = bleed + 0.5;
+    let pad = if bleed > 0.01 { bleed + 0.5 } else { 0.15 };
     let origin_mm = Vec2::new(bbox.min.x - pad, bbox.min.y - pad);
     let width_mm = (bbox.width() + 2.0 * pad).max(1.0);
     let height_mm = (bbox.height() + 2.0 * pad).max(1.0);
