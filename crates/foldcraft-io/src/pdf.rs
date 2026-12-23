@@ -30,7 +30,7 @@ pub struct PdfExportOptions {
     pub cut_color_gray: bool,
     /// Stroke width of mountain & valley fold lines in millimeters.
     pub fold_stroke_mm: f64,
-    /// Draw interior mountain & valley fold lines on islands (default: `false`; flap hinges remain visible).
+    /// Draw mountain & valley fold lines (including flap hinges) on printed sheets (default: `false`).
     pub show_fold_lines: bool,
     /// Mountain fold dash/gap lengths in millimeters `(dash, gap)`.
     pub mountain_dash_mm: (f64, f64),
@@ -537,6 +537,9 @@ fn emit_pdf_folds(
     options: &PdfExportOptions,
     min_fold_rad: f64,
 ) {
+    if !options.show_fold_lines {
+        return;
+    }
     let fold_w_pt = (options.fold_stroke_mm * PT_PER_MM).max(0.2);
 
     // Mountain folds (dashed red)
@@ -552,7 +555,6 @@ fn emit_pdf_folds(
         page,
         PatternEdgeKind::Mountain,
         options.show_flaps,
-        options.show_fold_lines,
         min_fold_rad,
     );
 
@@ -572,7 +574,6 @@ fn emit_pdf_folds(
         page,
         PatternEdgeKind::Valley,
         options.show_flaps,
-        options.show_fold_lines,
         min_fold_rad,
     );
 }
@@ -583,20 +584,17 @@ fn emit_fold_segments(
     page: PageGeometry,
     kind: PatternEdgeKind,
     show_flaps: bool,
-    show_inner_folds: bool,
     min_fold_rad: f64,
 ) {
     for island in &pattern.islands {
         if !island_intersects_page(island, page) {
             continue;
         }
-        if show_inner_folds {
-            for edge in &island.edges {
-                if edge.kind == kind && edge.dihedral_angle_rad.abs() >= min_fold_rad {
-                    let a = page.to_pdf_pt(island.to_sheet(edge.p0));
-                    let b = page.to_pdf_pt(island.to_sheet(edge.p1));
-                    let _ = writeln!(s, "{:.3} {:.3} m {:.3} {:.3} l S", a.0, a.1, b.0, b.1);
-                }
+        for edge in &island.edges {
+            if edge.kind == kind && edge.dihedral_angle_rad.abs() >= min_fold_rad {
+                let a = page.to_pdf_pt(island.to_sheet(edge.p0));
+                let b = page.to_pdf_pt(island.to_sheet(edge.p1));
+                let _ = writeln!(s, "{:.3} {:.3} m {:.3} {:.3} l S", a.0, a.1, b.0, b.1);
             }
         }
         if show_flaps {
@@ -1120,6 +1118,7 @@ mod tests {
         let gray_opts = PdfExportOptions {
             cut_color_gray: true,
             cut_stroke_mm: 0.70,
+            show_header_footer: false,
             ..defaults
         };
         let (gray_bytes, _) =
@@ -1128,5 +1127,7 @@ mod tests {
         assert!(gray_text.contains("0.451 0.490 0.541 RG"));
         assert!(gray_text.contains("1.984 w"));
         assert!(gray_text.contains("W n\n"));
+        assert!(!gray_text.contains("0.753 0.224 0.169 RG"));
+        assert!(!gray_text.contains("0.145 0.388 0.922 RG"));
     }
 }

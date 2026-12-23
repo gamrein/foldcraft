@@ -1769,7 +1769,7 @@ impl FoldCraftApp {
                     "Falzkanten drucken",
                 )
                 .on_hover_text(
-                    "Innere Berg-/Talfalzkanten drucken (Laschen-Falzlinien bleiben immer sichtbar)",
+                    "Berg-/Talfalzkanten inkl. Falzlinien an Klebelaschen drucken (Laschen-Außenkontur bleibt immer sichtbar)",
                 );
                 ui.checkbox(
                     &mut self.ctrl.pdf_options.show_edge_ids,

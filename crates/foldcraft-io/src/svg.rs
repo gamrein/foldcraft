@@ -26,7 +26,7 @@ pub struct SvgExportOptions {
     pub cut_color_gray: bool,
     /// Stroke width of mountain & valley fold lines (mm).
     pub fold_stroke_mm: f64,
-    /// Whether to draw interior mountain & valley fold lines (default: `false`; flap hinges remain visible).
+    /// Whether to draw mountain & valley fold lines (including flap hinges; default: `false`).
     pub show_fold_lines: bool,
     /// Whether to draw coplanar `Flat` interior seams (usually hidden on print patterns).
     pub show_flat_edges: bool,
@@ -270,13 +270,7 @@ fn emit_line_layers(out: &mut String, pattern: &UnfoldedPattern, options: &SvgEx
             r##"  <g id="flat-folds"{la} fill="none" stroke="#cbd5e1" stroke-width="{:.3}" stroke-dasharray="1,2">"##,
             options.fold_stroke_mm * 0.7
         );
-        emit_fold_edges(
-            out,
-            pattern,
-            PatternEdgeKind::Flat,
-            options.show_flaps,
-            true,
-        );
+        emit_fold_edges(out, pattern, PatternEdgeKind::Flat, options.show_flaps);
         let _ = writeln!(out, "  </g>");
     }
 
@@ -286,13 +280,9 @@ fn emit_line_layers(out: &mut String, pattern: &UnfoldedPattern, options: &SvgEx
         r##"  <g id="mountain-folds"{mountain_la} fill="none" stroke="#c0392b" stroke-width="{:.3}" stroke-dasharray="4,2" stroke-linecap="round">"##,
         options.fold_stroke_mm
     );
-    emit_fold_edges(
-        out,
-        pattern,
-        PatternEdgeKind::Mountain,
-        options.show_flaps,
-        options.show_fold_lines,
-    );
+    if options.show_fold_lines {
+        emit_fold_edges(out, pattern, PatternEdgeKind::Mountain, options.show_flaps);
+    }
     let _ = writeln!(out, "  </g>");
 
     let valley_la = layer_attrs(options.plotter_mode, "VALLEY_FOLD");
@@ -301,13 +291,9 @@ fn emit_line_layers(out: &mut String, pattern: &UnfoldedPattern, options: &SvgEx
         r##"  <g id="valley-folds"{valley_la} fill="none" stroke="#2563eb" stroke-width="{:.3}" stroke-dasharray="4,1.5,0.8,1.5" stroke-linecap="round">"##,
         options.fold_stroke_mm
     );
-    emit_fold_edges(
-        out,
-        pattern,
-        PatternEdgeKind::Valley,
-        options.show_flaps,
-        options.show_fold_lines,
-    );
+    if options.show_fold_lines {
+        emit_fold_edges(out, pattern, PatternEdgeKind::Valley, options.show_flaps);
+    }
     let _ = writeln!(out, "  </g>");
 
     let cut_la = layer_attrs(options.plotter_mode, "CUT");
@@ -357,20 +343,17 @@ fn emit_fold_edges(
     pattern: &UnfoldedPattern,
     target_kind: PatternEdgeKind,
     show_flaps: bool,
-    show_inner_folds: bool,
 ) {
     for island in &pattern.islands {
-        if show_inner_folds {
-            for edge in &island.edges {
-                if edge.kind == target_kind {
-                    let p0 = island.to_sheet(edge.p0);
-                    let p1 = island.to_sheet(edge.p1);
-                    let _ = writeln!(
-                        out,
-                        r#"    <line x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}"/>"#,
-                        p0.x, p0.y, p1.x, p1.y
-                    );
-                }
+        for edge in &island.edges {
+            if edge.kind == target_kind {
+                let p0 = island.to_sheet(edge.p0);
+                let p1 = island.to_sheet(edge.p1);
+                let _ = writeln!(
+                    out,
+                    r#"    <line x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}"/>"#,
+                    p0.x, p0.y, p1.x, p1.y
+                );
             }
         }
         if show_flaps {
