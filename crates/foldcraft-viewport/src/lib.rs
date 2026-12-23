@@ -6,6 +6,7 @@
 //! Keeps all 3D projection, lighting, 2D sheet layout, picking, and application state
 //! strictly decoupled from `egui`/`eframe` so it can be unit-tested headlessly.
 
+mod assembly_anim;
 mod camera2d;
 mod camera3d;
 mod controller;
@@ -16,6 +17,7 @@ mod render2d;
 mod render3d;
 mod style;
 
+pub use assembly_anim::{AssemblyAnimState, build_scene_3d_assembly, ease_in_out_cubic};
 pub use camera2d::SheetCamera2D;
 pub use camera3d::{OrbitCamera3D, ProjectedPoint};
 pub use controller::{AppController, SampleModel};

@@ -1538,7 +1538,7 @@ fn compute_face_luminance(normal: Vec3, key_light: Vec3, fill_light: Vec3) -> f6
     (0.30 + 0.52 * key + 0.14 * fill + 0.10 * hemi).clamp(0.18, 1.0)
 }
 
-fn shade_rgb(rgb: [u8; 3], lum: f64) -> Color {
+pub(crate) fn shade_rgb(rgb: [u8; 3], lum: f64) -> Color {
     Color::rgb(
         (f64::from(rgb[0]) * lum).round().clamp(0.0, 255.0) as u8,
         (f64::from(rgb[1]) * lum).round().clamp(0.0, 255.0) as u8,
@@ -1546,7 +1546,7 @@ fn shade_rgb(rgb: [u8; 3], lum: f64) -> Color {
     )
 }
 
-fn build_ground_grid(
+pub(crate) fn build_ground_grid(
     lines: &mut Vec<DrawLine>,
     camera: &OrbitCamera3D,
     viewport: Rect2,
@@ -1905,7 +1905,7 @@ fn format_dim_mm(mm: f64) -> String {
     }
 }
 
-fn build_axis_gizmo(
+pub(crate) fn build_axis_gizmo(
     lines: &mut Vec<DrawLine>,
     labels: &mut Vec<DrawLabel>,
     camera: &OrbitCamera3D,

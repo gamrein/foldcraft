@@ -21,9 +21,10 @@ use crate::persistence::{
     load_recent_files_from_path, normalize_recent_path, save_recent_files_to_path,
 };
 use crate::{
-    InteractionState, IslandAlignMode, OrbitCamera3D, PaperPreset, Rect2, Scene2D, Scene3D,
-    SheetCamera2D, ToolMode, UiTheme, View2DOptions, View3DOptions, build_scene_2d_full,
-    build_scene_3d_cached, compute_split_face_vertices, pick_2d_cut_edges_in_rect, pick_2d_edge,
+    AssemblyAnimState, InteractionState, IslandAlignMode, OrbitCamera3D, PaperPreset, Rect2,
+    Scene2D, Scene3D, SheetCamera2D, ToolMode, UiTheme, View2DOptions, View3DOptions,
+    build_scene_2d_full, build_scene_3d_assembly, build_scene_3d_cached,
+    compute_split_face_vertices, pick_2d_cut_edges_in_rect, pick_2d_edge,
     pick_2d_face_and_island, pick_2d_flap, pick_2d_islands_in_rect, pick_2d_rotation_handle,
     pick_3d_edge, pick_3d_face, sheet_pages_bbox,
 };
@@ -91,6 +92,8 @@ pub struct AppController {
     pub pdf_options: PdfExportOptions,
     /// Options for the printable PDF assembly guide (`Bauanleitung`).
     pub guide_options: GuidePdfOptions,
+    /// Interactive 3D assembly step mode & fly-in animation state.
+    pub assembly_anim: AssemblyAnimState,
     /// Export SVG with Inkscape/Cricut/Silhouette layer attributes and without fills/labels/background.
     pub svg_plotter_mode: bool,
     pub interaction: InteractionState,
@@ -133,6 +136,7 @@ impl Default for AppController {
             view_2d: View2DOptions::default(),
             pdf_options: PdfExportOptions::default(),
             guide_options: GuidePdfOptions::default(),
+            assembly_anim: AssemblyAnimState::default(),
             svg_plotter_mode: false,
             interaction: InteractionState::default(),
             paper_preset: PaperPreset::A4,
@@ -2316,10 +2320,112 @@ impl AppController {
         self.needs_fit_2d = false;
     }
 
-    /// Builds the 3D scene using cached seam-gap split vertices so orbiting and hovering stay fast.
+    /// Toggles the interactive 3D assembly step guide (`Schritt-Modus + Einflug-Animation`).
+    pub fn toggle_assembly_mode(&mut self) {
+        self.assembly_anim.active = !self.assembly_anim.active;
+        self.assembly_anim.playing = false;
+        if self.assembly_anim.active {
+            self.refresh_assembly_plan();
+            self.assembly_anim.set_step(0, true);
+            self.sync_selection_to_assembly_step();
+            self.status_message = "3D-Bauanleitung aktiv (Schritt 1, Einflug-Animation)".to_string();
+        } else {
+            self.status_message = "3D-Bauanleitung beendet".to_string();
+        }
+    }
+
+    /// Rebuilds the cached assembly plan if the document mesh or seams changed.
+    pub fn refresh_assembly_plan(&mut self) {
+        let doc = self.engine.document();
+        if let (Some(mesh), Some(pat)) = (doc.mesh.as_deref(), doc.pattern.as_ref()) {
+            self.assembly_anim
+                .ensure_plan(mesh, pat, &doc.config, self.mesh_generation);
+        }
+    }
+
+    /// Advances the fly-in animation clock. Returns `true` when the viewport should repaint.
+    pub fn assembly_tick(&mut self, dt_secs: f32) -> bool {
+        let prev_step = self.assembly_anim.current_step;
+        let repaint = self.assembly_anim.advance(dt_secs);
+        if self.assembly_anim.active && self.assembly_anim.current_step != prev_step {
+            self.sync_selection_to_assembly_step();
+        }
+        repaint
+    }
+
+    /// Jumps to a specific 0-based assembly step and starts its fly-in animation.
+    pub fn assembly_set_step(&mut self, step_idx: usize) {
+        self.refresh_assembly_plan();
+        self.assembly_anim.set_step(step_idx, true);
+        self.sync_selection_to_assembly_step();
+    }
+
+    /// Steps backward in the 3D assembly guide and replays the fly-in animation.
+    pub fn assembly_step_prev(&mut self) {
+        let prev = self.assembly_anim.current_step.saturating_sub(1);
+        self.assembly_set_step(prev);
+    }
+
+    /// Steps forward in the 3D assembly guide and replays the fly-in animation.
+    pub fn assembly_step_next(&mut self) {
+        let next = self.assembly_anim.current_step + 1;
+        self.assembly_set_step(next);
+    }
+
+    /// Starts or pauses automatic step-by-step fly-in playback.
+    pub fn assembly_toggle_play(&mut self) {
+        self.refresh_assembly_plan();
+        if self.assembly_anim.playing {
+            self.assembly_anim.playing = false;
+            return;
+        }
+        let total = self.assembly_anim.plan().map_or(0, |p| p.steps.len());
+        if total == 0 {
+            return;
+        }
+        if self.assembly_anim.current_step + 1 >= total && self.assembly_anim.progress >= 1.0 {
+            self.assembly_anim.set_step(0, true);
+            self.sync_selection_to_assembly_step();
+        } else if self.assembly_anim.progress >= 1.0 {
+            self.assembly_anim.replay_current_step();
+        }
+        self.assembly_anim.playing = true;
+    }
+
+    fn sync_selection_to_assembly_step(&mut self) {
+        if let Some(step) = self.assembly_anim.current_step_info() {
+            let isl_id = step.island_id;
+            self.interaction.selected_island = Some(isl_id);
+            self.interaction.selected_islands.clear();
+            self.interaction.selected_islands.insert(isl_id);
+        }
+    }
+
+    /// Builds the 3D scene using cached seam-gap split vertices (or the interactive assembly
+    /// step guide with fly-in animation when `assembly_anim.active` is `true`).
     pub fn build_scene_3d_for_viewport(&mut self, vp_3d: Rect2) -> Scene3D {
         self.view_3d.model_scale = self.engine.document().config.scale;
         self.view_3d.dark_theme = self.theme == UiTheme::Dark;
+
+        if self.assembly_anim.active {
+            let doc = self.engine.document();
+            if let (Some(mesh), Some(pat)) = (doc.mesh.as_deref(), doc.pattern.as_ref()) {
+                let plan = self
+                    .assembly_anim
+                    .ensure_plan(mesh, pat, &doc.config, self.mesh_generation)
+                    .clone();
+                return build_scene_3d_assembly(
+                    mesh,
+                    pat,
+                    &doc.config,
+                    &plan,
+                    &self.assembly_anim,
+                    &self.camera_3d,
+                    vp_3d,
+                    &self.view_3d,
+                );
+            }
+        }
 
         let seam_gap = self.view_3d.seam_gap;
         if seam_gap > 1e-3 {

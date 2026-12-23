@@ -458,6 +458,16 @@ impl FoldCraftApp {
                 }) {
                     self.ctrl.apply_multi_flap_action(MultiFlapAction::TurnOff);
                 }
+            } else if self.ctrl.assembly_anim.active {
+                if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
+                    self.ctrl.assembly_toggle_play();
+                }
+                if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+                    self.ctrl.assembly_step_prev();
+                }
+                if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+                    self.ctrl.assembly_step_next();
+                }
             }
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 if self.ctrl.is_dragging_island() {
@@ -826,6 +836,20 @@ impl FoldCraftApp {
             .clicked()
             {
                 self.apply_pending_unfold();
+            }
+
+            let guide_active = self.ctrl.assembly_anim.active;
+            let guide_accent = guide_active.then_some(Color32::from_rgb(24, 152, 128));
+            if icon_accent_button(
+                ui,
+                Icon::TabUnfold,
+                Some("Anleitung 3D"),
+                guide_accent,
+                "Interaktive 3D-Bauanleitung (Schritt-Modus + Einflug-Animation) ein-/ausschalten",
+            )
+            .clicked()
+            {
+                self.ctrl.toggle_assembly_mode();
             }
 
             // Right-aligned global view toggles
@@ -2111,15 +2135,167 @@ impl FoldCraftApp {
         let clipped = painter.with_clip_rect(rect);
         paint_scene_3d(&clipped, &scene_3d, &self.gpu_textures);
 
-        // Calm bottom-left hover inspection pill (only inside hovered viewport, zero sidebar jump!)
-        if response.hovered()
+        if self.ctrl.assembly_anim.active {
+            let dt = ui.ctx().input(|i| i.predicted_dt).clamp(0.0, 0.05);
+            if self.ctrl.assembly_tick(dt) {
+                ui.ctx().request_repaint();
+            }
+            self.ui_assembly_playback_bar(ui.ctx(), rect);
+        } else if response.hovered()
             && !is_camera_dragging
             && let Some(summary) = self.format_hover_summary()
         {
+            // Calm bottom-left hover inspection pill (only inside hovered viewport, zero sidebar jump!)
             paint_hover_pill(&clipped, rect, &summary, self.ctrl.theme == UiTheme::Dark);
         }
 
         (vp, response.hovered())
+    }
+
+    fn ui_assembly_playback_bar(&mut self, ctx: &egui::Context, viewport_rect: egui::Rect) {
+        let total = self
+            .ctrl
+            .assembly_anim
+            .plan()
+            .map_or(0, |p| p.steps.len());
+        if total == 0 {
+            return;
+        }
+        let step_info = self.ctrl.assembly_anim.current_step_info().cloned();
+        let bg = if self.ctrl.theme == UiTheme::Dark {
+            Color32::from_rgba_unmultiplied(24, 30, 38, 232)
+        } else {
+            Color32::from_rgba_unmultiplied(248, 250, 252, 240)
+        };
+        let border = if self.ctrl.theme == UiTheme::Dark {
+            Color32::from_rgb(56, 68, 82)
+        } else {
+            Color32::from_rgb(203, 213, 225)
+        };
+        let max_w = (viewport_rect.width() - 24.0).max(220.0);
+
+        egui::Area::new(egui::Id::new("assembly_playback_bar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(
+                viewport_rect.center().x,
+                viewport_rect.max.y - 12.0,
+            ))
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(bg)
+                    .stroke(egui::Stroke::new(1.0, border))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_max_width(max_w);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            // Top row: Prev / Play / Next / Loop / Step label / Speed / Close
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if ui
+                                    .button("◀")
+                                    .on_hover_text("Vorheriger Schritt (←)")
+                                    .clicked()
+                                {
+                                    self.ctrl.assembly_step_prev();
+                                }
+                                let play_lbl = if self.ctrl.assembly_anim.playing {
+                                    "⏸ Pause"
+                                } else {
+                                    "▶ Play"
+                                };
+                                if ui
+                                    .button(play_lbl)
+                                    .on_hover_text("Abspielen / Pause (Leertaste)")
+                                    .clicked()
+                                {
+                                    self.ctrl.assembly_toggle_play();
+                                }
+                                if ui
+                                    .button("▶")
+                                    .on_hover_text("Nächster Schritt (→)")
+                                    .clicked()
+                                {
+                                    self.ctrl.assembly_step_next();
+                                }
+                                ui.toggle_value(&mut self.ctrl.assembly_anim.loop_step, "↻ Loop")
+                                    .on_hover_text("Einflug-Animation des aktuellen Schritts wiederholen");
+
+                                ui.separator();
+                                if let Some(info) = &step_info {
+                                    ui.strong(format!(
+                                        "Schritt {}/{} · {} · S.{}",
+                                        info.step_number, total, info.part_label, info.sheet_page
+                                    ));
+                                    if info.is_closing_part {
+                                        ui.colored_label(
+                                            Color32::from_rgb(232, 130, 48),
+                                            "(Abschluss)",
+                                        );
+                                    }
+                                }
+
+                                ui.separator();
+                                for spd in [0.5_f32, 1.0, 2.0] {
+                                    let sel = (self.ctrl.assembly_anim.speed - spd).abs() < 0.05;
+                                    if ui.selectable_label(sel, format!("{spd}×")).clicked() {
+                                        self.ctrl.assembly_anim.speed = spd;
+                                    }
+                                }
+                                if ui
+                                    .button("✕")
+                                    .on_hover_text("3D-Bauanleitung beenden")
+                                    .clicked()
+                                {
+                                    self.ctrl.toggle_assembly_mode();
+                                }
+                            });
+
+                            // Bottom row: step slider, fly-in progress, explode slider
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let mut step_val = self.ctrl.assembly_anim.current_step + 1;
+                                ui.label("Schritt");
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut step_val, 1..=total)
+                                            .show_value(false),
+                                    )
+                                    .changed()
+                                {
+                                    self.ctrl.assembly_set_step(step_val - 1);
+                                }
+                                ui.label("Einflug");
+                                let mut prog = self.ctrl.assembly_anim.progress * 100.0;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut prog, 0.0..=100.0)
+                                            .suffix("%")
+                                            .max_decimals(0),
+                                    )
+                                    .changed()
+                                {
+                                    self.ctrl.assembly_anim.playing = false;
+                                    self.ctrl.assembly_anim.progress = (prog / 100.0).clamp(0.0, 1.0);
+                                }
+                                ui.label("Explosion");
+                                let mut exp = self.ctrl.assembly_anim.explode * 100.0;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut exp, 0.0..=100.0)
+                                            .suffix("%")
+                                            .max_decimals(0),
+                                    )
+                                    .changed()
+                                {
+                                    self.ctrl.assembly_anim.explode = (exp / 100.0).clamp(0.0, 1.0);
+                                }
+                            });
+                        });
+                    });
+            });
     }
 
     fn ui_viewport_2d(&mut self, ui: &mut egui::Ui) -> (Rect2, bool) {
