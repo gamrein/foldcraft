@@ -30,6 +30,7 @@ struct PlanCacheKey {
 }
 
 /// Interactive playback state for the 3D assembly step guide.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct AssemblyAnimState {
     /// Whether the 3D viewport is currently showing the step-by-step assembly guide.
@@ -38,6 +39,8 @@ pub struct AssemblyAnimState {
     pub current_step: usize,
     /// Auto-advance through steps with fly-in animations.
     pub playing: bool,
+    /// Freeze the current hinge-fold / fly-in animation at its exact progress.
+    pub paused: bool,
     /// Continuously replay the current step's fly-in animation while gluing.
     pub loop_step: bool,
     /// Playback speed multiplier (`0.5`, `1.0`, `2.0`).
@@ -46,7 +49,7 @@ pub struct AssemblyAnimState {
     pub progress: f32,
     /// Exploded-view offset (`0.0` = assembled, `1.0` = pulled apart outward).
     pub explode: f32,
-    /// Opacity of already-assembled ghost parts (`0.12..=1.0`).
+    /// Opacity of already-assembled ghost parts (`0.0..=1.0`, `1.0` = 0% transparency).
     pub ghost_opacity: f32,
     /// Remaining dwell time after a part snaps in before advancing during auto-play.
     hold_remaining: f32,
@@ -60,11 +63,12 @@ impl Default for AssemblyAnimState {
             active: false,
             current_step: 0,
             playing: false,
+            paused: false,
             loop_step: false,
             speed: 1.0,
             progress: 1.0,
             explode: 0.0,
-            ghost_opacity: 0.34,
+            ghost_opacity: 1.0,
             hold_remaining: 0.0,
             cache_key: None,
             cached_plan: None,
@@ -126,7 +130,7 @@ impl AssemblyAnimState {
 
     /// Advances playback by `dt_secs`. Returns `true` when the viewport should repaint.
     pub fn advance(&mut self, dt_secs: f32) -> bool {
-        if !self.active {
+        if !self.active || self.paused {
             return false;
         }
         let total = self.cached_plan.as_ref().map_or(0, |p| p.steps.len());
@@ -179,12 +183,14 @@ impl AssemblyAnimState {
             .map_or(0, |p| p.steps.len().saturating_sub(1));
         self.current_step = step_idx.min(max_step);
         self.progress = if animate { 0.0 } else { 1.0 };
+        self.paused = false;
         self.hold_remaining = SNAP_HOLD_SECS;
     }
 
     /// Replays the current step's fly-in animation from the start.
     pub fn replay_current_step(&mut self) {
         self.progress = 0.0;
+        self.paused = false;
         self.hold_remaining = SNAP_HOLD_SECS;
     }
 
@@ -464,7 +470,7 @@ pub fn build_scene_3d_assembly(
     let fly_factor = 1.0 - fly_t;
     let fly_dist = model_diag * 0.62 * fly_factor;
     let explode_dist = model_diag * 0.45 * f64::from(state.explode.clamp(0.0, 1.0));
-    let ghost_alpha = (state.ghost_opacity.clamp(0.12, 1.0) * 255.0).round() as u8;
+    let ghost_alpha = (options.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
 
     let active_pairs: BTreeSet<usize> = active_step.active_pair_ids.iter().copied().collect();
     let light_dir = Vec3::new(0.45, 0.72, 0.53)
@@ -568,6 +574,9 @@ pub fn build_scene_3d_assembly(
                     (back_col, None, None, back_col)
                 }
             } else {
+                if ghost_alpha == 0 {
+                    continue;
+                }
                 let mut col = shade_rgb([204, 212, 224], 0.72 + 0.28 * lum);
                 col.a = ghost_alpha;
                 (col, None, None, col)
@@ -911,6 +920,79 @@ mod tests {
         assert!(
             scene.edge_lines.iter().any(|l| l.style == LineStyle::Dashed),
             "expected dashed crease lines while folding"
+        );
+    }
+
+    #[test]
+    fn speed_pause_and_ghost_transparency_follow_controls() {
+        let mut ctrl = AppController::default();
+        let mut cfg = ctrl.document().config;
+        cfg.strategy = UnfoldStrategy::Strips;
+        ctrl.engine.execute(Command::UpdateConfig(cfg)).expect("strips");
+        ctrl.mesh_generation = ctrl.mesh_generation.wrapping_add(1);
+        ctrl.toggle_assembly_mode();
+        ctrl.assembly_set_step(1);
+
+        // 0.5x advances at exactly half the rate of 1.0x.
+        ctrl.assembly_anim.speed = 0.5;
+        ctrl.assembly_anim.progress = 0.0;
+        assert!(ctrl.assembly_tick(0.05));
+        let p_half = ctrl.assembly_anim.progress;
+
+        ctrl.assembly_anim.speed = 1.0;
+        ctrl.assembly_anim.progress = 0.0;
+        assert!(ctrl.assembly_tick(0.05));
+        let p_one = ctrl.assembly_anim.progress;
+        assert!(
+            ((p_half * 2.0) - p_one).abs() < 1e-6,
+            "expected 0.5x progress ({p_half}) to be half of 1x ({p_one})"
+        );
+
+        // Pause freezes progress strictly.
+        let frozen = ctrl.assembly_anim.progress;
+        ctrl.assembly_toggle_pause();
+        assert!(ctrl.assembly_anim.paused);
+        assert!(!ctrl.assembly_tick(0.05));
+        assert!((ctrl.assembly_anim.progress - frozen).abs() < 1e-6);
+
+        // Default view_3d.opacity is 1.0 (0% transparency -> opaque gray ghost faces).
+        let vp = Rect2::new(0.0, 0.0, 800.0, 600.0);
+        let step0_island = ctrl.assembly_anim.plan().expect("plan").steps[0].island_idx;
+        let step0_faces: BTreeSet<usize> = ctrl.document().pattern.as_ref().expect("pat").islands
+            [step0_island]
+            .faces
+            .iter()
+            .map(|f| f.face_id)
+            .collect();
+
+        let scene_opaque = ctrl.build_scene_3d_for_viewport(vp);
+        let ghost_opaque: Vec<_> = scene_opaque
+            .triangles
+            .iter()
+            .filter(|t| step0_faces.contains(&t.face_id))
+            .collect();
+        assert_ne!(ghost_opaque.len(), 0);
+        assert!(ghost_opaque.iter().all(|t| t.fill.a == 255));
+
+        // At 50% transparency (opacity = 0.5), ghost alpha is ~128.
+        ctrl.view_3d.opacity = 0.5;
+        let scene_mid = ctrl.build_scene_3d_for_viewport(vp);
+        let ghost_mid: Vec<_> = scene_mid
+            .triangles
+            .iter()
+            .filter(|t| step0_faces.contains(&t.face_id))
+            .collect();
+        assert_ne!(ghost_mid.len(), 0);
+        assert!(ghost_mid.iter().all(|t| t.fill.a == 128));
+
+        // At 100% transparency (opacity = 0.0), ghost triangles are skipped.
+        ctrl.view_3d.opacity = 0.0;
+        let scene_hidden = ctrl.build_scene_3d_for_viewport(vp);
+        assert!(
+            scene_hidden
+                .triangles
+                .iter()
+                .all(|t| !step0_faces.contains(&t.face_id))
         );
     }
 }

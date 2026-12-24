@@ -2377,6 +2377,12 @@ impl AppController {
         self.refresh_assembly_plan();
         if self.assembly_anim.playing {
             self.assembly_anim.playing = false;
+            self.assembly_anim.paused = true;
+            return;
+        }
+        if self.assembly_anim.paused {
+            self.assembly_anim.paused = false;
+            self.assembly_anim.playing = true;
             return;
         }
         let total = self.assembly_anim.plan().map_or(0, |p| p.steps.len());
@@ -2389,7 +2395,18 @@ impl AppController {
         } else if self.assembly_anim.progress >= 1.0 {
             self.assembly_anim.replay_current_step();
         }
+        self.assembly_anim.paused = false;
         self.assembly_anim.playing = true;
+    }
+
+    /// Toggles freezing/resuming the active 3D assembly animation at its current frame.
+    pub fn assembly_toggle_pause(&mut self) {
+        if self.assembly_anim.paused {
+            self.assembly_anim.paused = false;
+        } else {
+            self.assembly_anim.paused = true;
+            self.assembly_anim.playing = false;
+        }
     }
 
     fn sync_selection_to_assembly_step(&mut self) {

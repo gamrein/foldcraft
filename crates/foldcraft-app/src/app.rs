@@ -892,7 +892,9 @@ impl FoldCraftApp {
                         .suffix("%")
                         .max_decimals(0),
                 )
-                .on_hover_text("Transparenz des 3D-Modells (0% = deckend, 100% = durchsichtig)")
+                .on_hover_text(
+                    "Transparenz des 3D-Modells bzw. der grauen fertigen Teile in der 3D-Anleitung (0% = deckend, 100% = durchsichtig)",
+                )
                 .changed()
             {
                 self.ctrl.view_3d.opacity = (1.0 - transparency_pct / 100.0).clamp(0.0, 1.0);
@@ -2201,17 +2203,20 @@ impl FoldCraftApp {
                                 {
                                     self.ctrl.assembly_step_prev();
                                 }
-                                let play_lbl = if self.ctrl.assembly_anim.playing {
-                                    "⏸ Pause"
-                                } else {
-                                    "▶ Play"
-                                };
                                 if ui
-                                    .button(play_lbl)
-                                    .on_hover_text("Abspielen / Pause (Leertaste)")
+                                    .button("▶ Play")
+                                    .on_hover_text("Abspielen / Fortsetzen (Leertaste)")
                                     .clicked()
                                 {
                                     self.ctrl.assembly_toggle_play();
+                                }
+                                let is_paused = self.ctrl.assembly_anim.paused;
+                                if ui
+                                    .selectable_label(is_paused, "⏸ Pause")
+                                    .on_hover_text("Animation am aktuellen Frame anhalten / fortsetzen")
+                                    .clicked()
+                                {
+                                    self.ctrl.assembly_toggle_pause();
                                 }
                                 if ui
                                     .button("▶")
@@ -2240,8 +2245,25 @@ impl FoldCraftApp {
                                 ui.separator();
                                 for spd in [0.5_f32, 1.0, 2.0] {
                                     let sel = (self.ctrl.assembly_anim.speed - spd).abs() < 0.05;
-                                    if ui.selectable_label(sel, format!("{spd}×")).clicked() {
+                                    let lbl = if (spd - 0.5).abs() < 0.01 {
+                                        "0.5x"
+                                    } else if (spd - 1.0).abs() < 0.01 {
+                                        "1x"
+                                    } else {
+                                        "2x"
+                                    };
+                                    if ui
+                                        .selectable_label(sel, lbl)
+                                        .on_hover_text(format!("Animationsgeschwindigkeit {lbl}"))
+                                        .clicked()
+                                    {
                                         self.ctrl.assembly_anim.speed = spd;
+                                        if self.ctrl.assembly_anim.progress >= 1.0
+                                            && !self.ctrl.assembly_anim.playing
+                                        {
+                                            self.ctrl.assembly_anim.replay_current_step();
+                                        }
+                                        self.ctrl.assembly_anim.paused = false;
                                     }
                                 }
                                 if ui
@@ -2278,6 +2300,7 @@ impl FoldCraftApp {
                                     .changed()
                                 {
                                     self.ctrl.assembly_anim.playing = false;
+                                    self.ctrl.assembly_anim.paused = true;
                                     self.ctrl.assembly_anim.progress = (prog / 100.0).clamp(0.0, 1.0);
                                 }
                                 ui.label("Explosion");
