@@ -10,7 +10,7 @@ use foldcraft_core::{
     AssemblyPlan, AssemblyStep, Mesh, PatternEdgeKind, UnfoldConfig, UnfoldedPattern,
     build_assembly_plan,
 };
-use foldcraft_math::Vec3;
+use foldcraft_math::{Vec2, Vec3};
 
 use crate::render3d::{build_axis_gizmo, build_ground_grid, shade_rgb};
 use crate::{Color, DrawLine, DrawTriangle, LineStyle, OrbitCamera3D, Rect2, Scene3D, View3DOptions};
@@ -296,18 +296,33 @@ pub fn build_scene_3d_assembly(
 
             let (fill, mat_id, uvs, tint) = if is_active {
                 let mat = f.material_id.and_then(|mid| materials.get(mid));
+                let raw_uvs = mesh.face_uvs(f.face_id).or(f.uvs);
                 let has_tex = options.show_textures
-                    && f.uvs.is_some()
+                    && raw_uvs.is_some()
                     && mat.is_some_and(|m| m.diffuse_texture.is_some());
+                let gpu_uvs = if has_tex {
+                    raw_uvs.map(|[u0, u1, u2]| {
+                        [
+                            Vec2::new(u0.x, 1.0 - u0.y),
+                            Vec2::new(u1.x, 1.0 - u1.y),
+                            Vec2::new(u2.x, 1.0 - u2.y),
+                        ]
+                    })
+                } else {
+                    None
+                };
                 let base_rgb = if let Some(m) = mat {
-                    m.representative_rgb(f.uvs)
+                    m.representative_rgb(raw_uvs)
                 } else {
                     [44, 168, 192]
                 };
                 let mut col = shade_rgb(base_rgb, lum);
                 col = col.blend(Color::rgb(28, 170, 200), if has_tex { 0.0 } else { 0.25 });
-                let tex_tint = shade_rgb([255, 255, 255], lum.max(0.55));
-                (col, has_tex.then_some(f.material_id).flatten(), f.uvs, tex_tint)
+                let tex_tint = shade_rgb(
+                    mat.map_or([255, 255, 255], |m| m.diffuse_color),
+                    lum.max(0.45),
+                );
+                (col, has_tex.then_some(f.material_id).flatten(), gpu_uvs, tex_tint)
             } else {
                 let mut col = shade_rgb([204, 212, 224], 0.72 + 0.28 * lum);
                 col.a = ghost_alpha;
@@ -491,5 +506,35 @@ mod tests {
         ctrl.assembly_anim.hold_remaining = 0.01;
         assert!(ctrl.assembly_tick(0.05));
         assert!((ctrl.assembly_anim.progress - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn assembly_scene_flips_texture_uv_v_coordinate() {
+        let cube = foldcraft_core::primitives::textured_cube(40.0).expect("textured cube");
+        let mut ctrl = AppController::default();
+        ctrl.engine
+            .execute(Command::LoadMesh {
+                name: "TexCube".to_string(),
+                mesh: cube,
+            })
+            .expect("load");
+        ctrl.mesh_generation = ctrl.mesh_generation.wrapping_add(1);
+        ctrl.toggle_assembly_mode();
+
+        let vp = Rect2::new(0.0, 0.0, 800.0, 600.0);
+        let scene = ctrl.build_scene_3d_for_viewport(vp);
+        let mesh = ctrl.document().mesh.as_ref().expect("mesh");
+        let mut checked = 0usize;
+        for tri in &scene.triangles {
+            if let Some(gpu_uvs) = tri.uvs {
+                let raw_uvs = mesh.face_uvs(tri.face_id).expect("face uvs");
+                for i in 0..3 {
+                    assert!((gpu_uvs[i].x - raw_uvs[i].x).abs() < 1e-9);
+                    assert!((gpu_uvs[i].y - (1.0 - raw_uvs[i].y)).abs() < 1e-9);
+                }
+                checked += 1;
+            }
+        }
+        assert_ne!(checked, 0, "expected textured triangles in assembly scene");
     }
 }
