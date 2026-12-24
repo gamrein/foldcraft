@@ -2197,18 +2197,19 @@ impl FoldCraftApp {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
                                 if ui
-                                    .button("◀")
+                                    .button("◄")
                                     .on_hover_text("Vorheriger Schritt (←)")
                                     .clicked()
                                 {
                                     self.ctrl.assembly_step_prev();
+                                    ctx.request_repaint();
                                 }
                                 let is_paused = self.ctrl.assembly_anim.paused;
                                 let is_playing = !is_paused
                                     && (self.ctrl.assembly_anim.playing
                                         || self.ctrl.assembly_anim.progress < 1.0);
                                 if ui
-                                    .selectable_label(is_playing, "▶ Play")
+                                    .selectable_label(is_playing, "▸ Play")
                                     .on_hover_text("Abspielen / Fortsetzen (Leertaste)")
                                     .clicked()
                                 {
@@ -2217,7 +2218,7 @@ impl FoldCraftApp {
                                 }
                                 let is_paused = self.ctrl.assembly_anim.paused;
                                 if ui
-                                    .selectable_label(is_paused, "⏸ Pause")
+                                    .selectable_label(is_paused, "❚❚ Pause")
                                     .on_hover_text("Animation am aktuellen Frame anhalten / fortsetzen")
                                     .clicked()
                                 {
@@ -2227,7 +2228,7 @@ impl FoldCraftApp {
                                     }
                                 }
                                 if ui
-                                    .button("▶")
+                                    .button("►")
                                     .on_hover_text("Nächster Schritt (→)")
                                     .clicked()
                                 {
@@ -2302,13 +2303,16 @@ impl FoldCraftApp {
                                 }
                                 ui.label("Einflug");
                                 let mut prog = self.ctrl.assembly_anim.progress * 100.0;
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut prog, 0.0..=100.0)
-                                            .suffix("%")
-                                            .max_decimals(0),
-                                    )
-                                    .changed()
+                                let prog_before = prog;
+                                let prog_resp = ui.add(
+                                    egui::Slider::new(&mut prog, 0.0..=100.0)
+                                        .suffix("%")
+                                        .max_decimals(0),
+                                );
+                                if prog_resp.dragged()
+                                    || (prog_resp.changed()
+                                        && prog_resp.has_focus()
+                                        && (prog - prog_before).abs() > 0.01)
                                 {
                                     self.ctrl.assembly_anim.playing = false;
                                     self.ctrl.assembly_anim.paused = true;
