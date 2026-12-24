@@ -4,19 +4,19 @@
 //! same build order, part numbers (`T1..TN`), active `pair_id` seams, and `attach_direction_3d`
 //! vectors as the printable PDF assembly guide.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use foldcraft_core::{
-    AssemblyPlan, AssemblyStep, Mesh, PatternEdgeKind, UnfoldConfig, UnfoldedPattern,
-    build_assembly_plan,
+    AssemblyPlan, AssemblyStep, Mesh, PatternEdgeKind, UnfoldConfig, UnfoldedIsland,
+    UnfoldedPattern, build_assembly_plan,
 };
 use foldcraft_math::{Vec2, Vec3};
 
 use crate::render3d::{build_axis_gizmo, build_ground_grid, shade_rgb};
 use crate::{Color, DrawLine, DrawTriangle, LineStyle, OrbitCamera3D, Rect2, Scene3D, View3DOptions};
 
-/// Duration (in seconds at `1.0x` speed) of one part's fly-in animation.
-const FLY_DURATION_SECS: f32 = 1.35;
+/// Duration (in seconds at `1.0x` speed) of one part's hinge-fold + fly-in animation.
+const FLY_DURATION_SECS: f32 = 1.85;
 /// Brief hold (in seconds at `1.0x` speed) after snapping into place before auto-advancing.
 const SNAP_HOLD_SECS: f32 = 0.45;
 
@@ -205,10 +205,229 @@ pub fn ease_in_out_cubic(t: f32) -> f32 {
     }
 }
 
+/// Rigid 3D transform (`p' = r * p + t`) with column-major orthonormal rotation matrix.
+#[derive(Debug, Clone, Copy)]
+struct Rigid3 {
+    r: [Vec3; 3],
+    t: Vec3,
+}
+
+impl Rigid3 {
+    const IDENTITY: Self = Self {
+        r: [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ],
+        t: Vec3::ZERO,
+    };
+
+    fn apply_vec(self, v: Vec3) -> Vec3 {
+        self.r[0] * v.x + self.r[1] * v.y + self.r[2] * v.z
+    }
+
+    fn apply_point(self, p: Vec3) -> Vec3 {
+        self.apply_vec(p) + self.t
+    }
+
+    /// Composes `self ∘ other` (applies `other` first, then `self`).
+    fn compose(self, other: Self) -> Self {
+        Self {
+            r: [
+                self.apply_vec(other.r[0]),
+                self.apply_vec(other.r[1]),
+                self.apply_vec(other.r[2]),
+            ],
+            t: self.apply_point(other.t),
+        }
+    }
+
+    /// Builds a Rodrigues rotation by `angle` radians around the line `(pivot, axis)`.
+    fn rotation_around_axis(pivot: Vec3, axis: Vec3, angle: f64) -> Self {
+        let (s, c) = angle.sin_cos();
+        let omc = 1.0 - c;
+        let rot = |e: Vec3| e * c + axis.cross(e) * s + axis * (axis.dot(e) * omc);
+        let r0 = rot(Vec3::new(1.0, 0.0, 0.0));
+        let r1 = rot(Vec3::new(0.0, 1.0, 0.0));
+        let r2 = rot(Vec3::new(0.0, 0.0, 1.0));
+        let r_pivot = r0 * pivot.x + r1 * pivot.y + r2 * pivot.z;
+        Self {
+            r: [r0, r1, r2],
+            t: pivot - r_pivot,
+        }
+    }
+}
+
+/// Maps normalized animation `progress` in `[0, 1]` to `(fold_t, fly_t)`.
+/// - Step 0 folds flat-to-3D right in place across the full timeline.
+/// - Steps ≥ 1 unfold flat while hovering, fold into 3D first (`0..68%`), then glide in (`32..100%`).
+#[must_use]
+fn fold_and_fly_factors(progress: f32, is_first_step: bool) -> (f64, f64) {
+    let p = progress.clamp(0.0, 1.0);
+    if is_first_step {
+        (f64::from(ease_in_out_cubic(p)), 1.0)
+    } else {
+        let fold_t = ease_in_out_cubic((p / 0.68).clamp(0.0, 1.0));
+        let fly_t = ease_in_out_cubic(((p - 0.32) / 0.68).clamp(0.0, 1.0));
+        (f64::from(fold_t), f64::from(fly_t))
+    }
+}
+
+fn face_unit_normal(verts: &[Vec3], tri: [usize; 3]) -> Vec3 {
+    (verts[tri[1]] - verts[tri[0]])
+        .cross(verts[tri[2]] - verts[tri[0]])
+        .normalized()
+        .unwrap_or(Vec3::new(0.0, 0.0, 1.0))
+}
+
+/// Picks the anchor face for hinge folding: prefers a face touching an active gluing seam so the
+/// part stays seated at the joint; otherwise chooses the face closest to the island centroid.
+fn choose_fold_root_face(
+    mesh: &Mesh,
+    island: &UnfoldedIsland,
+    island_faces: &BTreeSet<usize>,
+    active_pairs: &BTreeSet<usize>,
+    island_centroid_unscaled: Vec3,
+) -> usize {
+    let verts = mesh.vertices();
+    let faces = mesh.faces();
+    let mesh_edges = mesh.edges();
+    if !active_pairs.is_empty() {
+        for e in &island.edges {
+            if e.pair_id.is_some_and(|pid| active_pairs.contains(&pid))
+                && let Some(me) = mesh_edges.get(e.mesh_edge_id)
+            {
+                if island_faces.contains(&me.face_a) {
+                    return me.face_a;
+                }
+                if let Some(fb) = me.face_b
+                    && island_faces.contains(&fb)
+                {
+                    return fb;
+                }
+            }
+        }
+    }
+    island
+        .faces
+        .iter()
+        .filter_map(|f| {
+            let &[i0, i1, i2] = faces.get(f.face_id)?;
+            let c = (verts[i0] + verts[i1] + verts[i2]) * (1.0 / 3.0);
+            Some((f.face_id, (c - island_centroid_unscaled).length_sq()))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or(island.faces[0].face_id, |(fid, _)| fid)
+}
+
+/// Computes exact watertight per-face 3D rigid transforms that unfold an island from its
+/// flat pattern (`fold_t = 0.0`) into its exact assembled 3D shape (`fold_t = 1.0`) along
+/// its actual internal fold hinges.
+fn compute_island_fold_transforms(
+    mesh: &Mesh,
+    island: &UnfoldedIsland,
+    active_pairs: &BTreeSet<usize>,
+    island_centroid_unscaled: Vec3,
+    fold_t: f64,
+) -> BTreeMap<usize, Rigid3> {
+    let mut transforms = BTreeMap::new();
+    if island.faces.is_empty() {
+        return transforms;
+    }
+    if fold_t >= 1.0 - 1e-6 {
+        for f in &island.faces {
+            transforms.insert(f.face_id, Rigid3::IDENTITY);
+        }
+        return transforms;
+    }
+
+    let verts = mesh.vertices();
+    let faces = mesh.faces();
+    let mesh_edges = mesh.edges();
+    let island_faces: BTreeSet<usize> = island.faces.iter().map(|f| f.face_id).collect();
+
+    // Build adjacency list over internal fold edges (non-Cut edges inside this island).
+    let mut adj: BTreeMap<usize, Vec<(usize, usize, usize)>> = BTreeMap::new();
+    for e in &island.edges {
+        if e.kind == PatternEdgeKind::Cut {
+            continue;
+        }
+        let Some(me) = mesh_edges.get(e.mesh_edge_id) else {
+            continue;
+        };
+        let Some(fb) = me.face_b else {
+            continue;
+        };
+        let fa = me.face_a;
+        if fa == fb || !island_faces.contains(&fa) || !island_faces.contains(&fb) {
+            continue;
+        }
+        adj.entry(fa).or_default().push((fb, me.v0, me.v1));
+        adj.entry(fb).or_default().push((fa, me.v0, me.v1));
+    }
+
+    let root_face = choose_fold_root_face(
+        mesh,
+        island,
+        &island_faces,
+        active_pairs,
+        island_centroid_unscaled,
+    );
+
+    let unfold_factor = 1.0 - fold_t.clamp(0.0, 1.0);
+    let mut queue = VecDeque::new();
+    transforms.insert(root_face, Rigid3::IDENTITY);
+    queue.push_back(root_face);
+
+    while let Some(parent_id) = queue.pop_front() {
+        let parent_xf = transforms.get(&parent_id).copied().unwrap_or(Rigid3::IDENTITY);
+        let Some(&parent_tri) = faces.get(parent_id) else {
+            continue;
+        };
+        let n_p = face_unit_normal(verts, parent_tri);
+
+        if let Some(neighbors) = adj.get(&parent_id) {
+            for &(child_id, v0, v1) in neighbors {
+                if transforms.contains_key(&child_id) {
+                    continue;
+                }
+                let Some(&child_tri) = faces.get(child_id) else {
+                    continue;
+                };
+                let edge_vec = verts[v1] - verts[v0];
+                let child_xf = if let Some(axis) = edge_vec.normalized() {
+                    let n_c = face_unit_normal(verts, child_tri);
+                    let sin_a = n_p.cross(n_c).dot(axis);
+                    let cos_a = n_p.dot(n_c).clamp(-1.0, 1.0);
+                    let signed_angle = sin_a.atan2(cos_a);
+                    let local_unfold = Rigid3::rotation_around_axis(
+                        verts[v0],
+                        axis,
+                        -unfold_factor * signed_angle,
+                    );
+                    parent_xf.compose(local_unfold)
+                } else {
+                    parent_xf
+                };
+                transforms.insert(child_id, child_xf);
+                queue.push_back(child_id);
+            }
+        }
+    }
+
+    // Fallback for any disconnected face inside an island.
+    for f in &island.faces {
+        transforms.entry(f.face_id).or_insert(Rigid3::IDENTITY);
+    }
+
+    transforms
+}
+
 /// Renders the 3D scene for interactive assembly step mode:
 /// - Future parts are hidden
 /// - Previously assembled parts appear softly translucent (ghost)
-/// - The active part flies in along its `attach_direction_3d` with optional UV textures
+/// - The active part unfolds live along its internal hinges from flat to 3D and flies in along
+///   its `attach_direction_3d` with optional UV textures on the front side (white paper underside)
 /// - Matching gluing seams (`active_pair_ids`) glow green on both parts, with a dashed arrow
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[must_use]
@@ -241,7 +460,8 @@ pub fn build_scene_3d_assembly(
     let cur_idx = state.current_step.min(plan.steps.len() - 1);
     let active_step = &plan.steps[cur_idx];
     let scale_inv = 1.0 / config.scale.max(1e-6);
-    let fly_factor = f64::from(1.0 - state.eased_progress());
+    let (fold_t, fly_t) = fold_and_fly_factors(state.progress, cur_idx == 0);
+    let fly_factor = 1.0 - fly_t;
     let fly_dist = model_diag * 0.62 * fly_factor;
     let explode_dist = model_diag * 0.45 * f64::from(state.explode.clamp(0.0, 1.0));
     let ghost_alpha = (state.ghost_opacity.clamp(0.12, 1.0) * 255.0).round() as u8;
@@ -272,14 +492,29 @@ pub fn build_scene_3d_assembly(
         } else {
             base_dir * explode_dist
         };
+        let active_xforms = if is_active {
+            Some(compute_island_fold_transforms(
+                mesh,
+                island,
+                &active_pairs,
+                step.centroid_3d * scale_inv,
+                fold_t,
+            ))
+        } else {
+            None
+        };
 
         for f in &island.faces {
             let Some(&[i0, i1, i2]) = faces.get(f.face_id) else {
                 continue;
             };
-            let w0 = verts[i0] + offset;
-            let w1 = verts[i1] + offset;
-            let w2 = verts[i2] + offset;
+            let xf = active_xforms
+                .as_ref()
+                .and_then(|m| m.get(&f.face_id).copied())
+                .unwrap_or(Rigid3::IDENTITY);
+            let w0 = xf.apply_point(verts[i0]) + offset;
+            let w1 = xf.apply_point(verts[i1]) + offset;
+            let w2 = xf.apply_point(verts[i2]) + offset;
             let (Some(p0), Some(p1), Some(p2)) = (
                 camera.project(w0, viewport),
                 camera.project(w1, viewport),
@@ -358,18 +593,42 @@ pub fn build_scene_3d_assembly(
         let outline_w = if is_active { 1.6 } else { 0.85 };
 
         for e in &island.edges {
-            if e.kind != PatternEdgeKind::Cut {
-                continue;
-            }
             let Some(me) = mesh_edges.get(e.mesh_edge_id) else {
                 continue;
             };
+            let xf = active_xforms
+                .as_ref()
+                .and_then(|m| {
+                    m.get(&me.face_a)
+                        .or_else(|| me.face_b.and_then(|fb| m.get(&fb)))
+                        .copied()
+                })
+                .unwrap_or(Rigid3::IDENTITY);
             let (Some(a), Some(b)) = (
-                camera.project(verts[me.v0] + offset, viewport),
-                camera.project(verts[me.v1] + offset, viewport),
+                camera.project(xf.apply_point(verts[me.v0]) + offset, viewport),
+                camera.project(xf.apply_point(verts[me.v1]) + offset, viewport),
             ) else {
                 continue;
             };
+            if e.kind != PatternEdgeKind::Cut {
+                if is_active && fold_t < 0.999 {
+                    let crease_col = match e.kind {
+                        PatternEdgeKind::Mountain => Some(Color::rgba(220, 72, 60, 190)),
+                        PatternEdgeKind::Valley => Some(Color::rgba(52, 128, 224, 190)),
+                        PatternEdgeKind::Flat | PatternEdgeKind::Cut => None,
+                    };
+                    if let Some(color) = crease_col {
+                        scene.edge_lines.push(DrawLine {
+                            p0: a.screen,
+                            p1: b.screen,
+                            color,
+                            width_px: 1.15,
+                            style: LineStyle::Dashed,
+                        });
+                    }
+                }
+                continue;
+            }
             let is_active_seam = e.pair_id.is_some_and(|pid| active_pairs.contains(&pid));
             if is_active_seam {
                 scene.highlight_lines.push(DrawLine {
@@ -489,7 +748,7 @@ mod tests {
         // Advance past fly-in + hold to verify auto-play moves to step 1.
         ctrl.assembly_toggle_play();
         assert!(ctrl.assembly_anim.playing);
-        for _ in 0..40 {
+        for _ in 0..60 {
             ctrl.assembly_tick(0.05);
         }
         assert!(
@@ -573,5 +832,85 @@ mod tests {
         }
         assert_ne!(front_textured, 0, "expected textured front faces in assembly scene");
         assert_ne!(back_untextured, 0, "expected untextured white backfaces in assembly scene");
+    }
+
+    #[test]
+    fn hinge_fold_flattens_cube_coplanar_and_keeps_hinges_watertight() {
+        let cube = foldcraft_core::primitives::textured_cube(40.0).expect("textured cube");
+        let mut ctrl = AppController::default();
+        ctrl.engine
+            .execute(Command::LoadMesh {
+                name: "TexCube".to_string(),
+                mesh: cube,
+            })
+            .expect("load");
+        ctrl.engine.execute(Command::UnfoldAll).expect("unfold");
+        ctrl.mesh_generation = ctrl.mesh_generation.wrapping_add(1);
+        ctrl.fit_3d_camera();
+        ctrl.toggle_assembly_mode();
+
+        let doc = ctrl.document();
+        let mesh = doc.mesh.as_ref().expect("mesh");
+        let pattern = doc.pattern.as_ref().expect("pattern");
+        let step = ctrl.assembly_anim.current_step_info().expect("step 0");
+        let island = &pattern.islands[step.island_idx];
+        let active_pairs: BTreeSet<usize> = step.active_pair_ids.iter().copied().collect();
+        let scale_inv = 1.0 / doc.config.scale.max(1e-6);
+
+        let xforms_flat = compute_island_fold_transforms(
+            mesh,
+            island,
+            &active_pairs,
+            step.centroid_3d * scale_inv,
+            0.0,
+        );
+        let verts = mesh.vertices();
+        let faces = mesh.faces();
+
+        // All unfolded faces must be coplanar (same unit normal) when fold_t == 0.0.
+        let mut ref_normal: Option<Vec3> = None;
+        for f in &island.faces {
+            let xf = xforms_flat.get(&f.face_id).copied().expect("face xform");
+            let n = xf.apply_vec(face_unit_normal(verts, faces[f.face_id]));
+            if let Some(rn) = ref_normal {
+                assert!(
+                    (n.dot(rn) - 1.0).abs() < 1e-6,
+                    "expected coplanar normal at fold_t=0.0, got dot={}",
+                    n.dot(rn)
+                );
+            } else {
+                ref_normal = Some(n);
+            }
+        }
+
+        // Internal hinges must remain watertight during unfolding.
+        let xforms_mid = compute_island_fold_transforms(
+            mesh,
+            island,
+            &active_pairs,
+            step.centroid_3d * scale_inv,
+            0.5,
+        );
+        for e in &island.edges {
+            if e.kind == PatternEdgeKind::Cut {
+                continue;
+            }
+            let me = &mesh.edges()[e.mesh_edge_id];
+            if let Some(fb) = me.face_b
+                && let (Some(&xa), Some(&xb)) = (xforms_mid.get(&me.face_a), xforms_mid.get(&fb))
+            {
+                let d0 = (xa.apply_point(verts[me.v0]) - xb.apply_point(verts[me.v0])).length();
+                let d1 = (xa.apply_point(verts[me.v1]) - xb.apply_point(verts[me.v1])).length();
+                assert!(d0 < 1e-6 && d1 < 1e-6, "hinge gap detected: d0={d0}, d1={d1}");
+            }
+        }
+
+        // Dashed crease lines should be emitted while the active part is still folding.
+        ctrl.assembly_anim.progress = 0.0;
+        let scene = ctrl.build_scene_3d_for_viewport(Rect2::new(0.0, 0.0, 800.0, 600.0));
+        assert!(
+            scene.edge_lines.iter().any(|l| l.style == LineStyle::Dashed),
+            "expected dashed crease lines while folding"
+        );
     }
 }
