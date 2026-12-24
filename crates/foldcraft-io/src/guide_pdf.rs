@@ -1131,8 +1131,7 @@ fn draw_2d_island_mini(
     let map = |pt: Vec2| -> (f64, f64) {
         let rx = pt.x - bb.min.x;
         let ry = pt.y - bb.min.y;
-        // Flip Y so 2D mini-preview matches on-screen orientation.
-        (ox + rx * scale, oy + (height - ry) * scale)
+        (ox + rx * scale, oy + ry * scale)
     };
 
     let _ = writeln!(s, "q 1 j 1 J");
@@ -1174,9 +1173,9 @@ fn draw_2d_island_mini(
         );
     }
 
-    // 2b. Optional subtle 2D texture (baked in unrotated local coordinates)
+    // 2b. Optional subtle 2D texture (baked in unrotated local Y-up coordinates)
     if let Some((img_idx, baked)) = tex_ref {
-        let bl = map(Vec2::new(baked.origin_mm.x, baked.origin_mm.y + baked.height_mm));
+        let bl = map(baked.origin_mm);
         let img_width_pt = baked.width_mm * scale;
         let img_height_pt = baked.height_mm * scale;
         let _ = writeln!(

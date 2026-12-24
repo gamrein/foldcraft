@@ -427,7 +427,7 @@ pub fn island_rotation_handle_screen_pos(
     let tl = camera_2d.mm_to_screen(bbox.min, viewport_2d);
     let br = camera_2d.mm_to_screen(bbox.max, viewport_2d);
     let pad = 3.0;
-    let stem_base = Vec2::new(f64::midpoint(tl.x, br.x), tl.y - pad);
+    let stem_base = Vec2::new(f64::midpoint(tl.x, br.x), tl.y.min(br.y) - pad);
     let handle_center = Vec2::new(stem_base.x, stem_base.y - ROTATE_HANDLE_STEM_PX);
     Some((stem_base, handle_center))
 }

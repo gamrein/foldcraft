@@ -123,11 +123,16 @@ pub fn export_svg_with_materials(
             out,
             r##"  <rect x="{min_x:.3}" y="{min_y:.3}" width="{width:.3}" height="{height:.3}" fill="#ffffff"/>"##
         );
+    }
+    let mirror_y = 2.0 * min_y + height;
+    let _ = writeln!(out, r#"  <g transform="translate(0,{mirror_y:.3}) scale(1,-1)">"#);
+    if !options.plotter_mode {
         emit_fill_layers(&mut out, pattern, materials, options);
     }
     emit_line_layers(&mut out, pattern, options);
+    let _ = writeln!(out, "  </g>");
     if !options.plotter_mode {
-        emit_label_layers(&mut out, pattern, options);
+        emit_label_layers(&mut out, pattern, options, mirror_y);
     }
 
     let _ = writeln!(out, "</svg>");
@@ -372,7 +377,12 @@ fn emit_fold_edges(
     }
 }
 
-fn emit_label_layers(out: &mut String, pattern: &UnfoldedPattern, options: &SvgExportOptions) {
+fn emit_label_layers(
+    out: &mut String,
+    pattern: &UnfoldedPattern,
+    options: &SvgExportOptions,
+    mirror_y: f64,
+) {
     if options.show_edge_ids {
         let _ = writeln!(
             out,
@@ -395,7 +405,8 @@ fn emit_label_layers(out: &mut String, pattern: &UnfoldedPattern, options: &SvgE
                 let _ = writeln!(
                     out,
                     r#"    <text x="{:.3}" y="{:.3}">{pair_id}</text>"#,
-                    pos.x, pos.y
+                    pos.x,
+                    mirror_y - pos.y
                 );
             }
         }
@@ -413,7 +424,7 @@ fn emit_label_layers(out: &mut String, pattern: &UnfoldedPattern, options: &SvgE
                 out,
                 r#"    <text x="{:.3}" y="{:.3}">#{}</text>"#,
                 center.x,
-                center.y,
+                mirror_y - center.y,
                 island.id + 1
             );
         }

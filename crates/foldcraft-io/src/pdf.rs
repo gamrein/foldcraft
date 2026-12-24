@@ -322,10 +322,10 @@ impl PageGeometry {
         pt.x >= min_x && pt.x <= max_x && pt.y >= min_y && pt.y <= max_y
     }
 
-    /// Converts a 2D sheet coordinate (mm, Y-down) into PDF page points (Y-up).
+    /// Converts a 2D sheet coordinate (mm, Y-up) into PDF page points (Y-up).
     fn to_pdf_pt(self, sheet_mm: Vec2) -> (f64, f64) {
         let local = sheet_mm - self.origin_mm();
-        (local.x * PT_PER_MM, (self.height_mm - local.y) * PT_PER_MM)
+        (local.x * PT_PER_MM, local.y * PT_PER_MM)
     }
 }
 
@@ -505,7 +505,7 @@ fn emit_pdf_fills(
         if !island_intersects_page(island, page) {
             continue;
         }
-        let bl_mm = Vec2::new(baked.origin_mm.x, baked.origin_mm.y + baked.height_mm);
+        let bl_mm = baked.origin_mm;
         let (x_pt, y_pt) = page.to_pdf_pt(bl_mm);
         let w_pt = baked.width_mm * PT_PER_MM;
         let h_pt = baked.height_mm * PT_PER_MM;
@@ -911,13 +911,20 @@ pub(crate) fn assemble_pdf_document(
         let w = baked.image.width;
         let h = baked.image.height;
 
-        let mut alpha = Vec::with_capacity((w as usize) * (h as usize));
-        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-        for px in baked.image.rgba.as_chunks::<4>().0 {
-            rgb.push(px[0]);
-            rgb.push(px[1]);
-            rgb.push(px[2]);
-            alpha.push(px[3]);
+        let w_us = w as usize;
+        let h_us = h as usize;
+        let mut alpha = Vec::with_capacity(w_us * h_us);
+        let mut rgb = Vec::with_capacity(w_us * h_us * 3);
+        let row_bytes = w_us * 4;
+        // `texture_bake` stores row 0 at smallest Y (bottom in Y-up); PDF image row 0 is top.
+        for row in (0..h_us).rev() {
+            let start = row * row_bytes;
+            for px in baked.image.rgba[start..start + row_bytes].as_chunks::<4>().0 {
+                rgb.push(px[0]);
+                rgb.push(px[1]);
+                rgb.push(px[2]);
+                alpha.push(px[3]);
+            }
         }
 
         // Image data is Flate-compressed; page content streams stay plain text.

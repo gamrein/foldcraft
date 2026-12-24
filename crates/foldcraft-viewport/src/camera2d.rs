@@ -26,23 +26,24 @@ impl SheetCamera2D {
     const MIN_PPM: f64 = 0.15;
     const MAX_PPM: f64 = 60.0;
 
-    /// Converts a 2D sheet point (mm) into logical screen pixel coordinates.
+    /// Converts a 2D sheet point (mm, Y-up) into logical screen pixel coordinates (Y-down).
     pub fn mm_to_screen(&self, mm: Vec2, viewport: Rect2) -> Vec2 {
         let vp_center = viewport.center();
         let rel = (mm - self.center_mm) * self.pixels_per_mm;
-        vp_center + rel
+        vp_center + Vec2::new(rel.x, -rel.y)
     }
 
-    /// Converts a screen pixel position into 2D sheet coordinates (mm).
+    /// Converts a screen pixel position (Y-down) into 2D sheet coordinates (mm, Y-up).
     pub fn screen_to_mm(&self, screen: Vec2, viewport: Rect2) -> Vec2 {
         let vp_center = viewport.center();
         let rel = (screen - vp_center) * (1.0 / self.pixels_per_mm.max(Self::MIN_PPM));
-        self.center_mm + rel
+        self.center_mm + Vec2::new(rel.x, -rel.y)
     }
 
-    /// Pans the sheet by a pointer drag delta in logical pixels.
+    /// Pans the sheet by a pointer drag delta in logical pixels (Y-down).
     pub fn pan(&mut self, delta_px: Vec2) {
-        self.center_mm -= delta_px * (1.0 / self.pixels_per_mm.max(Self::MIN_PPM));
+        let inv = 1.0 / self.pixels_per_mm.max(Self::MIN_PPM);
+        self.center_mm -= Vec2::new(delta_px.x * inv, -delta_px.y * inv);
     }
 
     /// Zooms smoothly around the cursor position so the mm coordinate under the
@@ -95,5 +96,28 @@ mod tests {
         cam.zoom_at(240.0, cursor, vp);
         let anchor_after = cam.screen_to_mm(cursor, vp);
         assert!(anchor_before.distance(anchor_after) < 1e-6);
+    }
+
+    #[test]
+    fn y_up_sheet_maps_visually_upright_without_mirroring() {
+        let mut cam = SheetCamera2D {
+            center_mm: Vec2::new(0.0, 0.0),
+            pixels_per_mm: 2.0,
+        };
+        let vp = Rect2::new(0.0, 0.0, 400.0, 400.0);
+        // A point with +Y in sheet space must appear ABOVE center (smaller screen Y).
+        let top_mm = Vec2::new(0.0, 10.0);
+        let right_mm = Vec2::new(10.0, 0.0);
+        let top_px = cam.mm_to_screen(top_mm, vp);
+        let right_px = cam.mm_to_screen(right_mm, vp);
+        assert!(top_px.y < vp.center().y);
+        assert!(right_px.x > vp.center().x);
+
+        // Dragging the sheet right & down keeps the anchored world point under the cursor.
+        let before = cam.screen_to_mm(Vec2::new(100.0, 120.0), vp);
+        let delta = Vec2::new(30.0, 20.0);
+        cam.pan(delta);
+        let after = cam.screen_to_mm(Vec2::new(130.0, 140.0), vp);
+        assert!(before.distance(after) < 1e-9);
     }
 }

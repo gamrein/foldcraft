@@ -207,9 +207,14 @@ fn push_page_grid(
         for col in 0..cols {
             let x0 = col as f64 * pw;
             let y0 = row as f64 * ph;
-            let tl = camera.mm_to_screen(Vec2::new(x0, y0), viewport);
-            let br = camera.mm_to_screen(Vec2::new(x0 + pw, y0 + ph), viewport);
-            let page_rect = Rect2::new(tl.x, tl.y, br.x - tl.x, br.y - tl.y);
+            let p_a = camera.mm_to_screen(Vec2::new(x0, y0), viewport);
+            let p_b = camera.mm_to_screen(Vec2::new(x0 + pw, y0 + ph), viewport);
+            let page_rect = Rect2::new(
+                p_a.x.min(p_b.x),
+                p_a.y.min(p_b.y),
+                (p_b.x - p_a.x).abs(),
+                (p_b.y - p_a.y).abs(),
+            );
 
             scene.page_rects.push(DrawRect {
                 rect: Rect2::new(
@@ -232,7 +237,12 @@ fn push_page_grid(
                 let mbr =
                     camera.mm_to_screen(Vec2::new(x0 + pw - margin, y0 + ph - margin), viewport);
                 scene.page_rects.push(DrawRect {
-                    rect: Rect2::new(mtl.x, mtl.y, mbr.x - mtl.x, mbr.y - mtl.y),
+                    rect: Rect2::new(
+                        mtl.x.min(mbr.x),
+                        mtl.y.min(mbr.y),
+                        (mbr.x - mtl.x).abs(),
+                        (mbr.y - mtl.y).abs(),
+                    ),
                     fill: None,
                     stroke: Some((palette::PAPER_MARGIN, 0.85, LineStyle::Dotted)),
                 });
@@ -872,10 +882,10 @@ fn push_pattern_overlays(
             };
             scene.overlay_rects.push(DrawRect {
                 rect: Rect2::new(
-                    tl.x - pad,
-                    tl.y - pad,
-                    (br.x - tl.x) + 2.0 * pad,
-                    (br.y - tl.y) + 2.0 * pad,
+                    tl.x.min(br.x) - pad,
+                    tl.y.min(br.y) - pad,
+                    (br.x - tl.x).abs() + 2.0 * pad,
+                    (br.y - tl.y).abs() + 2.0 * pad,
                 ),
                 fill: None,
                 stroke: Some((color, width, style)),
