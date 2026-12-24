@@ -843,7 +843,7 @@ impl FoldCraftApp {
             if icon_accent_button(
                 ui,
                 Icon::TabUnfold,
-                Some("Anleitung 3D"),
+                "Anleitung 3D",
                 guide_accent,
                 "Interaktive 3D-Bauanleitung (Schritt-Modus + Einflug-Animation) ein-/ausschalten",
             )
@@ -2174,7 +2174,7 @@ impl FoldCraftApp {
         };
         let max_w = (viewport_rect.width() - 24.0).max(220.0);
 
-        egui::Area::new(egui::Id::new("assembly_playback_bar"))
+        egui::Area::new(egui::Id::unique("assembly_playback_bar"))
             .order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(
                 viewport_rect.center().x,
