@@ -2372,21 +2372,16 @@ impl AppController {
         self.assembly_set_step(next);
     }
 
-    /// Starts or pauses automatic step-by-step fly-in playback.
-    pub fn assembly_toggle_play(&mut self) {
+    /// Starts or resumes automatic step-by-step fly-in playback (never pauses).
+    pub fn assembly_play(&mut self) {
         self.refresh_assembly_plan();
-        if self.assembly_anim.playing {
-            self.assembly_anim.playing = false;
-            self.assembly_anim.paused = true;
-            return;
-        }
-        if self.assembly_anim.paused {
-            self.assembly_anim.paused = false;
-            self.assembly_anim.playing = true;
-            return;
-        }
         let total = self.assembly_anim.plan().map_or(0, |p| p.steps.len());
         if total == 0 {
+            return;
+        }
+        if self.assembly_anim.paused && self.assembly_anim.progress < 1.0 {
+            self.assembly_anim.paused = false;
+            self.assembly_anim.playing = true;
             return;
         }
         if self.assembly_anim.current_step + 1 >= total && self.assembly_anim.progress >= 1.0 {
@@ -2397,6 +2392,16 @@ impl AppController {
         }
         self.assembly_anim.paused = false;
         self.assembly_anim.playing = true;
+    }
+
+    /// Starts or pauses automatic step-by-step fly-in playback (used by Spacebar shortcut).
+    pub fn assembly_toggle_play(&mut self) {
+        if self.assembly_anim.playing {
+            self.assembly_anim.playing = false;
+            self.assembly_anim.paused = true;
+        } else {
+            self.assembly_play();
+        }
     }
 
     /// Toggles freezing/resuming the active 3D assembly animation at its current frame.

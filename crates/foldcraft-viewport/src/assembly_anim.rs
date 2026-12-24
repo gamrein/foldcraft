@@ -577,9 +577,43 @@ pub fn build_scene_3d_assembly(
                 if ghost_alpha == 0 {
                     continue;
                 }
-                let mut col = shade_rgb([204, 212, 224], 0.72 + 0.28 * lum);
-                col.a = ghost_alpha;
-                (col, None, None, col)
+                if is_front {
+                    let mat = f.material_id.and_then(|mid| materials.get(mid));
+                    let raw_uvs = mesh.face_uvs(f.face_id).or(f.uvs);
+                    let has_tex = options.show_textures
+                        && raw_uvs.is_some()
+                        && mat.is_some_and(|m| m.diffuse_texture.is_some());
+                    let gpu_uvs = if has_tex {
+                        raw_uvs.map(|[u0, u1, u2]| {
+                            [
+                                Vec2::new(u0.x, 1.0 - u0.y),
+                                Vec2::new(u1.x, 1.0 - u1.y),
+                                Vec2::new(u2.x, 1.0 - u2.y),
+                            ]
+                        })
+                    } else {
+                        None
+                    };
+                    let base_rgb = if let Some(m) = mat {
+                        m.representative_rgb(raw_uvs)
+                    } else {
+                        [204, 212, 224]
+                    };
+                    let mut col = shade_rgb(base_rgb, 0.70 + 0.30 * lum)
+                        .blend(Color::rgb(214, 220, 228), if has_tex { 0.35 } else { 0.55 });
+                    col.a = ghost_alpha;
+                    let mut tex_tint = shade_rgb(
+                        mat.map_or([255, 255, 255], |m| m.diffuse_color),
+                        0.72 + 0.28 * lum,
+                    )
+                    .blend(Color::rgb(210, 216, 224), 0.42);
+                    tex_tint.a = ghost_alpha;
+                    (col, has_tex.then_some(f.material_id).flatten(), gpu_uvs, tex_tint)
+                } else {
+                    let mut back_col = shade_rgb([246, 246, 244], 0.78 + 0.22 * lum);
+                    back_col.a = ghost_alpha;
+                    (back_col, None, None, back_col)
+                }
             };
 
             scene.triangles.push(DrawTriangle {
@@ -955,6 +989,13 @@ mod tests {
         assert!(!ctrl.assembly_tick(0.05));
         assert!((ctrl.assembly_anim.progress - frozen).abs() < 1e-6);
 
+        // assembly_play() always resumes and never pauses even when called repeatedly.
+        ctrl.assembly_play();
+        assert!(!ctrl.assembly_anim.paused && ctrl.assembly_anim.playing);
+        ctrl.assembly_play();
+        assert!(!ctrl.assembly_anim.paused && ctrl.assembly_anim.playing);
+        assert!(ctrl.assembly_tick(0.05));
+
         // Default view_3d.opacity is 1.0 (0% transparency -> opaque gray ghost faces).
         let vp = Rect2::new(0.0, 0.0, 800.0, 600.0);
         let step0_island = ctrl.assembly_anim.plan().expect("plan").steps[0].island_idx;
@@ -994,5 +1035,65 @@ mod tests {
                 .iter()
                 .all(|t| !step0_faces.contains(&t.face_id))
         );
+    }
+
+    #[test]
+    fn assembled_parts_keep_subtle_texture_on_front_and_white_underside() {
+        let cube = foldcraft_core::primitives::textured_cube(40.0).expect("textured cube");
+        let mut ctrl = AppController::default();
+        ctrl.engine
+            .execute(Command::LoadMesh {
+                name: "TexCube".to_string(),
+                mesh: cube,
+            })
+            .expect("load");
+        let mut cfg = ctrl.document().config;
+        cfg.strategy = UnfoldStrategy::Strips;
+        ctrl.engine.execute(Command::UpdateConfig(cfg)).expect("strips");
+        ctrl.engine.execute(Command::UnfoldAll).expect("unfold");
+        ctrl.mesh_generation = ctrl.mesh_generation.wrapping_add(1);
+        ctrl.fit_3d_camera();
+        ctrl.toggle_assembly_mode();
+
+        let step_count = ctrl.assembly_anim.plan().expect("plan").steps.len();
+        if step_count < 2 {
+            return;
+        }
+        ctrl.assembly_set_step(1);
+        ctrl.assembly_anim.progress = 1.0;
+
+        let step0_island = ctrl.assembly_anim.plan().expect("plan").steps[0].island_idx;
+        let step0_faces: BTreeSet<usize> = ctrl.document().pattern.as_ref().expect("pat").islands
+            [step0_island]
+            .faces
+            .iter()
+            .map(|f| f.face_id)
+            .collect();
+
+        let vp = Rect2::new(0.0, 0.0, 800.0, 600.0);
+        let scene = ctrl.build_scene_3d_for_viewport(vp);
+        let mesh = ctrl.document().mesh.as_ref().expect("mesh");
+        let verts = mesh.vertices();
+        let faces = mesh.faces();
+        let eye = ctrl.camera_3d.eye();
+
+        let mut ghost_front_tex = 0usize;
+        for tri in &scene.triangles {
+            if !step0_faces.contains(&tri.face_id) {
+                continue;
+            }
+            let [i0, i1, i2] = faces[tri.face_id];
+            let normal = (verts[i1] - verts[i0]).cross(verts[i2] - verts[i0]);
+            let center = (verts[i0] + verts[i1] + verts[i2]) * (1.0 / 3.0);
+            if normal.dot(eye - center) > 0.0 {
+                if tri.uvs.is_some() && tri.material_id.is_some() {
+                    ghost_front_tex += 1;
+                }
+            } else {
+                assert!(tri.uvs.is_none());
+                assert!(tri.material_id.is_none());
+            }
+        }
+        assert_ne!(ghost_front_tex, 0, "expected subtle textures on assembled front faces");
     }
 }

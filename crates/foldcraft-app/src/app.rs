@@ -2138,7 +2138,7 @@ impl FoldCraftApp {
         paint_scene_3d(&clipped, &scene_3d, &self.gpu_textures);
 
         if self.ctrl.assembly_anim.active {
-            let dt = ui.ctx().input(|i| i.predicted_dt).clamp(0.0, 0.05);
+            let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.0, 0.05);
             if self.ctrl.assembly_tick(dt) {
                 ui.ctx().request_repaint();
             }
@@ -2208,7 +2208,8 @@ impl FoldCraftApp {
                                     .on_hover_text("Abspielen / Fortsetzen (Leertaste)")
                                     .clicked()
                                 {
-                                    self.ctrl.assembly_toggle_play();
+                                    self.ctrl.assembly_play();
+                                    ctx.request_repaint();
                                 }
                                 let is_paused = self.ctrl.assembly_anim.paused;
                                 if ui
@@ -2217,6 +2218,9 @@ impl FoldCraftApp {
                                     .clicked()
                                 {
                                     self.ctrl.assembly_toggle_pause();
+                                    if !self.ctrl.assembly_anim.paused {
+                                        ctx.request_repaint();
+                                    }
                                 }
                                 if ui
                                     .button("▶")
@@ -2224,6 +2228,7 @@ impl FoldCraftApp {
                                     .clicked()
                                 {
                                     self.ctrl.assembly_step_next();
+                                    ctx.request_repaint();
                                 }
                                 ui.toggle_value(&mut self.ctrl.assembly_anim.loop_step, "↻ Loop")
                                     .on_hover_text("Einflug-Animation des aktuellen Schritts wiederholen");
@@ -2264,6 +2269,7 @@ impl FoldCraftApp {
                                             self.ctrl.assembly_anim.replay_current_step();
                                         }
                                         self.ctrl.assembly_anim.paused = false;
+                                        ctx.request_repaint();
                                     }
                                 }
                                 if ui
@@ -2288,6 +2294,7 @@ impl FoldCraftApp {
                                     .changed()
                                 {
                                     self.ctrl.assembly_set_step(step_val - 1);
+                                    ctx.request_repaint();
                                 }
                                 ui.label("Einflug");
                                 let mut prog = self.ctrl.assembly_anim.progress * 100.0;
@@ -2319,6 +2326,14 @@ impl FoldCraftApp {
                         });
                     });
             });
+
+        if !self.ctrl.assembly_anim.paused
+            && (self.ctrl.assembly_anim.progress < 1.0
+                || self.ctrl.assembly_anim.playing
+                || self.ctrl.assembly_anim.loop_step)
+        {
+            ctx.request_repaint();
+        }
     }
 
     fn ui_viewport_2d(&mut self, ui: &mut egui::Ui) -> (Rect2, bool) {
