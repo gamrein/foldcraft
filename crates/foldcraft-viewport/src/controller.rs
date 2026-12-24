@@ -2307,6 +2307,7 @@ impl AppController {
 
     /// Fits the 3D camera to the currently loaded mesh bounding box.
     pub fn fit_3d_camera(&mut self) {
+        self.assembly_anim.clear_camera_goal();
         if let Some(mesh) = self.engine.document().mesh.as_ref() {
             self.camera_3d.fit_bbox(mesh.bbox());
         }
@@ -2328,8 +2329,12 @@ impl AppController {
             self.refresh_assembly_plan();
             self.assembly_anim.set_step(0, true);
             self.sync_selection_to_assembly_step();
+            if self.assembly_anim.auto_camera {
+                self.assembly_focus_current_step();
+            }
             self.status_message = "3D-Bauanleitung aktiv (Schritt 1, Einflug-Animation)".to_string();
         } else {
+            self.assembly_anim.clear_camera_goal();
             self.status_message = "3D-Bauanleitung beendet".to_string();
         }
     }
@@ -2343,14 +2348,97 @@ impl AppController {
         }
     }
 
-    /// Advances the fly-in animation clock. Returns `true` when the viewport should repaint.
+    /// Smoothly aims the 3D camera at the current assembly step's part and active green seam.
+    pub fn assembly_focus_current_step(&mut self) {
+        let (target, yaw, pitch, dist) = {
+            let doc = self.engine.document();
+            let (Some(mesh), Some(pat), Some(step)) = (
+                doc.mesh.as_deref(),
+                doc.pattern.as_ref(),
+                self.assembly_anim.current_step_info(),
+            ) else {
+                return;
+            };
+            let Some(island) = pat.islands.get(step.island_idx) else {
+                return;
+            };
+            let bbox = mesh.bbox();
+            let model_center = bbox.center();
+            let model_diag = bbox.size().length().max(1.0);
+            let scale_inv = 1.0 / doc.config.scale.max(1e-6);
+            let seat = step.centroid_3d * scale_inv;
+
+            let verts = mesh.vertices();
+            let faces = mesh.faces();
+            let mesh_edges = mesh.edges();
+            let active_pairs: std::collections::BTreeSet<usize> =
+                step.active_pair_ids.iter().copied().collect();
+
+            let mut seam_sum = foldcraft_math::Vec3::ZERO;
+            let mut seam_count = 0usize;
+            for e in &island.edges {
+                if e.pair_id.is_some_and(|pid| active_pairs.contains(&pid))
+                    && let Some(me) = mesh_edges.get(e.mesh_edge_id)
+                {
+                    seam_sum += verts[me.v0] + verts[me.v1];
+                    seam_count += 2;
+                }
+            }
+            let focus_target = if seam_count > 0 {
+                let seam_center = seam_sum * (1.0 / seam_count as f64);
+                seat * 0.55 + seam_center * 0.45
+            } else {
+                seat
+            };
+
+            let mut part_bbox = foldcraft_math::BBox3::empty();
+            for f in &island.faces {
+                if let Some(&[i0, i1, i2]) = faces.get(f.face_id) {
+                    part_bbox.expand_point(verts[i0]);
+                    part_bbox.expand_point(verts[i1]);
+                    part_bbox.expand_point(verts[i2]);
+                }
+            }
+            let part_radius = if part_bbox.is_valid() {
+                (part_bbox.size().length() * 0.5).max(model_diag * 0.08)
+            } else {
+                model_diag * 0.2
+            };
+
+            let outward = (seat - model_center)
+                .normalized()
+                .unwrap_or(step.attach_direction_3d);
+            let view_dir = (step.attach_direction_3d * 0.65
+                + outward * 0.35
+                + foldcraft_math::Vec3::new(0.0, 0.0, 0.22))
+            .normalized()
+            .unwrap_or(foldcraft_math::Vec3::new(0.7, 0.6, 0.4));
+
+            let yaw = view_dir.y.atan2(view_dir.x);
+            let pitch = view_dir.z.clamp(-0.92, 0.92).asin().clamp(-1.35, 1.35);
+            let half_fov = (self.camera_3d.fov_y_rad * 0.5).max(0.1);
+            let raw_dist = (part_radius * 2.4) / half_fov.sin();
+            let dist = raw_dist.clamp(model_diag * 0.65, model_diag * 2.4);
+            (focus_target, yaw, pitch, dist)
+        };
+        self.assembly_anim.set_camera_goal(target, yaw, pitch, dist);
+    }
+
+    /// Advances the fly-in animation clock and any active auto-camera transition.
+    /// Returns `true` when the viewport should repaint.
     pub fn assembly_tick(&mut self, dt_secs: f32) -> bool {
         let prev_step = self.assembly_anim.current_step;
-        let repaint = self.assembly_anim.advance(dt_secs);
+        let anim_repaint = self.assembly_anim.advance(dt_secs);
         if self.assembly_anim.active && self.assembly_anim.current_step != prev_step {
             self.sync_selection_to_assembly_step();
+            if self.assembly_anim.auto_camera {
+                self.assembly_focus_current_step();
+            }
         }
-        repaint
+        let cam_repaint = self
+            .assembly_anim
+            .advance_camera(&mut self.camera_3d, dt_secs);
+        anim_repaint || cam_repaint
     }
 
     /// Jumps to a specific 0-based assembly step and starts its fly-in animation.
@@ -2358,6 +2446,9 @@ impl AppController {
         self.refresh_assembly_plan();
         self.assembly_anim.set_step(step_idx, true);
         self.sync_selection_to_assembly_step();
+        if self.assembly_anim.auto_camera {
+            self.assembly_focus_current_step();
+        }
     }
 
     /// Steps backward in the 3D assembly guide and replays the fly-in animation.

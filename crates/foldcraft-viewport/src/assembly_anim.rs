@@ -43,6 +43,8 @@ pub struct AssemblyAnimState {
     pub paused: bool,
     /// Continuously replay the current step's fly-in animation while gluing.
     pub loop_step: bool,
+    /// Smoothly orbit and focus the 3D camera on each step's active part and green gluing seam.
+    pub auto_camera: bool,
     /// Playback speed multiplier (`0.5`, `1.0`, `2.0`).
     pub speed: f32,
     /// Normalized fly-in progress for the active step (`0.0` = hovering outside, `1.0` = snapped in).
@@ -53,6 +55,10 @@ pub struct AssemblyAnimState {
     pub ghost_opacity: f32,
     /// Remaining dwell time after a part snaps in before advancing during auto-play.
     hold_remaining: f32,
+    cam_target_goal: Option<Vec3>,
+    cam_yaw_goal: Option<f64>,
+    cam_pitch_goal: Option<f64>,
+    cam_distance_goal: Option<f64>,
     cache_key: Option<PlanCacheKey>,
     cached_plan: Option<AssemblyPlan>,
 }
@@ -65,11 +71,16 @@ impl Default for AssemblyAnimState {
             playing: false,
             paused: false,
             loop_step: false,
+            auto_camera: false,
             speed: 1.0,
             progress: 1.0,
             explode: 0.0,
             ghost_opacity: 1.0,
             hold_remaining: 0.0,
+            cam_target_goal: None,
+            cam_yaw_goal: None,
+            cam_pitch_goal: None,
+            cam_distance_goal: None,
             cache_key: None,
             cached_plan: None,
         }
@@ -198,6 +209,70 @@ impl AssemblyAnimState {
     pub fn invalidate(&mut self) {
         self.cache_key = None;
     }
+
+    /// Schedules a smooth camera transition to focus on a step's active part and gluing seam.
+    pub fn set_camera_goal(&mut self, target: Vec3, yaw_rad: f64, pitch_rad: f64, distance: f64) {
+        self.cam_target_goal = Some(target);
+        self.cam_yaw_goal = Some(yaw_rad);
+        self.cam_pitch_goal = Some(pitch_rad.clamp(-1.35, 1.35));
+        self.cam_distance_goal = Some(distance.max(1e-2));
+    }
+
+    /// Cancels any active auto-camera transition (e.g. when the user drags or zooms manually).
+    pub fn clear_camera_goal(&mut self) {
+        self.cam_target_goal = None;
+        self.cam_yaw_goal = None;
+        self.cam_pitch_goal = None;
+        self.cam_distance_goal = None;
+    }
+
+    /// Returns `true` if a smooth auto-camera transition is currently in flight.
+    #[must_use]
+    pub fn has_camera_goal(&self) -> bool {
+        self.cam_target_goal.is_some()
+            || self.cam_yaw_goal.is_some()
+            || self.cam_pitch_goal.is_some()
+            || self.cam_distance_goal.is_some()
+    }
+
+    /// Smoothly eases `camera` toward the pending goal. Returns `true` if the viewport should repaint.
+    pub fn advance_camera(&mut self, camera: &mut OrbitCamera3D, dt_secs: f32) -> bool {
+        let (Some(t_goal), Some(y_goal), Some(p_goal), Some(d_goal)) = (
+            self.cam_target_goal,
+            self.cam_yaw_goal,
+            self.cam_pitch_goal,
+            self.cam_distance_goal,
+        ) else {
+            return false;
+        };
+
+        let dt = f64::from(dt_secs.clamp(0.0, 0.1));
+        let k = (1.0 - (-dt * 6.5).exp()).clamp(0.0, 1.0);
+
+        camera.target = camera.target + (t_goal - camera.target) * k;
+        let dy = shortest_angle_delta(camera.yaw_rad, y_goal);
+        camera.yaw_rad += dy * k;
+        camera.pitch_rad += (p_goal - camera.pitch_rad) * k;
+        camera.distance += (d_goal - camera.distance) * k;
+
+        let settled = (t_goal - camera.target).length() < 0.05
+            && shortest_angle_delta(camera.yaw_rad, y_goal).abs() < 1e-3
+            && (p_goal - camera.pitch_rad).abs() < 1e-3
+            && (d_goal - camera.distance).abs() < 0.05;
+        if settled {
+            camera.target = t_goal;
+            camera.yaw_rad = y_goal;
+            camera.pitch_rad = p_goal;
+            camera.distance = d_goal;
+            self.clear_camera_goal();
+        }
+        true
+    }
+}
+
+fn shortest_angle_delta(from: f64, to: f64) -> f64 {
+    let tau = std::f64::consts::TAU;
+    (to - from + std::f64::consts::PI).rem_euclid(tau) - std::f64::consts::PI
 }
 
 /// Smooth cubic ease-in-out in `[0.0, 1.0]`.
@@ -1095,5 +1170,43 @@ mod tests {
             }
         }
         assert_ne!(ghost_front_tex, 0, "expected subtle textures on assembled front faces");
+    }
+
+    #[test]
+    fn auto_camera_smoothly_focuses_step_and_yields_to_manual_override() {
+        // Shortest-arc wrap across +-PI.
+        let d = shortest_angle_delta(3.0, -3.0);
+        assert!(d > 0.0 && d < 0.5, "expected short positive wrap, got {d}");
+
+        let mut ctrl = AppController::default();
+        assert!(!ctrl.assembly_anim.auto_camera);
+        let mut cfg = ctrl.document().config;
+        cfg.strategy = UnfoldStrategy::Strips;
+        ctrl.engine.execute(Command::UpdateConfig(cfg)).expect("strips");
+        ctrl.mesh_generation = ctrl.mesh_generation.wrapping_add(1);
+        ctrl.toggle_assembly_mode();
+
+        // When disabled, changing step does not queue a camera transition.
+        ctrl.assembly_set_step(1);
+        assert!(!ctrl.assembly_anim.has_camera_goal());
+
+        // When enabled, focusing queues a goal and eases smoothly until settled.
+        ctrl.assembly_anim.auto_camera = true;
+        ctrl.assembly_set_step(1);
+        assert!(ctrl.assembly_anim.has_camera_goal());
+        let start_eye = ctrl.camera_3d.eye();
+        assert!(ctrl.assembly_tick(0.05));
+        let mid_eye = ctrl.camera_3d.eye();
+        assert!((mid_eye - start_eye).length() > 1e-4, "camera should ease toward goal");
+        for _ in 0..80 {
+            ctrl.assembly_tick(0.05);
+        }
+        assert!(!ctrl.assembly_anim.has_camera_goal(), "camera should settle and clear goal");
+
+        // Manual clear immediately cancels an in-flight transition.
+        ctrl.assembly_set_step(0);
+        assert!(ctrl.assembly_anim.has_camera_goal());
+        ctrl.assembly_anim.clear_camera_goal();
+        assert!(!ctrl.assembly_anim.has_camera_goal());
     }
 }

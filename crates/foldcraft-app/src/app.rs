@@ -2076,11 +2076,13 @@ impl FoldCraftApp {
         // Camera drag (Orbit / Pan / Zoom work smoothly in all tools; clean click triggers Cut/Join)
         if response.dragged_by(PointerButton::Primary) {
             let d = response.drag_delta();
+            self.ctrl.assembly_anim.clear_camera_goal();
             self.ctrl.camera_3d.orbit(f64::from(d.x), f64::from(d.y));
         } else if response.dragged_by(PointerButton::Secondary)
             || response.dragged_by(PointerButton::Middle)
         {
             let d = response.drag_delta();
+            self.ctrl.assembly_anim.clear_camera_goal();
             self.ctrl
                 .camera_3d
                 .pan(f64::from(d.x), f64::from(d.y), vp.height);
@@ -2088,6 +2090,7 @@ impl FoldCraftApp {
         if response.hovered() {
             let scroll = ui.ctx().input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.01 {
+                self.ctrl.assembly_anim.clear_camera_goal();
                 self.ctrl.camera_3d.zoom(f64::from(scroll));
             }
         }
@@ -2237,6 +2240,23 @@ impl FoldCraftApp {
                                 }
                                 ui.toggle_value(&mut self.ctrl.assembly_anim.loop_step, "↻ Loop")
                                     .on_hover_text("Einflug-Animation des aktuellen Schritts wiederholen");
+                                if ui
+                                    .toggle_value(
+                                        &mut self.ctrl.assembly_anim.auto_camera,
+                                        "⌖ Auto-Kamera",
+                                    )
+                                    .on_hover_text(
+                                        "Kamera bei jedem Schritt sanft auf Bauteil und grüne Klebenaht schwenken",
+                                    )
+                                    .changed()
+                                {
+                                    if self.ctrl.assembly_anim.auto_camera {
+                                        self.ctrl.assembly_focus_current_step();
+                                        ctx.request_repaint();
+                                    } else {
+                                        self.ctrl.assembly_anim.clear_camera_goal();
+                                    }
+                                }
 
                                 ui.separator();
                                 if let Some(info) = &step_info {
@@ -2335,10 +2355,11 @@ impl FoldCraftApp {
                     });
             });
 
-        if !self.ctrl.assembly_anim.paused
-            && (self.ctrl.assembly_anim.progress < 1.0
-                || self.ctrl.assembly_anim.playing
-                || self.ctrl.assembly_anim.loop_step)
+        if self.ctrl.assembly_anim.has_camera_goal()
+            || (!self.ctrl.assembly_anim.paused
+                && (self.ctrl.assembly_anim.progress < 1.0
+                    || self.ctrl.assembly_anim.playing
+                    || self.ctrl.assembly_anim.loop_step))
         {
             ctx.request_repaint();
         }
