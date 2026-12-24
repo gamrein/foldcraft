@@ -2203,8 +2203,12 @@ impl FoldCraftApp {
                                 {
                                     self.ctrl.assembly_step_prev();
                                 }
+                                let is_paused = self.ctrl.assembly_anim.paused;
+                                let is_playing = !is_paused
+                                    && (self.ctrl.assembly_anim.playing
+                                        || self.ctrl.assembly_anim.progress < 1.0);
                                 if ui
-                                    .button("▶ Play")
+                                    .selectable_label(is_playing, "▶ Play")
                                     .on_hover_text("Abspielen / Fortsetzen (Leertaste)")
                                     .clicked()
                                 {
