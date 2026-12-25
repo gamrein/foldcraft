@@ -34,7 +34,12 @@ pub fn parse_obj_with_base_dir(content: &str, base_dir: Option<&Path>) -> Result
     let mut faces: Vec<[usize; 3]> = Vec::new();
     let mut face_materials: Vec<Option<usize>> = Vec::new();
     let mut face_uvs: Vec<Option<[Vec2; 3]>> = Vec::new();
+    let mut face_components: Vec<Option<usize>> = Vec::new();
     let mut quad_pairs: Vec<[usize; 2]> = Vec::new();
+
+    let mut components: Vec<String> = Vec::new();
+    let mut component_lookup: HashMap<String, usize> = HashMap::new();
+    let mut active_component: Option<usize> = None;
 
     let mut materials: Vec<Material> = Vec::new();
     let mut material_lookup: HashMap<String, usize> = HashMap::new();
@@ -53,6 +58,22 @@ pub fn parse_obj_with_base_dir(content: &str, base_dir: Option<&Path>) -> Result
         };
 
         match keyword {
+            "o" | "g" => {
+                let comp_name = line
+                    .strip_prefix(keyword)
+                    .unwrap_or("")
+                    .trim();
+                if !comp_name.is_empty() {
+                    let cid = *component_lookup
+                        .entry(comp_name.to_string())
+                        .or_insert_with(|| {
+                            let id = components.len();
+                            components.push(comp_name.to_string());
+                            id
+                        });
+                    active_component = Some(cid);
+                }
+            }
             "v" => {
                 let x = parse_f64(parts.next(), line_num, "missing vertex X")?;
                 let y = parse_f64(parts.next(), line_num, "missing vertex Y")?;
@@ -118,7 +139,7 @@ pub fn parse_obj_with_base_dir(content: &str, base_dir: Option<&Path>) -> Result
                         message: "face must have at least 3 vertices".to_string(),
                     });
                 }
-                // Fan triangulation for quads and n-gons, preserving UVs, material ID, and explicit quad topology.
+                // Fan triangulation for quads and n-gons, preserving UVs, material ID, component, and quad topology.
                 let first_face = faces.len();
                 for i in 1..(poly_v.len() - 1) {
                     faces.push([poly_v[0], poly_v[i], poly_v[i + 1]]);
@@ -128,6 +149,7 @@ pub fn parse_obj_with_base_dir(content: &str, base_dir: Option<&Path>) -> Result
                         _ => None,
                     };
                     face_uvs.push(tri_uv);
+                    face_components.push(active_component);
                 }
                 if poly_v.len() == 4 {
                     quad_pairs.push([first_face, first_face + 1]);
@@ -137,13 +159,15 @@ pub fn parse_obj_with_base_dir(content: &str, base_dir: Option<&Path>) -> Result
         }
     }
 
-    Ok(Mesh::from_indexed_with_materials_and_quads(
+    Ok(Mesh::from_indexed_full(
         vertices,
         faces,
         materials,
         &face_materials,
         &face_uvs,
         &quad_pairs,
+        components,
+        &face_components,
     )?)
 }
 

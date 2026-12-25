@@ -46,6 +46,9 @@ pub fn parse_gltf_bytes(bytes: &[u8], base_dir: Option<&Path>) -> Result<Mesh, I
     let mut all_faces: Vec<[usize; 3]> = Vec::new();
     let mut all_face_mats: Vec<Option<usize>> = Vec::new();
     let mut all_face_uvs: Vec<Option<[Vec2; 3]>> = Vec::new();
+    let mut all_face_comps: Vec<Option<usize>> = Vec::new();
+    let mut components: Vec<String> = Vec::new();
+    let mut comp_lookup: BTreeMap<String, usize> = BTreeMap::new();
 
     let meshes = root.get("meshes").and_then(JsonValue::as_array).unwrap_or(&[]);
     let nodes = root.get("nodes").and_then(JsonValue::as_array).unwrap_or(&[]);
@@ -74,6 +77,9 @@ pub fn parse_gltf_bytes(bytes: &[u8], base_dir: Option<&Path>) -> Result<Mesh, I
                         &mut all_faces,
                         &mut all_face_mats,
                         &mut all_face_uvs,
+                        &mut all_face_comps,
+                        &mut components,
+                        &mut comp_lookup,
                     );
                 }
             }
@@ -82,15 +88,23 @@ pub fn parse_gltf_bytes(bytes: &[u8], base_dir: Option<&Path>) -> Result<Mesh, I
 
     if !visited_any_node {
         for mesh_val in meshes {
+            let comp_id = mesh_val
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|name| register_component(name, &mut components, &mut comp_lookup));
             append_mesh_primitives(
                 mesh_val,
                 &root,
                 &buffers,
                 Mat4::IDENTITY,
+                comp_id,
                 &mut all_verts,
                 &mut all_faces,
                 &mut all_face_mats,
                 &mut all_face_uvs,
+                &mut all_face_comps,
             );
         }
     }
@@ -99,12 +113,15 @@ pub fn parse_gltf_bytes(bytes: &[u8], base_dir: Option<&Path>) -> Result<Mesh, I
         return Err(parse_err("glTF file contains no valid triangle geometry"));
     }
 
-    Mesh::from_indexed_with_materials(
+    Mesh::from_indexed_full(
         all_verts,
         all_faces,
         materials,
         &all_face_mats,
         &all_face_uvs,
+        &[],
+        components,
+        &all_face_comps,
     )
     .map_err(|e| parse_err(e.to_string()))
 }
@@ -290,6 +307,20 @@ fn buffer_view_slice<'a>(
     buf.get(offset..offset.checked_add(len)?)
 }
 
+fn register_component(
+    name: &str,
+    components: &mut Vec<String>,
+    comp_lookup: &mut BTreeMap<String, usize>,
+) -> usize {
+    if let Some(&id) = comp_lookup.get(name) {
+        return id;
+    }
+    let id = components.len();
+    components.push(name.to_string());
+    comp_lookup.insert(name.to_string(), id);
+    id
+}
+
 #[allow(clippy::too_many_arguments)]
 fn visit_node(
     node_idx: usize,
@@ -302,6 +333,9 @@ fn visit_node(
     all_faces: &mut Vec<[usize; 3]>,
     all_face_mats: &mut Vec<Option<usize>>,
     all_face_uvs: &mut Vec<Option<[Vec2; 3]>>,
+    all_face_comps: &mut Vec<Option<usize>>,
+    components: &mut Vec<String>,
+    comp_lookup: &mut BTreeMap<String, usize>,
 ) {
     let Some(node) = nodes.get(node_idx) else {
         return;
@@ -312,15 +346,30 @@ fn visit_node(
     if let Some(mesh_idx) = node.get("mesh").and_then(JsonValue::as_usize)
         && let Some(mesh_val) = meshes.get(mesh_idx)
     {
+        let comp_name = node
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                mesh_val
+                    .get("name")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            });
+        let comp_id = comp_name.map(|n| register_component(n, components, comp_lookup));
         append_mesh_primitives(
             mesh_val,
             root,
             buffers,
             world,
+            comp_id,
             all_verts,
             all_faces,
             all_face_mats,
             all_face_uvs,
+            all_face_comps,
         );
     }
 
@@ -338,6 +387,9 @@ fn visit_node(
                     all_faces,
                     all_face_mats,
                     all_face_uvs,
+                    all_face_comps,
+                    components,
+                    comp_lookup,
                 );
             }
         }
@@ -350,10 +402,12 @@ fn append_mesh_primitives(
     root: &JsonValue,
     buffers: &[Vec<u8>],
     transform: Mat4,
+    component_id: Option<usize>,
     all_verts: &mut Vec<Vec3>,
     all_faces: &mut Vec<[usize; 3]>,
     all_face_mats: &mut Vec<Option<usize>>,
     all_face_uvs: &mut Vec<Option<[Vec2; 3]>>,
+    all_face_comps: &mut Vec<Option<usize>>,
 ) {
     let Some(primitives) = mesh_val.get("primitives").and_then(JsonValue::as_array) else {
         return;
@@ -401,6 +455,7 @@ fn append_mesh_primitives(
             }
             all_faces.push([base_vert + i0, base_vert + i1, base_vert + i2]);
             all_face_mats.push(mat_id);
+            all_face_comps.push(component_id);
             let tri_uvs = uvs.as_ref().and_then(|u| {
                 Some([
                     Vec2::new(u.get(i0)?.x, 1.0 - u.get(i0)?.y),

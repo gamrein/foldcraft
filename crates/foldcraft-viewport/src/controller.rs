@@ -102,6 +102,8 @@ pub struct AppController {
     pub theme: UiTheme,
     /// Monotonically incremented whenever mesh materials/textures change (for GPU texture cache invalidation).
     pub mesh_generation: u64,
+    /// Component indices (into `mesh.components()`) currently hidden in the 3D viewport.
+    pub hidden_components: std::collections::BTreeSet<usize>,
     pub target_height_mm: f64,
     pub status_message: String,
     /// Path of the currently open or last saved `.foldcraft` project (enables direct 1-click "Speichern").
@@ -143,6 +145,7 @@ impl Default for AppController {
             scale_axis: ScaleAxis::Height,
             theme: UiTheme::Dark,
             mesh_generation: 0,
+            hidden_components: std::collections::BTreeSet::new(),
             target_height_mm: 70.0,
             status_message: "Bereit".to_string(),
             current_project_path: None,
@@ -377,6 +380,11 @@ impl AppController {
         self.clear_hover();
 
         let mesh = load_mesh_file(path).map_err(|e| format!("Import fehlgeschlagen: {e}"))?;
+        let comp_info = if mesh.has_components() {
+            format!(" · {} Komponente(n)", mesh.components().len())
+        } else {
+            String::new()
+        };
         let mat_info = if mesh.has_textures() {
             format!(" · {} Material(ien) mit Textur", mesh.materials().len())
         } else if mesh.has_materials() {
@@ -398,10 +406,8 @@ impl AppController {
                 mesh,
             })
             .map_err(|e| e.to_string())?;
-        self.engine
-            .execute(Command::UnfoldAll)
-            .map_err(|e| e.to_string())?;
         self.engine.mark_saved();
+        self.hidden_components.clear();
 
         let normalized = normalize_recent_path(path);
         self.current_project_path = None;
@@ -410,7 +416,10 @@ impl AppController {
         self.mesh_generation = self.mesh_generation.wrapping_add(1);
         self.fit_3d_camera();
         self.needs_fit_2d = true;
-        self.status_message = format!("Geladen: {name}{mat_info} ({})", normalized.display());
+        self.status_message = format!(
+            "Geladen: {name}{comp_info}{mat_info} – bereit zum Abwickeln ({})",
+            normalized.display()
+        );
         Ok(())
     }
 
@@ -2514,6 +2523,52 @@ impl AppController {
         }
     }
 
+    /// Toggles visibility of a named component in the 3D viewport.
+    pub fn toggle_component_visibility(&mut self, comp_id: usize) {
+        if !self.hidden_components.remove(&comp_id) {
+            self.hidden_components.insert(comp_id);
+        }
+    }
+
+    /// Shows all components in the 3D viewport.
+    pub fn show_all_components(&mut self) {
+        self.hidden_components.clear();
+    }
+
+    /// Selects all unfolded islands belonging to `comp_id` (and ensures it is visible).
+    pub fn select_component(&mut self, comp_id: usize) {
+        self.hidden_components.remove(&comp_id);
+        let doc = self.engine.document();
+        let (Some(mesh), Some(pat)) = (doc.mesh.as_deref(), doc.pattern.as_ref()) else {
+            if let Some(mesh) = doc.mesh.as_deref()
+                && let Some(name) = mesh.components().get(comp_id)
+            {
+                self.status_message = format!("Komponente: {name}");
+            }
+            return;
+        };
+        let mut matched = Vec::new();
+        for island in &pat.islands {
+            if island
+                .faces
+                .iter()
+                .any(|f| mesh.face_component_index(f.face_id) == Some(comp_id))
+            {
+                matched.push(island.id);
+            }
+        }
+        self.interaction.selected_islands.clear();
+        for &id in &matched {
+            self.interaction.selected_islands.insert(id);
+        }
+        self.interaction.selected_island = matched.first().copied();
+        let name = mesh
+            .components()
+            .get(comp_id)
+            .map_or("Komponente", String::as_str);
+        self.status_message = format!("Komponente „{name}“ ausgewählt ({} Insel(n))", matched.len());
+    }
+
     /// Builds the 3D scene using cached seam-gap split vertices (or the interactive assembly
     /// step guide with fly-in animation when `assembly_anim.active` is `true`).
     pub fn build_scene_3d_for_viewport(&mut self, vp_3d: Rect2) -> Scene3D {
@@ -2527,7 +2582,7 @@ impl AppController {
                     .assembly_anim
                     .ensure_plan(mesh, pat, &doc.config, self.mesh_generation)
                     .clone();
-                return build_scene_3d_assembly(
+                let mut scene = build_scene_3d_assembly(
                     mesh,
                     pat,
                     &doc.config,
@@ -2537,6 +2592,14 @@ impl AppController {
                     vp_3d,
                     &self.view_3d,
                 );
+                if !self.hidden_components.is_empty() {
+                    scene.triangles.retain(|tri| {
+                        !mesh
+                            .face_component_index(tri.face_id)
+                            .is_some_and(|cid| self.hidden_components.contains(&cid))
+                    });
+                }
+                return scene;
             }
         }
 
@@ -2576,7 +2639,7 @@ impl AppController {
             .as_ref()
             .map(|(_, verts)| verts.as_slice());
         let doc = self.engine.document();
-        build_scene_3d_cached(
+        let mut scene = build_scene_3d_cached(
             doc.mesh.as_deref(),
             doc.pattern.as_ref(),
             cached_slice,
@@ -2584,7 +2647,17 @@ impl AppController {
             vp_3d,
             &self.view_3d,
             &self.interaction,
-        )
+        );
+        if !self.hidden_components.is_empty()
+            && let Some(mesh) = doc.mesh.as_deref()
+        {
+            scene.triangles.retain(|tri| {
+                !mesh
+                    .face_component_index(tri.face_id)
+                    .is_some_and(|cid| self.hidden_components.contains(&cid))
+            });
+        }
+        scene
     }
 
     /// Builds only the 2D pattern sheet scene (fitting camera if needed) without rebuilding 3D.

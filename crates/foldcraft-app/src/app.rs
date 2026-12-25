@@ -28,6 +28,26 @@ enum SidebarTab {
     PrintInfo,
 }
 
+/// Deferred long-running operation so egui paints a visible spinner before blocking CPU work.
+#[derive(Debug, Clone)]
+enum PendingTask {
+    OpenFile(std::path::PathBuf),
+    Unfold,
+    ExportPdf(std::path::PathBuf),
+    ExportGuidePdf(std::path::PathBuf),
+}
+
+impl PendingTask {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::OpenFile(_) => "Lade 3D-Modell / Projekt…",
+            Self::Unfold => "Wickle Modell ab…",
+            Self::ExportPdf(_) => "Exportiere Schnittbogen-PDF…",
+            Self::ExportGuidePdf(_) => "Erstelle Bauanleitungs-PDF…",
+        }
+    }
+}
+
 /// Root desktop application implementing `eframe::App`.
 pub struct FoldCraftApp {
     ctrl: AppController,
@@ -56,6 +76,8 @@ pub struct FoldCraftApp {
     last_overlap_count: usize,
     last_margin_warn_count: usize,
     pdf_page_range_input: String,
+    pending_task: Option<PendingTask>,
+    pending_task_drawn: bool,
 }
 
 impl FoldCraftApp {
@@ -94,6 +116,8 @@ impl FoldCraftApp {
             last_overlap_count: 0,
             last_margin_warn_count: 0,
             pdf_page_range_input: String::new(),
+            pending_task: None,
+            pending_task_drawn: false,
         }
     }
 
@@ -120,15 +144,45 @@ impl FoldCraftApp {
             || self.auto_align_draft != doc_cfg.auto_align_islands
     }
 
+    fn queue_task(&mut self, task: PendingTask) {
+        self.pending_task = Some(task);
+        self.pending_task_drawn = false;
+    }
+
     fn apply_pending_unfold(&mut self) {
-        self.ctrl.apply_unfold_settings(
-            self.strategy_draft,
-            self.side_rule_draft,
-            self.max_bend_draft,
-            self.min_width_draft,
-            self.auto_align_draft,
-        );
-        self.sync_draft_from_document();
+        self.queue_task(PendingTask::Unfold);
+    }
+
+    fn run_pending_task(&mut self, task: PendingTask) {
+        match task {
+            PendingTask::OpenFile(path) => {
+                if let Err(err) = self.ctrl.open_mesh_file(&path) {
+                    self.ctrl.status_message = err;
+                } else {
+                    self.sync_draft_from_document();
+                }
+            }
+            PendingTask::Unfold => {
+                self.ctrl.apply_unfold_settings(
+                    self.strategy_draft,
+                    self.side_rule_draft,
+                    self.max_bend_draft,
+                    self.min_width_draft,
+                    self.auto_align_draft,
+                );
+                self.sync_draft_from_document();
+            }
+            PendingTask::ExportPdf(path) => {
+                if let Err(err) = self.ctrl.export_pdf_file(&path) {
+                    self.ctrl.status_message = err;
+                }
+            }
+            PendingTask::ExportGuidePdf(path) => {
+                if let Err(err) = self.ctrl.export_guide_pdf_file(&path) {
+                    self.ctrl.status_message = err;
+                }
+            }
+        }
     }
 
     fn has_2d_context_selection(&self) -> bool {
@@ -137,7 +191,17 @@ impl FoldCraftApp {
     }
 
     fn format_hover_summary(&self) -> Option<String> {
-        let mut parts: Vec<String> = Vec::with_capacity(3);
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        if let Some(fid) = self.ctrl.interaction.hovered_face
+            && let Some(comp) = self
+                .ctrl
+                .document()
+                .mesh
+                .as_ref()
+                .and_then(|m| m.face_component_name(fid))
+        {
+            parts.push(comp.to_string());
+        }
         if let Some(iid) = self.ctrl.interaction.hovered_island {
             parts.push(format!("Insel #{}", iid + 1));
         }
@@ -246,11 +310,7 @@ impl FoldCraftApp {
             )
             .pick_file();
         if let Some(path) = picked {
-            if let Err(err) = self.ctrl.open_mesh_file(&path) {
-                self.ctrl.status_message = err;
-            } else {
-                self.sync_draft_from_document();
-            }
+            self.queue_task(PendingTask::OpenFile(path));
         }
     }
 
@@ -355,10 +415,8 @@ impl FoldCraftApp {
             .set_file_name(&default_name)
             .add_filter("PDF-Bauanleitung", &["pdf"])
             .save_file();
-        if let Some(path) = picked
-            && let Err(err) = self.ctrl.export_guide_pdf_file(&path)
-        {
-            self.ctrl.status_message = err;
+        if let Some(path) = picked {
+            self.queue_task(PendingTask::ExportGuidePdf(path));
         }
     }
 
@@ -376,10 +434,8 @@ impl FoldCraftApp {
             .set_file_name(&default_name)
             .add_filter("PDF-Dokument", &["pdf"])
             .save_file();
-        if let Some(path) = picked
-            && let Err(err) = self.ctrl.export_pdf_file(&path)
-        {
-            self.ctrl.status_message = err;
+        if let Some(path) = picked {
+            self.queue_task(PendingTask::ExportPdf(path));
         }
     }
 
@@ -1557,6 +1613,76 @@ impl FoldCraftApp {
             ui.checkbox(&mut self.ctrl.view_3d.backface_culling, "Backface Culling");
         });
 
+        let comp_rows: Vec<(usize, String, usize, bool)> = self
+            .ctrl
+            .document()
+            .mesh
+            .as_ref()
+            .map(|m| {
+                let mut counts = vec![0usize; m.components().len()];
+                for fid in 0..m.faces().len() {
+                    if let Some(cid) = m.face_component_index(fid)
+                        && let Some(c) = counts.get_mut(cid)
+                    {
+                        *c += 1;
+                    }
+                }
+                m.components()
+                    .iter()
+                    .enumerate()
+                    .map(|(cid, name)| {
+                        (
+                            cid,
+                            name.clone(),
+                            counts[cid],
+                            !self.ctrl.hidden_components.contains(&cid),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if !comp_rows.is_empty() {
+            ui.add_space(6.0);
+            let title = format!("Komponenten ({})", comp_rows.len());
+            section_card(ui, &title, |ui| {
+                if !self.ctrl.hidden_components.is_empty()
+                    && ui.small_button("Alle einblenden").clicked()
+                {
+                    self.ctrl.show_all_components();
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("components_list_scroll")
+                    .max_height(180.0)
+                    .show(ui, |ui| {
+                        for (cid, name, face_count, visible) in comp_rows {
+                            ui.horizontal(|ui| {
+                                let eye_lbl = if visible { "●" } else { "○" };
+                                if ui
+                                    .small_button(eye_lbl)
+                                    .on_hover_text(if visible {
+                                        "Komponente ausblenden"
+                                    } else {
+                                        "Komponente einblenden"
+                                    })
+                                    .clicked()
+                                {
+                                    self.ctrl.toggle_component_visibility(cid);
+                                }
+                                let btn_lbl = format!("{name} ({face_count})");
+                                if ui
+                                    .selectable_label(false, btn_lbl)
+                                    .on_hover_text("Komponente auswählen")
+                                    .clicked()
+                                {
+                                    self.ctrl.select_component(cid);
+                                }
+                            });
+                        }
+                    });
+            });
+        }
+
         ui.add_space(6.0);
 
         // Card 2: 2D Sheet Options
@@ -2260,8 +2386,21 @@ impl FoldCraftApp {
 
                                 ui.separator();
                                 if let Some(info) = &step_info {
+                                    let comp_prefix = {
+                                        let doc = self.ctrl.document();
+                                        doc.mesh
+                                            .as_ref()
+                                            .zip(doc.pattern.as_ref())
+                                            .and_then(|(m, p)| {
+                                                let isl = p.islands.get(info.island_idx)?;
+                                                let first_f = isl.faces.first()?;
+                                                m.face_component_name(first_f.face_id)
+                                            })
+                                            .map(|n| format!("{n} · "))
+                                            .unwrap_or_default()
+                                    };
                                     ui.strong(format!(
-                                        "Schritt {}/{} · {} · S.{}",
+                                        "Schritt {}/{} · {comp_prefix}{} · S.{}",
                                         info.step_number, total, info.part_label, info.sheet_page
                                     ));
                                     if info.is_closing_part {
@@ -2601,6 +2740,31 @@ impl FoldCraftApp {
         let clipped = painter.with_clip_rect(rect);
         paint_scene_2d(&clipped, &scene_2d, &self.gpu_textures);
 
+        if self.ctrl.document().mesh.is_some() && self.ctrl.document().pattern.is_none() {
+            let text_col = if self.ctrl.theme == UiTheme::Dark {
+                Color32::from_rgb(175, 186, 200)
+            } else {
+                Color32::from_rgb(78, 88, 102)
+            };
+            let bg_col = if self.ctrl.theme == UiTheme::Dark {
+                Color32::from_rgba_unmultiplied(24, 30, 38, 215)
+            } else {
+                Color32::from_rgba_unmultiplied(248, 250, 252, 225)
+            };
+            let center = rect.center();
+            let galley = clipped.layout_no_wrap(
+                "Noch nicht abgewickelt – klicke auf „Abwickeln“".to_string(),
+                egui::FontId::proportional(14.0),
+                text_col,
+            );
+            let box_rect = egui::Rect::from_center_size(
+                center,
+                galley.size() + EguiVec2::new(24.0, 14.0),
+            );
+            clipped.rect_filled(box_rect, egui::CornerRadius::same(8), bg_col);
+            clipped.galley(box_rect.min + EguiVec2::new(12.0, 7.0), galley, text_col);
+        }
+
         // Calm bottom-left hover inspection pill (only inside hovered viewport, zero sidebar jump!)
         if response.hovered()
             && !self.ctrl.is_dragging_island()
@@ -2741,6 +2905,47 @@ impl eframe::App for FoldCraftApp {
         self.handle_shortcuts_and_drops(&ctx);
         self.ui_shortcuts_window(&ctx);
         self.ui_confirm_close_window(&ctx);
+
+        if let Some(task_label) = self.pending_task.as_ref().map(PendingTask::label) {
+            if self.pending_task_drawn {
+                self.pending_task_drawn = false;
+                if let Some(task) = self.pending_task.take() {
+                    self.run_pending_task(task);
+                    self.sync_gpu_textures(&ctx);
+                }
+                ctx.request_repaint();
+            } else {
+                self.pending_task_drawn = true;
+                let bg = if self.ctrl.theme == UiTheme::Dark {
+                    Color32::from_rgba_unmultiplied(18, 22, 28, 238)
+                } else {
+                    Color32::from_rgba_unmultiplied(248, 250, 252, 242)
+                };
+                let border = if self.ctrl.theme == UiTheme::Dark {
+                    Color32::from_rgb(66, 82, 102)
+                } else {
+                    Color32::from_rgb(190, 202, 218)
+                };
+                egui::Area::new(egui::Id::unique("busy_progress_overlay"))
+                    .order(egui::Order::Tooltip)
+                    .anchor(egui::Align2::CENTER_CENTER, EguiVec2::ZERO)
+                    .show(&ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(bg)
+                            .stroke(egui::Stroke::new(1.0, border))
+                            .corner_radius(egui::CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(20, 14))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new().size(20.0));
+                                    ui.add_space(6.0);
+                                    ui.strong(task_label);
+                                });
+                            });
+                    });
+                ctx.request_repaint();
+            }
+        }
 
         egui::Panel::top("top_bar").show(ui, |ui| {
             self.ui_top_bar(ui);

@@ -155,6 +155,15 @@ pub fn serialize_project(doc: &Document) -> String {
         for &[fa, fb] in mesh.quad_pairs() {
             let _ = writeln!(out, "Q {fa} {fb}");
         }
+        for comp in mesh.components() {
+            let safe = comp.replace(['\r', '\n'], " ");
+            let _ = writeln!(out, "COMPONENT {safe}");
+        }
+        for face_id in 0..mesh.faces().len() {
+            if let Some(cid) = mesh.face_component_index(face_id) {
+                let _ = writeln!(out, "FCOMP {face_id} {cid}");
+            }
+        }
     }
 
     out
@@ -220,6 +229,8 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
     let mut face_materials: Vec<Option<usize>> = Vec::new();
     let mut face_uvs: Vec<Option<[Vec2; 3]>> = Vec::new();
     let mut quad_pairs: Vec<[usize; 2]> = Vec::new();
+    let mut components: Vec<String> = Vec::new();
+    let mut face_components: Vec<Option<usize>> = Vec::new();
 
     for (idx, raw) in lines {
         let line_num = idx + 1;
@@ -416,6 +427,18 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
                 let fb = next_usize(&mut parts, line_num)?;
                 quad_pairs.push([fa, fb]);
             }
+            "COMPONENT" => {
+                let comp_name = line.strip_prefix("COMPONENT").unwrap_or("").trim();
+                components.push(comp_name.to_string());
+            }
+            "FCOMP" => {
+                let fid = next_usize(&mut parts, line_num)?;
+                let cid = next_usize(&mut parts, line_num)?;
+                if face_components.len() <= fid {
+                    face_components.resize(fid + 1, None);
+                }
+                face_components[fid] = Some(cid);
+            }
             _ => {}
         }
     }
@@ -428,13 +451,15 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
 
     if !vertices.is_empty() && !faces.is_empty() {
         let raw_vertex_count = vertices.len();
-        let mesh = Mesh::from_indexed_with_materials_and_quads(
+        let mesh = Mesh::from_indexed_full(
             vertices,
             faces,
             materials,
             &face_materials,
             &face_uvs,
             &quad_pairs,
+            components,
+            &face_components,
         )?;
         let expected_faces = mesh.faces().len();
         let saved_face_total: usize = saved_islands.iter().map(|(_, _, fs)| fs.len()).sum();

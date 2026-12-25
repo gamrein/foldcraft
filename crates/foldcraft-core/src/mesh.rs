@@ -77,6 +77,10 @@ pub struct Mesh {
     materials: Vec<Material>,
     face_materials: Vec<Option<usize>>,
     face_uvs: Vec<Option<[Vec2; 3]>>,
+    /// Named sub-objects / components preserved from Blender/glTF/OBJ imports.
+    components: Vec<String>,
+    /// Optional component index into `components` for each face.
+    face_components: Vec<Option<usize>>,
     /// Explicit quad face-pairs `[face_a, face_b]` preserved from quad faces during import (e.g. OBJ).
     quad_pairs: Vec<[usize; 2]>,
     bbox: BBox3,
@@ -94,7 +98,7 @@ impl Mesh {
         vertices: Vec<Vec3>,
         raw_faces: Vec<[usize; 3]>,
     ) -> Result<Self, CoreError> {
-        Self::from_indexed_with_materials_and_quads(vertices, raw_faces, Vec::new(), &[], &[], &[])
+        Self::from_indexed_full(vertices, raw_faces, Vec::new(), &[], &[], &[], Vec::new(), &[])
     }
 
     /// Constructs a validated `Mesh` together with materials, per-face material indices,
@@ -106,19 +110,20 @@ impl Mesh {
         raw_face_materials: &[Option<usize>],
         raw_face_uvs: &[Option<[Vec2; 3]>],
     ) -> Result<Self, CoreError> {
-        Self::from_indexed_with_materials_and_quads(
+        Self::from_indexed_full(
             vertices,
             raw_faces,
             materials,
             raw_face_materials,
             raw_face_uvs,
             &[],
+            Vec::new(),
+            &[],
         )
     }
 
     /// Constructs a validated `Mesh` together with materials, UVs, and explicit quad face-pairs
     /// (raw face-index pairs before degenerate filtering, e.g. from Wavefront OBJ 4-vertex faces).
-    #[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
     pub fn from_indexed_with_materials_and_quads(
         vertices: Vec<Vec3>,
         raw_faces: Vec<[usize; 3]>,
@@ -126,6 +131,32 @@ impl Mesh {
         raw_face_materials: &[Option<usize>],
         raw_face_uvs: &[Option<[Vec2; 3]>],
         raw_quad_pairs: &[[usize; 2]],
+    ) -> Result<Self, CoreError> {
+        Self::from_indexed_full(
+            vertices,
+            raw_faces,
+            materials,
+            raw_face_materials,
+            raw_face_uvs,
+            raw_quad_pairs,
+            Vec::new(),
+            &[],
+        )
+    }
+
+    /// Constructs a validated `Mesh` with materials, UVs, explicit quad pairs, and named
+    /// components (e.g. Blender objects/nodes). Vertices from different components are never
+    /// welded together so separate objects remain distinct topological shells.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments, clippy::needless_pass_by_value)]
+    pub fn from_indexed_full(
+        vertices: Vec<Vec3>,
+        mut raw_faces: Vec<[usize; 3]>,
+        materials: Vec<Material>,
+        raw_face_materials: &[Option<usize>],
+        raw_face_uvs: &[Option<[Vec2; 3]>],
+        raw_quad_pairs: &[[usize; 2]],
+        components: Vec<String>,
+        raw_face_components: &[Option<usize>],
     ) -> Result<Self, CoreError> {
         if vertices.is_empty() || raw_faces.is_empty() {
             return Err(CoreError::EmptyMesh);
@@ -138,12 +169,51 @@ impl Mesh {
         }
 
         let bbox = BBox3::from_points(vertices.iter().copied()).ok_or(CoreError::EmptyMesh)?;
-        let (vertices, vert_remap) = weld_coincident_vertices(&vertices, bbox.size().length());
+        let (vertices, vert_remap) = if components.is_empty() {
+            weld_coincident_vertices(&vertices, bbox.size().length(), None)
+        } else {
+            // Split raw vertices that are referenced by multiple distinct components, then weld
+            // coincident vertices strictly within each component.
+            let mut split_verts = vertices;
+            let mut split_owner: Vec<Option<Option<usize>>> = vec![None; split_verts.len()];
+            let mut dup_map: HashMap<(usize, Option<usize>), usize> = HashMap::new();
+            for (fi, tri) in raw_faces.iter_mut().enumerate() {
+                let comp = raw_face_components
+                    .get(fi)
+                    .copied()
+                    .flatten()
+                    .filter(|&cid| cid < components.len());
+                for vi in tri.iter_mut() {
+                    if *vi >= split_owner.len() {
+                        continue;
+                    }
+                    match split_owner[*vi] {
+                        None => split_owner[*vi] = Some(comp),
+                        Some(existing) if existing == comp => {}
+                        Some(_) => {
+                            let new_vi = *dup_map.entry((*vi, comp)).or_insert_with(|| {
+                                let idx = split_verts.len();
+                                split_verts.push(split_verts[*vi]);
+                                split_owner.push(Some(comp));
+                                idx
+                            });
+                            *vi = new_vi;
+                        }
+                    }
+                }
+            }
+            let raw_owners: Vec<Option<usize>> =
+                split_owner.into_iter().map(Option::flatten).collect();
+            let (w, r) =
+                weld_coincident_vertices(&split_verts, bbox.size().length(), Some(&raw_owners));
+            (w, r)
+        };
 
         let mut faces = Vec::with_capacity(raw_faces.len());
         let mut face_normals = Vec::with_capacity(raw_faces.len());
         let mut face_materials = Vec::with_capacity(raw_faces.len());
         let mut face_uvs = Vec::with_capacity(raw_faces.len());
+        let mut face_components = Vec::with_capacity(raw_faces.len());
         let mut raw_to_kept: Vec<Option<usize>> = vec![None; raw_faces.len()];
         let mut surface_area = 0.0;
 
@@ -184,6 +254,12 @@ impl Mesh {
                         .flatten()
                         .filter(|coords| coords.iter().all(|p| p.is_finite()));
                     face_uvs.push(uvs);
+                    let comp_id = raw_face_components
+                        .get(face_index)
+                        .copied()
+                        .flatten()
+                        .filter(|&cid| cid < components.len());
+                    face_components.push(comp_id);
                     surface_area += area;
                 }
             }
@@ -247,6 +323,8 @@ impl Mesh {
             materials,
             face_materials,
             face_uvs,
+            components,
+            face_components,
             quad_pairs,
             bbox,
             surface_area,
@@ -311,6 +389,28 @@ impl Mesh {
         self.materials
             .iter()
             .any(|mat| mat.diffuse_texture.is_some())
+    }
+
+    /// Returns the list of named sub-objects / components (e.g. from Blender glTF/OBJ imports).
+    pub fn components(&self) -> &[String] {
+        &self.components
+    }
+
+    /// Returns `true` if this mesh carries named components.
+    pub fn has_components(&self) -> bool {
+        !self.components.is_empty()
+    }
+
+    /// Returns the component index assigned to `face_id`, if any.
+    pub fn face_component_index(&self, face_id: usize) -> Option<usize> {
+        self.face_components.get(face_id).copied().flatten()
+    }
+
+    /// Returns the component name assigned to `face_id`, if any.
+    pub fn face_component_name(&self, face_id: usize) -> Option<&str> {
+        self.face_component_index(face_id)
+            .and_then(|cid| self.components.get(cid))
+            .map(String::as_str)
     }
 
     /// Returns a representative flat RGB color for `face_id` if it has a material.
@@ -421,17 +521,22 @@ fn build_edge_adjacency(
 /// Welds duplicate 3D vertices that coincide within a scale-relative tolerance
 /// (common along UV seams and hard-normal splits in glTF/GLB and OBJ exports).
 /// Preserves first-appearance order so already-welded meshes keep identical indices.
-fn weld_coincident_vertices(raw_vertices: &[Vec3], bbox_diag: f64) -> (Vec<Vec3>, Vec<usize>) {
+fn weld_coincident_vertices(
+    raw_vertices: &[Vec3],
+    bbox_diag: f64,
+    owners: Option<&[Option<usize>]>,
+) -> (Vec<Vec3>, Vec<usize>) {
     let eps = (bbox_diag * 1e-5).clamp(1e-7, 1e-3);
     let eps_sq = eps * eps;
     let inv_cell = 1.0 / eps;
 
     let mut welded: Vec<Vec3> = Vec::with_capacity(raw_vertices.len());
     let mut remap: Vec<usize> = Vec::with_capacity(raw_vertices.len());
-    let mut grid: HashMap<(i64, i64, i64), Vec<usize>> =
+    let mut grid: HashMap<(i64, i64, i64, Option<usize>), Vec<usize>> =
         HashMap::with_capacity(raw_vertices.len());
 
-    for &v in raw_vertices {
+    for (vi, &v) in raw_vertices.iter().enumerate() {
+        let owner = owners.and_then(|o| o.get(vi).copied().flatten());
         let cx = (v.x * inv_cell).floor() as i64;
         let cy = (v.y * inv_cell).floor() as i64;
         let cz = (v.z * inv_cell).floor() as i64;
@@ -440,7 +545,7 @@ fn weld_coincident_vertices(raw_vertices: &[Vec3], bbox_diag: f64) -> (Vec<Vec3>
         'search: for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
-                    if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                    if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz, owner)) {
                         for &cand_idx in bucket {
                             if (welded[cand_idx] - v).length_sq() <= eps_sq {
                                 found = Some(cand_idx);
@@ -457,7 +562,7 @@ fn weld_coincident_vertices(raw_vertices: &[Vec3], bbox_diag: f64) -> (Vec<Vec3>
         } else {
             let new_idx = welded.len();
             welded.push(v);
-            grid.entry((cx, cy, cz)).or_default().push(new_idx);
+            grid.entry((cx, cy, cz, owner)).or_default().push(new_idx);
             remap.push(new_idx);
         }
     }

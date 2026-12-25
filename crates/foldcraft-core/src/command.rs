@@ -148,6 +148,7 @@ pub const COMMAND_REGISTRY: &[CommandSpec] = &[
 
 /// Every state-mutating user or CLI action is represented as a typed `Command`.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// Load a 3D mesh into the document and clear previous cuts/flaps/pattern.
     LoadMesh { name: String, mesh: Mesh },
