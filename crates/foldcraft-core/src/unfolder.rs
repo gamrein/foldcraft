@@ -626,7 +626,7 @@ fn score_geometric_quad_edge(mesh: &Mesh, eid: usize, flat_threshold_rad: f64) -
     let fa = edge.face_a;
     let fb = edge.face_b?;
     let dihedral = edge.dihedral_angle_rad.abs();
-    let max_curved_quad_rad = 24.0_f64.to_radians();
+    let max_curved_quad_rad = 24.0_f64.to_radians().max(flat_threshold_rad);
     if dihedral > max_curved_quad_rad {
         return None;
     }
@@ -638,7 +638,8 @@ fn score_geometric_quad_edge(mesh: &Mesh, eid: usize, flat_threshold_rad: f64) -
     let (_, [v0, v1, v2, v3]) = try_build_quad_cell(mesh, fa, fb, eid)?;
     let na = mesh.face_normals()[fa];
     let nb = mesh.face_normals()[fb];
-    if na.dot(nb) < 0.90 {
+    let min_dot = max_curved_quad_rad.cos().min(0.90);
+    if na.dot(nb) < min_dot {
         return None;
     }
     let avg_n = (na + nb).normalized()?;
@@ -732,7 +733,7 @@ fn build_quad_topology(
     let mut face_to_quad: Vec<Option<usize>> = vec![None; n];
 
     // Phase 1: Preserve explicit quad pairs from quad-polygon import (e.g. OBJ `f v0 v1 v2 v3`).
-    let max_explicit_diag_rad = 45.0_f64.to_radians();
+    let max_explicit_diag_rad = 45.0_f64.to_radians().max(flat_threshold_rad);
     for &[fa, fb] in mesh.quad_pairs() {
         if fa >= n || fb >= n || face_to_quad[fa].is_some() || face_to_quad[fb].is_some() {
             continue;

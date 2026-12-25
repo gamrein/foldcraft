@@ -60,6 +60,7 @@ pub struct FoldCraftApp {
     side_rule_draft: FlapSideRule,
     max_bend_draft: f64,
     min_width_draft: f64,
+    flat_angle_draft: f64,
     auto_align_draft: bool,
     auto_reunfold: bool,
     sidebar_tab: SidebarTab,
@@ -100,6 +101,7 @@ impl FoldCraftApp {
             side_rule_draft: cfg.flaps.side_rule,
             max_bend_draft: cfg.strip_max_bend_deg,
             min_width_draft: cfg.min_strip_width_mm,
+            flat_angle_draft: cfg.flat_angle_threshold_deg,
             auto_align_draft: cfg.auto_align_islands,
             auto_reunfold: false,
             sidebar_tab: SidebarTab::Unfold,
@@ -132,6 +134,7 @@ impl FoldCraftApp {
         self.side_rule_draft = cfg.flaps.side_rule;
         self.max_bend_draft = cfg.strip_max_bend_deg;
         self.min_width_draft = cfg.min_strip_width_mm;
+        self.flat_angle_draft = cfg.flat_angle_threshold_deg;
         self.auto_align_draft = cfg.auto_align_islands;
     }
 
@@ -141,6 +144,7 @@ impl FoldCraftApp {
             || self.side_rule_draft != doc_cfg.flaps.side_rule
             || (self.max_bend_draft - doc_cfg.strip_max_bend_deg).abs() > 1e-3
             || (self.min_width_draft - doc_cfg.min_strip_width_mm).abs() > 1e-3
+            || (self.flat_angle_draft - doc_cfg.flat_angle_threshold_deg).abs() > 1e-3
             || self.auto_align_draft != doc_cfg.auto_align_islands
     }
 
@@ -163,6 +167,13 @@ impl FoldCraftApp {
                 }
             }
             PendingTask::Unfold => {
+                if (self.flat_angle_draft - self.ctrl.document().config.flat_angle_threshold_deg)
+                    .abs()
+                    > 1e-3
+                {
+                    self.ctrl
+                        .set_flat_angle_threshold_deg(self.flat_angle_draft);
+                }
                 self.ctrl.apply_unfold_settings(
                     self.strategy_draft,
                     self.side_rule_draft,
@@ -1445,6 +1456,23 @@ impl FoldCraftApp {
                         )
                         .on_hover_text(
                             "Fügt schmalere parallele Streifen automatisch seitlich zusammen (0 mm = aus, Standard 8 mm)",
+                        );
+                    if resp.drag_stopped() || resp.lost_focus() {
+                        trigger_auto = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("Flach-Winkel");
+                    let resp = ui
+                        .add(
+                            egui::DragValue::new(&mut self.flat_angle_draft)
+                                .range(0.5..=40.0)
+                                .speed(0.5)
+                                .suffix("°")
+                                .max_decimals(1),
+                        )
+                        .on_hover_text(
+                            "Führt fast-ebene Dreiecke & leicht verwundene Quads unter diesem Knickwinkel als gemeinsame ebene Fläche / Quad zusammen (Standard 1°)",
                         );
                     if resp.drag_stopped() || resp.lost_focus() {
                         trigger_auto = true;

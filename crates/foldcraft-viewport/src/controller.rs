@@ -865,6 +865,23 @@ impl AppController {
         }
     }
 
+    /// Updates the coplanar / quad-merging dihedral threshold (in degrees) in the active config.
+    pub fn set_flat_angle_threshold_deg(&mut self, deg: f64) {
+        let clamped = deg.clamp(0.1, 45.0);
+        let mut cfg = self.engine.document().config;
+        cfg.flat_angle_threshold_deg = clamped;
+        match self.engine.execute(Command::UpdateConfig(cfg)) {
+            Ok(()) => {
+                self.clamp_selected_island();
+                self.needs_fit_2d = true;
+                self.status_message = format!("Flach-Winkel (Quads): {clamped:.1}°");
+            }
+            Err(err) => {
+                self.status_message = format!("Flach-Winkel fehlgeschlagen: {err}");
+            }
+        }
+    }
+
     /// One-click preset for productive papercraft: Strips + Auto-Align + One-Sided Top Flaps.
     pub fn apply_strip_one_side_preset(&mut self) {
         self.maybe_autosave_before_major_change();
