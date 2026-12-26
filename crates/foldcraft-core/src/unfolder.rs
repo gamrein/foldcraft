@@ -721,6 +721,19 @@ fn score_geometric_quad_edge(mesh: &Mesh, eid: usize, flat_threshold_rad: f64) -
     )
 }
 
+/// Returns a boolean mask over `mesh.edges()` marking internal quad diagonal edges
+/// (combining explicit imported quad pairs with FoldCraft's geometric quad recovery).
+pub fn quad_diagonal_edge_mask(mesh: &Mesh, flat_threshold_rad: f64) -> Vec<bool> {
+    let topo = build_quad_topology(mesh, &BTreeSet::new(), flat_threshold_rad);
+    let mut mask = vec![false; mesh.edges().len()];
+    for quad in &topo.quads {
+        if let Some(slot) = mask.get_mut(quad.diag_edge) {
+            *slot = true;
+        }
+    }
+    mask
+}
+
 /// Builds logical quad topology from explicit OBJ quad pairs first, then detects remaining quads
 /// geometrically (handling warped curved quads on organic meshes and pre-triangulated STL/OBJs).
 fn build_quad_topology(

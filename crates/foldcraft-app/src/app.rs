@@ -738,6 +738,10 @@ impl FoldCraftApp {
                     "3D Trennlinien (verbundene Kacheln)",
                 );
                 ui.checkbox(&mut self.ctrl.view_3d.show_wireframe, "3D Drahtgitter");
+                ui.checkbox(
+                    &mut self.ctrl.view_3d.show_quad_diagonals,
+                    "3D Quad-Diagonalen",
+                );
                 ui.checkbox(&mut self.ctrl.view_3d.highlight_cut_seams, "3D Schnittkanten");
                 ui.checkbox(&mut self.ctrl.view_2d.show_page_grid, "2D Seitenraster");
                 ui.checkbox(&mut self.ctrl.view_2d.show_flaps, "Klebelaschen anzeigen");
@@ -1637,6 +1641,10 @@ impl FoldCraftApp {
                 "Schnittkanten hervorheben",
             );
             ui.checkbox(&mut self.ctrl.view_3d.show_wireframe, "Drahtgitter");
+            ui.checkbox(&mut self.ctrl.view_3d.show_quad_diagonals, "Quad-Diagonalen")
+                .on_hover_text(
+                    "Interne Teilungsdiagonalen (Slices) in Quads ein-/ausblenden. Schnittkanten und Hover bleiben immer sichtbar.",
+                );
             ui.checkbox(&mut self.ctrl.view_3d.show_ground_grid, "Bodenraster");
             ui.checkbox(&mut self.ctrl.view_3d.backface_culling, "Backface Culling");
         });

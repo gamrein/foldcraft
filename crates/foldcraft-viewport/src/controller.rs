@@ -23,7 +23,7 @@ use crate::persistence::{
 use crate::{
     AssemblyAnimState, InteractionState, IslandAlignMode, OrbitCamera3D, PaperPreset, Rect2,
     Scene2D, Scene3D, SheetCamera2D, ToolMode, UiTheme, View2DOptions, View3DOptions,
-    build_scene_2d_full, build_scene_3d_assembly, build_scene_3d_cached,
+    build_scene_2d_full, build_scene_3d_assembly, build_scene_3d_cached_with_quads,
     compute_split_face_vertices, pick_2d_cut_edges_in_rect, pick_2d_edge,
     pick_2d_face_and_island, pick_2d_flap, pick_2d_islands_in_rect, pick_2d_rotation_handle,
     pick_3d_edge, pick_3d_face, sheet_pages_bbox,
@@ -121,6 +121,7 @@ pub struct AppController {
     island_marquee_start_px: Option<Vec2>,
     knife_start_px: Option<Vec2>,
     split_verts_cache: Option<(SplitCacheKey, Vec<[foldcraft_math::Vec3; 3]>)>,
+    quad_diag_cache: Option<((u64, u64, usize), Vec<bool>)>,
 }
 
 impl Default for AppController {
@@ -162,6 +163,7 @@ impl Default for AppController {
             island_marquee_start_px: None,
             knife_start_px: None,
             split_verts_cache: None,
+            quad_diag_cache: None,
         };
         ctrl.load_sample(SampleModel::Icosahedron);
         ctrl
@@ -2586,6 +2588,24 @@ impl AppController {
         self.status_message = format!("Komponente „{name}“ ausgewählt ({} Insel(n))", matched.len());
     }
 
+    fn ensure_quad_diag_cache(&mut self) {
+        let doc = self.engine.document();
+        if let Some(mesh) = doc.mesh.as_deref() {
+            let flat_rad = doc.config.flat_angle_threshold_deg.to_radians();
+            let key = (self.mesh_generation, flat_rad.to_bits(), mesh.edges().len());
+            let needs_rebuild = self
+                .quad_diag_cache
+                .as_ref()
+                .is_none_or(|(cached_key, _)| *cached_key != key);
+            if needs_rebuild {
+                let mask = foldcraft_core::quad_diagonal_edge_mask(mesh, flat_rad);
+                self.quad_diag_cache = Some((key, mask));
+            }
+        } else {
+            self.quad_diag_cache = None;
+        }
+    }
+
     /// Builds the 3D scene using cached seam-gap split vertices (or the interactive assembly
     /// step guide with fly-in animation when `assembly_anim.active` is `true`).
     pub fn build_scene_3d_for_viewport(&mut self, vp_3d: Rect2) -> Scene3D {
@@ -2651,15 +2671,27 @@ impl AppController {
             self.split_verts_cache = None;
         }
 
+        if !self.view_3d.show_quad_diagonals {
+            self.ensure_quad_diag_cache();
+        }
+
         let cached_slice = self
             .split_verts_cache
             .as_ref()
             .map(|(_, verts)| verts.as_slice());
+        let cached_quad_slice = if self.view_3d.show_quad_diagonals {
+            None
+        } else {
+            self.quad_diag_cache
+                .as_ref()
+                .map(|(_, mask)| mask.as_slice())
+        };
         let doc = self.engine.document();
-        let mut scene = build_scene_3d_cached(
+        let mut scene = build_scene_3d_cached_with_quads(
             doc.mesh.as_deref(),
             doc.pattern.as_ref(),
             cached_slice,
+            cached_quad_slice,
             &self.camera_3d,
             vp_3d,
             &self.view_3d,

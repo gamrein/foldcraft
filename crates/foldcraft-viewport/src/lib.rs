@@ -33,8 +33,8 @@ pub use render2d::{
     sheet_pages_bbox,
 };
 pub use render3d::{
-    Scene3D, View3DOptions, build_scene_3d, build_scene_3d_cached, build_scene_3d_interactive,
-    compute_split_face_vertices,
+    Scene3D, View3DOptions, build_scene_3d, build_scene_3d_cached,
+    build_scene_3d_cached_with_quads, build_scene_3d_interactive, compute_split_face_vertices,
 };
 pub use style::{
     Color, DrawCircle, DrawLabel, DrawLine, DrawRect, DrawTriangle, InteractionState,

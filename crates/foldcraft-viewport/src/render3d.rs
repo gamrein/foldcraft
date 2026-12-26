@@ -16,6 +16,9 @@ pub struct View3DOptions {
     pub show_shaded: bool,
     pub show_textures: bool,
     pub show_wireframe: bool,
+    /// Shows internal diagonal split edges inside quads (explicit OBJ quads or recovered quads).
+    /// When `false` (default), joined quad diagonals stay hidden unless hovered or cut.
+    pub show_quad_diagonals: bool,
     pub highlight_cut_seams: bool,
     /// Shows visible divider / fold lines between connected (joined) tiles.
     /// When `false` (default), joined tiles have no divider line except when hovered.
@@ -40,6 +43,7 @@ impl Default for View3DOptions {
             show_shaded: true,
             show_textures: true,
             show_wireframe: false,
+            show_quad_diagonals: false,
             highlight_cut_seams: true,
             show_fold_colors: false,
             show_ground_grid: true,
@@ -105,6 +109,31 @@ pub fn build_scene_3d_cached(
     options: &View3DOptions,
     interaction: &InteractionState,
 ) -> Scene3D {
+    build_scene_3d_cached_with_quads(
+        mesh,
+        pattern,
+        cached_split_verts,
+        None,
+        camera,
+        viewport,
+        options,
+        interaction,
+    )
+}
+
+/// Same as `build_scene_3d_cached`, plus an optional precomputed boolean mask marking internal
+/// quad diagonal edges (`quad_diagonal_edge_mask`) so hiding quad slices during orbit is O(1).
+#[allow(clippy::too_many_arguments)]
+pub fn build_scene_3d_cached_with_quads(
+    mesh: Option<&Mesh>,
+    pattern: Option<&UnfoldedPattern>,
+    cached_split_verts: Option<&[[Vec3; 3]]>,
+    cached_quad_diags: Option<&[bool]>,
+    camera: &OrbitCamera3D,
+    viewport: Rect2,
+    options: &View3DOptions,
+    interaction: &InteractionState,
+) -> Scene3D {
     let mut scene = Scene3D::default();
 
     if options.show_ground_grid {
@@ -125,6 +154,7 @@ pub fn build_scene_3d_cached(
             mesh,
             pattern,
             cached_split_verts,
+            cached_quad_diags,
             camera,
             viewport,
             *options,
@@ -337,6 +367,7 @@ fn project_mesh(
     mesh: &Mesh,
     pattern: Option<&UnfoldedPattern>,
     cached_split_verts: Option<&[[Vec3; 3]]>,
+    cached_quad_diags: Option<&[bool]>,
     camera: &OrbitCamera3D,
     viewport: Rect2,
     options: View3DOptions,
@@ -540,6 +571,7 @@ fn project_mesh(
         &projected,
         &face_visible,
         &selected_face_mask,
+        cached_quad_diags,
         options,
         interaction,
         if enable_edge_occlusion {
@@ -558,6 +590,7 @@ fn project_mesh_edges(
     projected: &ProjectedMeshVerts,
     face_visible: &[bool],
     selected_face_mask: &[bool],
+    cached_quad_diags: Option<&[bool]>,
     options: View3DOptions,
     interaction: &InteractionState,
     occluder_grid: Option<&ScreenTriGrid>,
@@ -572,6 +605,20 @@ fn project_mesh_edges(
             }
         }
     }
+    let owned_quad_diags: Option<Vec<bool>> = if options.show_quad_diagonals
+        || cached_quad_diags.is_some_and(|m| m.len() == mesh.edges().len())
+    {
+        None
+    } else {
+        Some(mesh.explicit_quad_diagonal_mask())
+    };
+    let quad_diags: Option<&[bool]> = if options.show_quad_diagonals {
+        None
+    } else {
+        cached_quad_diags
+            .filter(|m| m.len() == mesh.edges().len())
+            .or(owned_quad_diags.as_deref())
+    };
 
     for edge in mesh.edges() {
         let vis_a = face_visible[edge.face_a];
@@ -584,6 +631,8 @@ fn project_mesh_edges(
 
         let is_cut = is_cut_vec[edge.id];
         let is_open_cut = is_cut || edge.is_boundary();
+        let is_hidden_quad_diag =
+            !is_open_cut && quad_diags.is_some_and(|m| m.get(edge.id).copied().unwrap_or(false));
         let sel_a = selected_face_mask[edge.face_a];
         let sel_b = edge.face_b.is_some_and(|fb| selected_face_mask[fb]);
         let is_selected_border = is_open_cut && (sel_a || sel_b);
@@ -620,6 +669,10 @@ fn project_mesh_edges(
                     style: LineStyle::Solid,
                 });
             }
+            continue;
+        }
+
+        if is_hidden_quad_diag {
             continue;
         }
 
@@ -1983,6 +2036,7 @@ mod tests {
 
         let opaque_opts = View3DOptions {
             show_wireframe: true,
+            show_quad_diagonals: true,
             opacity: 1.0,
             ..View3DOptions::default()
         };
@@ -2015,11 +2069,68 @@ mod tests {
         // At 50% transparency (X-Ray mode), rear edges become visible too (all 10 edges drawn).
         let xray_opts = View3DOptions {
             show_wireframe: true,
+            show_quad_diagonals: true,
             opacity: 0.5,
             ..View3DOptions::default()
         };
         let xray_scene = build_scene_3d(Some(&mesh), None, &camera, vp, &xray_opts);
         assert_eq!(xray_scene.edge_lines.len(), 10);
+    }
+
+    #[test]
+    fn quad_diagonals_can_be_toggled_in_3d_view() {
+        let vertices = vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::new(10.0, 10.0, 0.0),
+            Vec3::new(0.0, 10.0, 0.0),
+        ];
+        let faces = vec![[0, 1, 2], [0, 2, 3]];
+        let mesh = Mesh::from_indexed_with_materials_and_quads(
+            vertices,
+            faces,
+            Vec::new(),
+            &[None, None],
+            &[None, None],
+            &[[0, 1]],
+        )
+        .expect("valid quad mesh");
+
+        let mut cam = OrbitCamera3D::default();
+        cam.fit_bbox(mesh.bbox());
+        let vp = Rect2::new(0.0, 0.0, 600.0, 600.0);
+
+        // Default (show_quad_diagonals = false): only the 4 outer quad edges are drawn.
+        let hidden_opts = View3DOptions {
+            show_wireframe: true,
+            ..View3DOptions::default()
+        };
+        assert!(!hidden_opts.show_quad_diagonals);
+        let scene_hidden = build_scene_3d(Some(&mesh), None, &cam, vp, &hidden_opts);
+        assert_eq!(scene_hidden.edge_lines.len(), 4);
+
+        // Enabled: all 5 edges (4 outer + 1 diagonal) are drawn.
+        let shown_opts = View3DOptions {
+            show_quad_diagonals: true,
+            ..hidden_opts
+        };
+        let scene_shown = build_scene_3d(Some(&mesh), None, &cam, vp, &shown_opts);
+        assert_eq!(scene_shown.edge_lines.len(), 5);
+
+        // Hovering the hidden diagonal still highlights it so users can cut it manually.
+        let diag_eid = mesh
+            .edges()
+            .iter()
+            .find(|e| e.face_b.is_some())
+            .expect("diagonal edge")
+            .id;
+        let interaction = InteractionState {
+            hovered_edge: Some(diag_eid),
+            ..InteractionState::default()
+        };
+        let scene_hover =
+            build_scene_3d_interactive(Some(&mesh), None, &cam, vp, &hidden_opts, &interaction);
+        assert_eq!(scene_hover.highlight_lines.len(), 1);
     }
 
     #[test]

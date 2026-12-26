@@ -356,6 +356,22 @@ impl Mesh {
         &self.quad_pairs
     }
 
+    /// Returns a boolean mask over `self.edges()` marking internal diagonal edges
+    /// created by fan-triangulating explicit quad faces (e.g. from OBJ import).
+    pub fn explicit_quad_diagonal_mask(&self) -> Vec<bool> {
+        let mut mask = vec![false; self.edges.len()];
+        for &[fa, fb] in &self.quad_pairs {
+            if let Some(fedges) = self.face_edges.get(fa)
+                && let Some(&eid) = fedges
+                    .iter()
+                    .find(|&&eid| self.edges[eid].other_face(fa) == Some(fb))
+            {
+                mask[eid] = true;
+            }
+        }
+        mask
+    }
+
     pub fn bbox(&self) -> BBox3 {
         self.bbox
     }

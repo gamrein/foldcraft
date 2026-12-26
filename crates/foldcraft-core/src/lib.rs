@@ -31,6 +31,6 @@ pub use mesh::{FoldKind, Mesh, MeshEdge, MeshStats};
 pub use unfolder::{
     IslandEdge, PatternEdgeKind, SavedIslandData, UnfoldConfig, UnfoldStrategy, UnfoldedFace,
     UnfoldedIsland, UnfoldedPattern, apply_local_cut_edge, apply_local_join_edge, find_edge_loop,
-    pack_islands_shelf, rebuild_pattern_from_saved_islands, unfold_mesh, unfold_mesh_full,
-    unfold_mesh_with_preferences,
+    pack_islands_shelf, quad_diagonal_edge_mask, rebuild_pattern_from_saved_islands, unfold_mesh,
+    unfold_mesh_full, unfold_mesh_with_preferences,
 };
