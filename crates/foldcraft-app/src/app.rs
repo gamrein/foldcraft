@@ -5,15 +5,18 @@
 //! 2D selection action bar).
 
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Key, Modifiers, PointerButton, Sense, Vec2 as EguiVec2};
 use foldcraft_core::{
-    FlapConfig, FlapSideRule, FlapStyle, IslandFlapAction, MultiFlapAction, ScaleAxis,
-    UnfoldStrategy,
+    Command, CommandEngine, FlapConfig, FlapSideRule, FlapStyle, IslandFlapAction, MultiFlapAction,
+    ScaleAxis, UnfoldStrategy,
 };
 use foldcraft_math::Vec2;
 use foldcraft_viewport::{
-    AppController, IslandAlignMode, PaperPreset, Rect2, SampleModel, ToolMode, UiTheme, palette,
+    AppController, IslandAlignMode, PaperPreset, Rect2, SampleModel, ToolMode, UiTheme,
+    UnfoldPreset, palette,
 };
 
 use crate::icons::{Icon, icon_accent_button, icon_button, icon_selectable, icon_tab, paint_hover_pill};
@@ -28,11 +31,13 @@ enum SidebarTab {
     PrintInfo,
 }
 
-/// Deferred long-running operation so egui paints a visible spinner before blocking CPU work.
+/// Deferred long-running operation so egui paints a visible spinner + hourglass cursor.
 #[derive(Debug, Clone)]
 enum PendingTask {
     OpenFile(std::path::PathBuf),
     Unfold,
+    Scale { axis: ScaleAxis, target_mm: f64 },
+    StripOneSidePreset,
     ExportPdf(std::path::PathBuf),
     ExportGuidePdf(std::path::PathBuf),
 }
@@ -42,10 +47,25 @@ impl PendingTask {
         match self {
             Self::OpenFile(_) => "Lade 3D-Modell / Projekt…",
             Self::Unfold => "Wickle Modell ab…",
+            Self::Scale { .. } => "Skaliere Modell…",
+            Self::StripOneSidePreset => "Wende Streifen-Preset an…",
             Self::ExportPdf(_) => "Exportiere Schnittbogen-PDF…",
             Self::ExportGuidePdf(_) => "Erstelle Bauanleitungs-PDF…",
         }
     }
+
+    fn runs_in_background(&self) -> bool {
+        matches!(
+            self,
+            Self::Unfold | Self::Scale { .. } | Self::StripOneSidePreset
+        )
+    }
+}
+
+struct BackgroundJob {
+    label: String,
+    started_at: Instant,
+    rx: Receiver<(CommandEngine, String)>,
 }
 
 /// Root desktop application implementing `eframe::App`.
@@ -64,6 +84,8 @@ pub struct FoldCraftApp {
     small_island_cells_draft: usize,
     flat_angle_draft: f64,
     auto_align_draft: bool,
+    preset_name_input: String,
+    selected_preset_name: Option<String>,
     auto_reunfold: bool,
     sidebar_tab: SidebarTab,
     show_inspector: bool,
@@ -80,7 +102,8 @@ pub struct FoldCraftApp {
     last_margin_warn_count: usize,
     pdf_page_range_input: String,
     pending_task: Option<PendingTask>,
-    pending_task_drawn: bool,
+    pending_task_frames: u8,
+    background_job: Option<BackgroundJob>,
 }
 
 impl FoldCraftApp {
@@ -107,6 +130,8 @@ impl FoldCraftApp {
             small_island_cells_draft: cfg.small_island_max_cells,
             flat_angle_draft: cfg.flat_angle_threshold_deg,
             auto_align_draft: cfg.auto_align_islands,
+            preset_name_input: String::new(),
+            selected_preset_name: None,
             auto_reunfold: false,
             sidebar_tab: SidebarTab::Unfold,
             show_inspector: true,
@@ -123,7 +148,38 @@ impl FoldCraftApp {
             last_margin_warn_count: 0,
             pdf_page_range_input: String::new(),
             pending_task: None,
-            pending_task_drawn: false,
+            pending_task_frames: 0,
+            background_job: None,
+        }
+    }
+
+    fn draft_as_preset(&self, name: &str) -> UnfoldPreset {
+        UnfoldPreset {
+            name: name.to_string(),
+            builtin: false,
+            strategy: self.strategy_draft,
+            side_rule: self.side_rule_draft,
+            max_bend_deg: self.max_bend_draft,
+            min_strip_width_mm: self.min_width_draft,
+            small_island_max_mm: self.small_island_mm_draft,
+            small_island_max_cells: self.small_island_cells_draft,
+            flat_angle_threshold_deg: self.flat_angle_draft,
+            auto_align_islands: self.auto_align_draft,
+        }
+    }
+
+    fn load_preset_into_draft(&mut self, preset: &UnfoldPreset) {
+        self.strategy_draft = preset.strategy;
+        self.side_rule_draft = preset.side_rule;
+        self.max_bend_draft = preset.max_bend_deg;
+        self.min_width_draft = preset.min_strip_width_mm;
+        self.small_island_mm_draft = preset.small_island_max_mm;
+        self.small_island_cells_draft = preset.small_island_max_cells;
+        self.flat_angle_draft = preset.flat_angle_threshold_deg;
+        self.auto_align_draft = preset.auto_align_islands;
+        self.selected_preset_name = Some(preset.name.clone());
+        if !preset.builtin {
+            self.preset_name_input = preset.name.clone();
         }
     }
 
@@ -156,9 +212,102 @@ impl FoldCraftApp {
             || self.auto_align_draft != doc_cfg.auto_align_islands
     }
 
+    fn is_busy(&self) -> bool {
+        self.pending_task.is_some() || self.background_job.is_some()
+    }
+
     fn queue_task(&mut self, task: PendingTask) {
-        self.pending_task = Some(task);
-        self.pending_task_drawn = false;
+        if self.background_job.is_some() {
+            return;
+        }
+        if task.runs_in_background() {
+            self.start_background_task(task);
+        } else {
+            self.pending_task = Some(task);
+            self.pending_task_frames = 0;
+        }
+    }
+
+    fn start_background_task(&mut self, task: PendingTask) {
+        self.ctrl.prepare_background_command();
+        let mut bg_engine = self.ctrl.engine.clone();
+        let label = task.label().to_string();
+        let (tx, rx) = mpsc::channel();
+
+        let (strategy, side_rule, max_bend, min_w, small_mm, small_cells, flat_deg, auto_align) = (
+            self.strategy_draft,
+            self.side_rule_draft,
+            self.max_bend_draft,
+            self.min_width_draft,
+            self.small_island_mm_draft,
+            self.small_island_cells_draft,
+            self.flat_angle_draft,
+            self.auto_align_draft,
+        );
+
+        std::thread::spawn(move || {
+            let status = match task {
+                PendingTask::Unfold => {
+                    let mut cfg = bg_engine.document().config;
+                    cfg.strategy = strategy;
+                    cfg.flaps.side_rule = side_rule;
+                    cfg.strip_max_bend_deg = max_bend.clamp(0.0, 180.0);
+                    cfg.min_strip_width_mm = min_w.clamp(0.0, 100.0);
+                    cfg.small_island_max_mm = small_mm.clamp(0.0, 200.0);
+                    cfg.small_island_max_cells = small_cells.min(128);
+                    cfg.flat_angle_threshold_deg = flat_deg.clamp(0.1, 45.0);
+                    cfg.auto_align_islands = auto_align;
+                    match bg_engine.execute(Command::UpdateConfig(cfg)) {
+                        Ok(()) => {
+                            let (islands, flaps) =
+                                bg_engine.document().pattern.as_ref().map_or((0, 0), |p| {
+                                    (p.islands.len(), p.total_flap_count())
+                                });
+                            format!(
+                                "Neu abgewickelt ({}): {islands} Insel(n), {flaps} Lasche(n)",
+                                strategy.label()
+                            )
+                        }
+                        Err(err) => format!("Abwicklungs-Fehler: {err}"),
+                    }
+                }
+                PendingTask::Scale { axis, target_mm } => {
+                    match bg_engine.execute(Command::SetTargetDimension { axis, target_mm }) {
+                        Ok(()) => format!("{} auf {target_mm:.1} mm skaliert", axis.label()),
+                        Err(err) => format!("Maßstab-Fehler: {err}"),
+                    }
+                }
+                PendingTask::StripOneSidePreset => {
+                    let mut cfg = bg_engine.document().config;
+                    cfg.strategy = UnfoldStrategy::Strips;
+                    cfg.auto_align_islands = true;
+                    cfg.flaps.enabled = true;
+                    cfg.flaps.side_rule = FlapSideRule::OneSideTop;
+                    match bg_engine.execute(Command::UpdateConfig(cfg)) {
+                        Ok(()) => {
+                            let (islands, flaps) =
+                                bg_engine.document().pattern.as_ref().map_or((0, 0), |p| {
+                                    (p.islands.len(), p.total_flap_count())
+                                });
+                            format!(
+                                "Streifen + Einseitige Laschen (Oben): {islands} Streifen, {flaps} Laschen"
+                            )
+                        }
+                        Err(err) => format!("Preset-Fehler: {err}"),
+                    }
+                }
+                PendingTask::OpenFile(_)
+                | PendingTask::ExportPdf(_)
+                | PendingTask::ExportGuidePdf(_) => String::new(),
+            };
+            let _ = tx.send((bg_engine, status));
+        });
+
+        self.background_job = Some(BackgroundJob {
+            label,
+            started_at: Instant::now(),
+            rx,
+        });
     }
 
     fn apply_pending_unfold(&mut self) {
@@ -174,25 +323,6 @@ impl FoldCraftApp {
                     self.sync_draft_from_document();
                 }
             }
-            PendingTask::Unfold => {
-                if (self.flat_angle_draft - self.ctrl.document().config.flat_angle_threshold_deg)
-                    .abs()
-                    > 1e-3
-                {
-                    self.ctrl
-                        .set_flat_angle_threshold_deg(self.flat_angle_draft);
-                }
-                self.ctrl.apply_unfold_settings(
-                    self.strategy_draft,
-                    self.side_rule_draft,
-                    self.max_bend_draft,
-                    self.min_width_draft,
-                    self.small_island_mm_draft,
-                    self.small_island_cells_draft,
-                    self.auto_align_draft,
-                );
-                self.sync_draft_from_document();
-            }
             PendingTask::ExportPdf(path) => {
                 if let Err(err) = self.ctrl.export_pdf_file(&path) {
                     self.ctrl.status_message = err;
@@ -203,6 +333,7 @@ impl FoldCraftApp {
                     self.ctrl.status_message = err;
                 }
             }
+            PendingTask::Unfold | PendingTask::Scale { .. } | PendingTask::StripOneSidePreset => {}
         }
     }
 
@@ -2984,45 +3115,98 @@ impl eframe::App for FoldCraftApp {
         self.ui_shortcuts_window(&ctx);
         self.ui_confirm_close_window(&ctx);
 
-        if let Some(task_label) = self.pending_task.as_ref().map(PendingTask::label) {
-            if self.pending_task_drawn {
-                self.pending_task_drawn = false;
+        // 1. Poll any running background worker thread (keeps spinner rotating smoothly at 60 FPS!).
+        let mut finished_job: Option<(CommandEngine, String)> = None;
+        if let Some(job) = self.background_job.as_ref() {
+            match job.rx.try_recv() {
+                Ok(res) => finished_job = Some(res),
+                Err(TryRecvError::Disconnected) => {
+                    self.background_job = None;
+                    self.ctrl.status_message = "Hintergrundaufgabe abgebrochen.".to_string();
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some((new_engine, status_msg)) = finished_job {
+            self.background_job = None;
+            self.ctrl.finish_background_command(new_engine, status_msg);
+            self.sync_draft_from_document();
+            self.sync_gpu_textures(&ctx);
+            ctx.request_repaint();
+        }
+
+        // 2. Execute deferred synchronous tasks (OpenFile / PDF exports) after 2 painted frames
+        //    so Windows GPU swapchains reliably display the spinner + hourglass before blocking.
+        let mut overlay_text: Option<String> = self.background_job.as_ref().map(|job| {
+            let secs = job.started_at.elapsed().as_secs_f32();
+            if secs >= 0.4 {
+                format!("{} ({secs:.1} s)", job.label)
+            } else {
+                job.label.clone()
+            }
+        });
+
+        if overlay_text.is_none()
+            && let Some(task_label) = self.pending_task.as_ref().map(PendingTask::label)
+        {
+            if self.pending_task_frames >= 2 {
+                self.pending_task_frames = 0;
                 if let Some(task) = self.pending_task.take() {
                     self.run_pending_task(task);
                     self.sync_gpu_textures(&ctx);
                 }
                 ctx.request_repaint();
             } else {
-                self.pending_task_drawn = true;
-                let bg = if self.ctrl.theme == UiTheme::Dark {
-                    Color32::from_rgba_unmultiplied(18, 22, 28, 238)
-                } else {
-                    Color32::from_rgba_unmultiplied(248, 250, 252, 242)
-                };
-                let border = if self.ctrl.theme == UiTheme::Dark {
-                    Color32::from_rgb(66, 82, 102)
-                } else {
-                    Color32::from_rgb(190, 202, 218)
-                };
-                egui::Area::new(egui::Id::unique("busy_progress_overlay"))
-                    .order(egui::Order::Tooltip)
-                    .anchor(egui::Align2::CENTER_CENTER, EguiVec2::ZERO)
-                    .show(&ctx, |ui| {
-                        egui::Frame::NONE
-                            .fill(bg)
-                            .stroke(egui::Stroke::new(1.0, border))
-                            .corner_radius(egui::CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(20, 14))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.add(egui::Spinner::new().size(20.0));
-                                    ui.add_space(6.0);
-                                    ui.strong(task_label);
-                                });
-                            });
-                    });
-                ctx.request_repaint();
+                self.pending_task_frames += 1;
+                overlay_text = Some(task_label.to_string());
             }
+        }
+
+        if let Some(label) = overlay_text {
+            ctx.set_cursor_icon(egui::CursorIcon::Wait);
+            let screen_rect = ctx.content_rect();
+            let scrim = if self.ctrl.theme == UiTheme::Dark {
+                Color32::from_rgba_unmultiplied(8, 12, 18, 115)
+            } else {
+                Color32::from_rgba_unmultiplied(235, 240, 248, 130)
+            };
+            egui::Area::new(egui::Id::unique("busy_progress_backdrop"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen_rect.min)
+                .show(&ctx, |ui| {
+                    let (_id, resp) =
+                        ui.allocate_exact_size(screen_rect.size(), Sense::click_and_drag());
+                    ui.painter().rect_filled(resp.rect, 0.0, scrim);
+                });
+
+            let bg = if self.ctrl.theme == UiTheme::Dark {
+                Color32::from_rgba_unmultiplied(20, 25, 33, 248)
+            } else {
+                Color32::from_rgba_unmultiplied(250, 252, 255, 250)
+            };
+            let border = if self.ctrl.theme == UiTheme::Dark {
+                Color32::from_rgb(78, 98, 124)
+            } else {
+                Color32::from_rgb(175, 190, 210)
+            };
+            egui::Area::new(egui::Id::unique("busy_progress_overlay"))
+                .order(egui::Order::Tooltip)
+                .anchor(egui::Align2::CENTER_CENTER, EguiVec2::ZERO)
+                .show(&ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(bg)
+                        .stroke(egui::Stroke::new(1.5, border))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(24, 16))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new().size(24.0));
+                                ui.add_space(8.0);
+                                ui.strong(label);
+                            });
+                        });
+                });
+            ctx.request_repaint_after(Duration::from_millis(33));
         }
 
         egui::Panel::top("top_bar").show(ui, |ui| {

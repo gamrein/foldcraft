@@ -50,6 +50,11 @@ pub(crate) fn default_autosave_path() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(|dir| dir.join("autosave.foldcraft")))
 }
 
+pub(crate) fn default_unfold_presets_path() -> Option<PathBuf> {
+    default_recent_files_store_path()
+        .and_then(|p| p.parent().map(|dir| dir.join("unfold_presets.txt")))
+}
+
 pub(crate) fn load_recent_files_from_path(path: &Path) -> Vec<PathBuf> {
     let Ok(content) = fs::read_to_string(path) else {
         return Vec::new();

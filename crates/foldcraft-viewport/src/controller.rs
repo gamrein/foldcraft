@@ -18,7 +18,12 @@ use foldcraft_math::{Transform2D, Vec2};
 
 use crate::persistence::{
     MAX_RECENT_FILES, default_autosave_path, default_recent_files_store_path,
-    load_recent_files_from_path, normalize_recent_path, save_recent_files_to_path,
+    default_unfold_presets_path, load_recent_files_from_path, normalize_recent_path,
+    save_recent_files_to_path,
+};
+use crate::presets::{
+    UnfoldPreset, builtin_unfold_presets, load_custom_presets_from_path, sanitize_preset_name,
+    save_custom_presets_to_path,
 };
 use crate::{
     AssemblyAnimState, InteractionState, IslandAlignMode, OrbitCamera3D, PaperPreset, Rect2,
@@ -113,6 +118,9 @@ pub struct AppController {
     /// Recently saved or opened files (most recent first, persisted across sessions).
     recent_files: Vec<PathBuf>,
     recent_store_path: Option<PathBuf>,
+    /// User-saved unfolding presets persisted beside `recent_files.txt`.
+    custom_presets: Vec<UnfoldPreset>,
+    presets_store_path: Option<PathBuf>,
     /// Backup `.foldcraft` path automatically written before destructive/major operations.
     autosave_path: Option<PathBuf>,
     needs_fit_2d: bool,
@@ -127,10 +135,14 @@ pub struct AppController {
 impl Default for AppController {
     fn default() -> Self {
         let store_path = default_recent_files_store_path();
+        let presets_store_path = default_unfold_presets_path();
         let autosave_path = default_autosave_path();
         let recent_files = store_path
             .as_deref()
             .map_or_default(load_recent_files_from_path);
+        let custom_presets = presets_store_path
+            .as_deref()
+            .map_or_default(load_custom_presets_from_path);
         let mut ctrl = Self {
             engine: CommandEngine::default(),
             camera_3d: OrbitCamera3D::default(),
@@ -156,6 +168,8 @@ impl Default for AppController {
                 .map(Path::to_path_buf),
             recent_files,
             recent_store_path: store_path,
+            custom_presets,
+            presets_store_path,
             autosave_path,
             needs_fit_2d: true,
             active_drag: None,
@@ -952,6 +966,75 @@ impl AppController {
                 self.status_message = format!("Preset-Fehler: {err}");
             }
         }
+    }
+
+    /// Returns all built-in unfolding presets followed by user-saved custom presets.
+    pub fn unfold_presets(&self) -> Vec<UnfoldPreset> {
+        let mut out = builtin_unfold_presets();
+        out.extend(self.custom_presets.iter().cloned());
+        out
+    }
+
+    /// Saves or overwrites a user-defined unfolding preset on disk (rejecting built-in names).
+    pub fn save_custom_unfold_preset(&mut self, mut preset: UnfoldPreset) -> Result<(), String> {
+        let clean_name = sanitize_preset_name(&preset.name);
+        if clean_name.is_empty() {
+            return Err("Bitte einen Namen für das Preset eingeben.".to_string());
+        }
+        if builtin_unfold_presets()
+            .iter()
+            .any(|b| b.name.eq_ignore_ascii_case(&clean_name))
+        {
+            return Err(format!(
+                "„{clean_name}“ ist ein vorgefertigtes Preset – bitte einen anderen Namen wählen."
+            ));
+        }
+        preset.name.clone_from(&clean_name);
+        preset.builtin = false;
+        if let Some(existing) = self
+            .custom_presets
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&clean_name))
+        {
+            *existing = preset;
+        } else {
+            self.custom_presets.push(preset);
+        }
+        if let Some(path) = self.presets_store_path.as_deref() {
+            save_custom_presets_to_path(path, &self.custom_presets)
+                .map_err(|e| format!("Preset konnte nicht gespeichert werden: {e}"))?;
+        }
+        self.status_message = format!("Preset „{clean_name}“ gespeichert");
+        Ok(())
+    }
+
+    /// Deletes a user-defined unfolding preset by name. Returns `true` if one was removed.
+    pub fn delete_custom_unfold_preset(&mut self, name: &str) -> bool {
+        let before = self.custom_presets.len();
+        self.custom_presets
+            .retain(|p| !p.name.eq_ignore_ascii_case(name));
+        if self.custom_presets.len() == before {
+            return false;
+        }
+        if let Some(path) = self.presets_store_path.as_deref() {
+            let _ = save_custom_presets_to_path(path, &self.custom_presets);
+        }
+        self.status_message = format!("Preset „{name}“ gelöscht");
+        true
+    }
+
+    /// Prepares controller state before spawning a background engine command (autosave + cancel drag).
+    pub fn prepare_background_command(&mut self) {
+        self.maybe_autosave_before_major_change();
+        self.cancel_island_drag();
+    }
+
+    /// Commits a finished background `CommandEngine` snapshot while preserving undo/redo history.
+    pub fn finish_background_command(&mut self, new_engine: CommandEngine, status_message: String) {
+        self.engine = new_engine;
+        self.clamp_selected_island();
+        self.needs_fit_2d = true;
+        self.status_message = status_message;
     }
 
     /// Updates the automatic one-sided glue flap rule in place.

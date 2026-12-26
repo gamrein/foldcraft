@@ -12,6 +12,7 @@ mod camera3d;
 mod controller;
 mod persistence;
 mod picking;
+mod presets;
 mod preview;
 mod render2d;
 mod render3d;
@@ -21,6 +22,7 @@ pub use assembly_anim::{AssemblyAnimState, build_scene_3d_assembly, ease_in_out_
 pub use camera2d::SheetCamera2D;
 pub use camera3d::{OrbitCamera3D, ProjectedPoint};
 pub use controller::{AppController, SampleModel};
+pub use presets::{UnfoldPreset, builtin_unfold_presets, sanitize_preset_name};
 pub use picking::{
     ROTATE_HANDLE_RADIUS_PX, ROTATE_HANDLE_STEM_PX, island_rotation_handle_screen_pos,
     pick_2d_cut_edges_in_rect, pick_2d_edge, pick_2d_face_and_island, pick_2d_flap,
