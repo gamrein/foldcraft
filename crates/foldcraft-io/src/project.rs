@@ -33,7 +33,7 @@ pub fn serialize_project(doc: &Document) -> String {
     let c = doc.config;
     let _ = writeln!(
         out,
-        "CONFIG {:.9} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {} {} {:.3} {:.3}",
+        "CONFIG {:.9} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {} {} {:.3} {:.3} {:.3} {}",
         c.scale,
         c.flat_angle_threshold_deg,
         c.island_spacing_mm,
@@ -44,7 +44,9 @@ pub fn serialize_project(doc: &Document) -> String {
         c.strategy.as_str(),
         u8::from(c.auto_align_islands),
         c.strip_max_bend_deg,
-        c.min_strip_width_mm
+        c.min_strip_width_mm,
+        c.small_island_max_mm,
+        c.small_island_max_cells
     );
 
     let f = c.flaps;
@@ -276,6 +278,16 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
                     && let Ok(min_w) = min_w_tok.parse::<f64>()
                 {
                     config.min_strip_width_mm = min_w.clamp(0.0, 100.0);
+                }
+                if let Some(small_mm_tok) = parts.next()
+                    && let Ok(small_mm) = small_mm_tok.parse::<f64>()
+                {
+                    config.small_island_max_mm = small_mm.clamp(0.0, 200.0);
+                }
+                if let Some(small_cells_tok) = parts.next()
+                    && let Ok(small_cells) = small_cells_tok.parse::<usize>()
+                {
+                    config.small_island_max_cells = small_cells.min(128);
                 }
             }
             "FLAPS" => {
@@ -649,6 +661,8 @@ mod tests {
         cfg.strategy = UnfoldStrategy::Strips;
         cfg.strip_max_bend_deg = 22.0;
         cfg.min_strip_width_mm = 11.5;
+        cfg.small_island_max_mm = 32.5;
+        cfg.small_island_max_cells = 18;
         engine.execute(Command::UpdateConfig(cfg)).expect("config");
 
         // Perform multiple local Cut/Join edits + move/rotate islands + cycle a flap
@@ -694,6 +708,8 @@ mod tests {
         assert_eq!(loaded.config.strategy, UnfoldStrategy::Strips);
         assert!((loaded.config.strip_max_bend_deg - 22.0).abs() < 1e-3);
         assert!((loaded.config.min_strip_width_mm - 11.5).abs() < 1e-3);
+        assert!((loaded.config.small_island_max_mm - 32.5).abs() < 1e-3);
+        assert_eq!(loaded.config.small_island_max_cells, 18);
 
         let loaded_pat = loaded.pattern.as_ref().expect("loaded pat");
         assert_eq!(loaded_pat.islands.len(), orig_pat.islands.len());

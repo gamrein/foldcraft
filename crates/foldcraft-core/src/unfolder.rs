@@ -120,6 +120,12 @@ pub struct UnfoldConfig {
     /// Minimum target strip ribbon width in mm: narrower adjacent parallel strips are automatically
     /// merged side-by-side (and split at strong knee bends if needed) up to this width (`0.0` = off, default `8.0`).
     pub min_strip_width_mm: f64,
+    /// Maximum bounding span (mm) for automatically attaching small detail islands onto adjacent
+    /// larger islands without overlap (`0.0` = off, default `25.0`).
+    pub small_island_max_mm: f64,
+    /// Maximum logical cell count (quads/triangles) eligible for automatic small-island attachment
+    /// (`0` = off, default `12`).
+    pub small_island_max_cells: usize,
     /// When true, rotate each unfolded island horizontally along its longest bounding axis before flap generation.
     pub auto_align_islands: bool,
     /// Glue flap (Klebelaschen) settings.
@@ -140,6 +146,8 @@ impl Default for UnfoldConfig {
             strategy: UnfoldStrategy::Compact,
             strip_max_bend_deg: 25.0,
             min_strip_width_mm: 8.0,
+            small_island_max_mm: 25.0,
+            small_island_max_cells: 12,
             auto_align_islands: true,
             flaps: FlapConfig::default(),
         }
@@ -1252,17 +1260,6 @@ pub fn unfold_mesh_full(
             cell_of,
             &mut joined_edges,
         );
-
-        // 6. Small-island auto-attachment: attach remaining tiny detail scraps (<= 4 cells)
-        //    onto adjacent larger islands whenever overlap-free and within page bounds.
-        absorb_small_islands_into_neighbors(
-            &mut raw_islands,
-            mesh,
-            config,
-            forced_cuts,
-            cell_of,
-            &mut joined_edges,
-        );
     } else {
         for seed_face in seed_order {
             if visited[seed_face] {
@@ -1285,6 +1282,18 @@ pub fn unfold_mesh_full(
             }
         }
     }
+
+    // 6. Small-island auto-attachment: attach remaining tiny detail scraps (configurable via
+    //    `small_island_max_mm` and `small_island_max_cells`) onto adjacent larger islands
+    //    whenever overlap-free and within page bounds.
+    absorb_small_islands_into_neighbors(
+        &mut raw_islands,
+        mesh,
+        config,
+        forced_cuts,
+        cell_of,
+        &mut joined_edges,
+    );
 
     let mut islands: Vec<UnfoldedIsland> = raw_islands
         .into_iter()
@@ -4131,14 +4140,20 @@ fn absorb_small_islands_into_neighbors(
     cell_of: &[usize],
     joined_edges: &mut BTreeSet<usize>,
 ) {
+    if raw_islands.len() <= 1
+        || config.small_island_max_mm <= 0.1
+        || config.small_island_max_cells == 0
+    {
+        return;
+    }
     // Preserve strict razor-straight strip modes when user explicitly requests <= 19° bend limit.
-    if raw_islands.len() <= 1 || config.strip_max_bend_deg < 20.0 {
+    if config.strategy.is_strip_like() && config.strip_max_bend_deg < 20.0 {
         return;
     }
 
-    let base_w = config.min_strip_width_mm.max(8.0);
-    let small_area_cap = (base_w * 1.8).powi(2); // ~207 mm² at 8 mm
-    let small_span_cap = base_w * 2.5; // ~20 mm at 8 mm
+    let small_span_cap = config.small_island_max_mm.clamp(0.1, 200.0);
+    let small_area_cap = (small_span_cap * 0.72).powi(2);
+    let max_cells = config.small_island_max_cells;
     let scale = config.scale;
 
     let mut stats: Vec<(f64, f64, usize)> = raw_islands
@@ -4166,7 +4181,7 @@ fn absorb_small_islands_into_neighbors(
         let mut small_indices: Vec<usize> = (0..count)
             .filter(|&i| {
                 let (area, span, cells) = stats[i];
-                cells <= 4 && area <= small_area_cap && span <= small_span_cap
+                cells <= max_cells && area <= small_area_cap && span <= small_span_cap
             })
             .collect();
         if small_indices.is_empty() {
@@ -4206,7 +4221,7 @@ fn absorb_small_islands_into_neighbors(
                     continue;
                 }
                 let shared_eids: Vec<usize> = shared_set.into_iter().collect();
-                // Try the longest and flattest shared edges first (up to 3 candidates).
+                // Try the longest and flattest shared edges first (up to 4 candidates).
                 let mut cand_edges = shared_eids.clone();
                 cand_edges.sort_by(|&a, &b| {
                     mesh.edges()[b]
@@ -4219,7 +4234,7 @@ fn absorb_small_islands_into_neighbors(
                                 .total_cmp(&mesh.edges()[b].dihedral_angle_rad.abs())
                         })
                 });
-                cand_edges.truncate(3);
+                cand_edges.truncate(4);
 
                 let (n_area, n_span, _) = stats[n_idx];
                 let mut nbr_best: Option<(f64, RawIsland, Vec<usize>)> = None;

@@ -832,12 +832,15 @@ impl AppController {
 
     /// Applies strategy, flap side rule, bend limit, min strip width, and auto-align in a single
     /// atomic unfold & undo step (used by the manual "Neu abwickeln" button in the desktop app).
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_unfold_settings(
         &mut self,
         strategy: UnfoldStrategy,
         side_rule: FlapSideRule,
         max_bend_deg: f64,
         min_strip_width_mm: f64,
+        small_island_max_mm: f64,
+        small_island_max_cells: usize,
         auto_align: bool,
     ) {
         self.maybe_autosave_before_major_change();
@@ -847,6 +850,8 @@ impl AppController {
         cfg.flaps.side_rule = side_rule;
         cfg.strip_max_bend_deg = max_bend_deg.clamp(0.0, 180.0);
         cfg.min_strip_width_mm = min_strip_width_mm.clamp(0.0, 100.0);
+        cfg.small_island_max_mm = small_island_max_mm.clamp(0.0, 200.0);
+        cfg.small_island_max_cells = small_island_max_cells.min(128);
         cfg.auto_align_islands = auto_align;
         match self.engine.execute(Command::UpdateConfig(cfg)) {
             Ok(()) => {
@@ -880,6 +885,42 @@ impl AppController {
             }
             Err(err) => {
                 self.status_message = format!("Flach-Winkel fehlgeschlagen: {err}");
+            }
+        }
+    }
+
+    /// Updates automatic small-island attachment thresholds (`max_mm` and `max_cells`).
+    pub fn set_small_island_merge(&mut self, max_mm: f64, max_cells: usize) {
+        let clamped_mm = max_mm.clamp(0.0, 200.0);
+        let clamped_cells = max_cells.min(128);
+        let mut cfg = self.engine.document().config;
+        if (cfg.small_island_max_mm - clamped_mm).abs() < 1e-6
+            && cfg.small_island_max_cells == clamped_cells
+        {
+            return;
+        }
+        cfg.small_island_max_mm = clamped_mm;
+        cfg.small_island_max_cells = clamped_cells;
+        match self.engine.execute(Command::UpdateConfig(cfg)) {
+            Ok(()) => {
+                self.clamp_selected_island();
+                self.needs_fit_2d = true;
+                let islands = self
+                    .engine
+                    .document()
+                    .pattern
+                    .as_ref()
+                    .map_or(0, |p| p.islands.len());
+                self.status_message = if clamped_mm <= 0.1 || clamped_cells == 0 {
+                    format!("Mini-Insel-Zusammenführung aus → {islands} Insel(n)")
+                } else {
+                    format!(
+                        "Mini-Inseln bis {clamped_mm:.0} mm / {clamped_cells} Zellen → {islands} Insel(n)"
+                    )
+                };
+            }
+            Err(err) => {
+                self.status_message = format!("Mini-Insel-Fehler: {err}");
             }
         }
     }

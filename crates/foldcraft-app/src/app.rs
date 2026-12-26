@@ -60,6 +60,8 @@ pub struct FoldCraftApp {
     side_rule_draft: FlapSideRule,
     max_bend_draft: f64,
     min_width_draft: f64,
+    small_island_mm_draft: f64,
+    small_island_cells_draft: usize,
     flat_angle_draft: f64,
     auto_align_draft: bool,
     auto_reunfold: bool,
@@ -101,6 +103,8 @@ impl FoldCraftApp {
             side_rule_draft: cfg.flaps.side_rule,
             max_bend_draft: cfg.strip_max_bend_deg,
             min_width_draft: cfg.min_strip_width_mm,
+            small_island_mm_draft: cfg.small_island_max_mm,
+            small_island_cells_draft: cfg.small_island_max_cells,
             flat_angle_draft: cfg.flat_angle_threshold_deg,
             auto_align_draft: cfg.auto_align_islands,
             auto_reunfold: false,
@@ -134,6 +138,8 @@ impl FoldCraftApp {
         self.side_rule_draft = cfg.flaps.side_rule;
         self.max_bend_draft = cfg.strip_max_bend_deg;
         self.min_width_draft = cfg.min_strip_width_mm;
+        self.small_island_mm_draft = cfg.small_island_max_mm;
+        self.small_island_cells_draft = cfg.small_island_max_cells;
         self.flat_angle_draft = cfg.flat_angle_threshold_deg;
         self.auto_align_draft = cfg.auto_align_islands;
     }
@@ -144,6 +150,8 @@ impl FoldCraftApp {
             || self.side_rule_draft != doc_cfg.flaps.side_rule
             || (self.max_bend_draft - doc_cfg.strip_max_bend_deg).abs() > 1e-3
             || (self.min_width_draft - doc_cfg.min_strip_width_mm).abs() > 1e-3
+            || (self.small_island_mm_draft - doc_cfg.small_island_max_mm).abs() > 1e-3
+            || self.small_island_cells_draft != doc_cfg.small_island_max_cells
             || (self.flat_angle_draft - doc_cfg.flat_angle_threshold_deg).abs() > 1e-3
             || self.auto_align_draft != doc_cfg.auto_align_islands
     }
@@ -179,6 +187,8 @@ impl FoldCraftApp {
                     self.side_rule_draft,
                     self.max_bend_draft,
                     self.min_width_draft,
+                    self.small_island_mm_draft,
+                    self.small_island_cells_draft,
                     self.auto_align_draft,
                 );
                 self.sync_draft_from_document();
@@ -1477,6 +1487,38 @@ impl FoldCraftApp {
                         )
                         .on_hover_text(
                             "Führt fast-ebene Dreiecke & leicht verwundene Quads unter diesem Knickwinkel als gemeinsame ebene Fläche / Quad zusammen (Standard 1°)",
+                        );
+                    if resp.drag_stopped() || resp.lost_focus() {
+                        trigger_auto = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("Mini-Inseln bis");
+                    let resp = ui
+                        .add(
+                            egui::DragValue::new(&mut self.small_island_mm_draft)
+                                .range(0.0..=100.0)
+                                .speed(1.0)
+                                .suffix(" mm")
+                                .max_decimals(0),
+                        )
+                        .on_hover_text(
+                            "Hängt kleine Restinseln bis zu dieser Kantenlänge automatisch überlappungsfrei an Nachbarinseln an (0 mm = aus, Standard 25 mm)",
+                        );
+                    if resp.drag_stopped() || resp.lost_focus() {
+                        trigger_auto = true;
+                    }
+                    ui.end_row();
+
+                    ui.label("Max. Zellen");
+                    let resp = ui
+                        .add(
+                            egui::DragValue::new(&mut self.small_island_cells_draft)
+                                .range(0..=64)
+                                .speed(0.5),
+                        )
+                        .on_hover_text(
+                            "Maximale Anzahl Quads/Dreiecke für automatische Mini-Insel-Zusammenführung (0 = aus, Standard 12)",
                         );
                     if resp.drag_stopped() || resp.lost_focus() {
                         trigger_auto = true;

@@ -67,6 +67,8 @@ struct ExportCliParams {
     strategy: UnfoldStrategy,
     max_bend_deg: Option<f64>,
     min_strip_width_mm: Option<f64>,
+    small_island_max_mm: Option<f64>,
+    small_island_max_cells: Option<usize>,
     flap_side: FlapSideRule,
     auto_align: bool,
     svg_opts: SvgExportOptions,
@@ -87,6 +89,8 @@ impl Default for ExportCliParams {
             strategy: UnfoldStrategy::Compact,
             max_bend_deg: None,
             min_strip_width_mm: None,
+            small_island_max_mm: None,
+            small_island_max_cells: None,
             flap_side: FlapSideRule::Auto,
             auto_align: true,
             svg_opts: SvgExportOptions::default(),
@@ -393,6 +397,21 @@ fn parse_common_export_flag(
             params.min_strip_width_mm = Some(mm.clamp(0.0, 100.0));
             Ok(Some(2))
         }
+        "--small-island-mm" => {
+            let mm = parse_f64_arg(args, idx + 1, "--small-island-mm")?;
+            params.small_island_max_mm = Some(mm.clamp(0.0, 200.0));
+            Ok(Some(2))
+        }
+        "--small-island-cells" => {
+            let val = args
+                .get(idx + 1)
+                .ok_or_else(|| "missing integer after --small-island-cells".to_string())?;
+            let n = val
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --small-island-cells value '{val}'"))?;
+            params.small_island_max_cells = Some(n.min(128));
+            Ok(Some(2))
+        }
         "--flap-side" => {
             let val = args
                 .get(idx + 1)
@@ -474,6 +493,12 @@ fn unfold_and_export(
     }
     if let Some(min_w) = params.min_strip_width_mm {
         cfg.min_strip_width_mm = min_w;
+    }
+    if let Some(small_mm) = params.small_island_max_mm {
+        cfg.small_island_max_mm = small_mm;
+    }
+    if let Some(small_cells) = params.small_island_max_cells {
+        cfg.small_island_max_cells = small_cells;
     }
     cfg.auto_align_islands = params.auto_align;
     cfg.flaps.enabled = params.svg_opts.show_flaps;
@@ -648,6 +673,8 @@ OPTIONS:
     --strategy <MODE>            Unfold strategy: compact, strips, rings-z, rings-y, rings-x
     --max-bend-deg <DEG>         Max allowed 2D bend (Knick) angle in strips (default: 25)
     --min-strip-width <MM>       Auto-merge parallel strips narrower than MM (0 = off, default: 8)
+    --small-island-mm <MM>       Auto-attach small islands up to span MM (0 = off, default: 25)
+    --small-island-cells <N>     Max cells (quads/tris) for small-island attach (0 = off, default: 12)
     --flap-side <RULE>           Glue flap side rule: auto, top, bottom, per-seam
     --no-align                   Disable automatic horizontal alignment of unfolded strips
     --flap-width <MM>            Glue flap height in mm (default: 6)

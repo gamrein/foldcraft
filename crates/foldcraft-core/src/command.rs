@@ -2388,6 +2388,104 @@ mod tests {
     }
 
     #[test]
+    fn small_island_merge_parameters_control_multi_cell_attachment() {
+        use foldcraft_math::Vec3;
+
+        // Large 60mm x 20mm horizontal strip plus a 6-quad (10mm x 12mm total) vertical tab
+        // folded sharply off its top edge (75°). It has 6 logical quads, so:
+        // - max_cells = 0 or max_mm = 0.0 -> stays detached (2 islands)
+        // - max_cells = 4 -> stays detached (old hardcoded limit!)
+        // - max_cells = 12, max_mm = 25.0 -> attaches cleanly (1 island, overlap-free!)
+        let mut verts = Vec::new();
+        for i in 0..=4 {
+            let x = f64::from(i) * 15.0;
+            verts.push(Vec3::new(x, 0.0, 0.0));
+            verts.push(Vec3::new(x, 20.0, 0.0));
+        }
+        // 6-quad detail strip (2 cols x 3 rows, each 5mm x 4mm -> 10mm x 12mm) attached along (x=15..25, y=20)
+        let mut faces = Vec::new();
+        let mut quad_pairs = Vec::new();
+        for i in 0..4 {
+            let a = i * 2;
+            let b = a + 2;
+            let c = a + 3;
+            let d = a + 1;
+            let f0 = faces.len();
+            faces.push([a, b, c]);
+            faces.push([a, c, d]);
+            quad_pairs.push([f0, f0 + 1]);
+        }
+        // Attach a 1 col x 6 rows vertical tab (15mm x ~12.4mm, 6 quads) rising at ~75° off quad #1 top edge (v3 -> v5).
+        let mut rows = [[0usize; 2]; 7];
+        rows[0] = [3, 5]; // shared with main strip quad #1 top edge (x=15..30, y=20, z=0)
+        for (r, row) in rows.iter_mut().enumerate().skip(1) {
+            let t = r as f64;
+            let v_left = verts.len();
+            verts.push(Vec3::new(15.0, 20.0 + t * 0.5, t * 2.0));
+            let v_right = verts.len();
+            verts.push(Vec3::new(30.0, 20.0 + t * 0.5, t * 2.0));
+            *row = [v_left, v_right];
+        }
+        for r in 0..6 {
+            let [a, b] = rows[r];
+            let [d, c] = rows[r + 1];
+            let f0 = faces.len();
+            faces.push([a, b, c]);
+            faces.push([a, c, d]);
+            quad_pairs.push([f0, f0 + 1]);
+        }
+
+        let mesh = crate::Mesh::from_indexed_with_materials_and_quads(
+            verts,
+            faces,
+            Vec::new(),
+            &[],
+            &[],
+            &quad_pairs,
+        )
+        .expect("strip with 6-quad detail tab");
+
+        let mut engine = CommandEngine::default();
+        engine
+            .execute(Command::LoadMesh {
+                name: "SixQuadTab".to_string(),
+                mesh: mesh.clone(),
+            })
+            .expect("load");
+
+        // 1) Disabled (max_cells = 0): tab stays detached.
+        let mut cfg = engine.document().config;
+        cfg.strategy = crate::UnfoldStrategy::Strips;
+        cfg.strip_max_bend_deg = 25.0;
+        cfg.min_strip_width_mm = 0.0;
+        cfg.small_island_max_mm = 25.0;
+        cfg.small_island_max_cells = 0;
+        engine.execute(Command::UpdateConfig(cfg)).expect("unfold off");
+        let off_count = engine.document().pattern.as_ref().expect("pat").islands.len();
+        assert_eq!(off_count, 2, "expected 2 islands when small-island merge is off");
+
+        // 2) Old 4-cell cap: 6-quad tab still stays detached.
+        cfg.small_island_max_cells = 4;
+        engine.execute(Command::UpdateConfig(cfg)).expect("unfold cap4");
+        assert_eq!(
+            engine.document().pattern.as_ref().expect("pat").islands.len(),
+            2,
+            "6-quad tab must stay detached when max_cells = 4"
+        );
+
+        // 3) max_cells = 12, max_mm = 25.0: 6-quad tab attaches cleanly.
+        cfg.small_island_max_cells = 12;
+        cfg.small_island_max_mm = 25.0;
+        engine.execute(Command::UpdateConfig(cfg)).expect("unfold cap12");
+        assert_isometric_and_overlap_free(&mesh, engine.document());
+        assert_eq!(
+            engine.document().pattern.as_ref().expect("pat").islands.len(),
+            1,
+            "6-quad tab should attach cleanly when max_cells = 12 and max_mm = 25.0"
+        );
+    }
+
+    #[test]
     fn knife_cut_splits_oversized_textured_plate_with_manifold_uvs_flaps_and_undo() {
         // Textured cube scaled to 300 mm -> single faces (300×300 mm) exceed A4 and share boundary edges with neighbors.
         let mesh = primitives::textured_cube(300.0).expect("textured cube");
