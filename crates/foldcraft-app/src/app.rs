@@ -1505,10 +1505,16 @@ impl FoldCraftApp {
                                 .suffix(" mm")
                                 .max_decimals(1),
                         );
-                        if ui.button("Skalieren").clicked() {
+                        if ui
+                            .add_enabled(!self.is_busy(), egui::Button::new("Skalieren"))
+                            .clicked()
+                        {
                             let axis = self.ctrl.scale_axis;
                             let dim = self.ctrl.target_height_mm;
-                            self.ctrl.apply_target_dimension(axis, dim);
+                            self.queue_task(PendingTask::Scale {
+                                axis,
+                                target_mm: dim,
+                            });
                         }
                     });
                     ui.end_row();
@@ -1519,19 +1525,102 @@ impl FoldCraftApp {
 
         // Card 2: Strip & Unfold Assistant
         section_card(ui, "Streifen & Abwicklung", |ui| {
+            let presets = self.ctrl.unfold_presets();
+            let current_draft_preset = self.draft_as_preset("");
+            let matched_preset_name: Option<String> = presets
+                .iter()
+                .find(|p| {
+                    let mut tmp = self.ctrl.document().config;
+                    current_draft_preset.apply_to(&mut tmp);
+                    p.matches_config(&tmp)
+                })
+                .map(|p| p.name.clone());
+            let selected_is_custom = matched_preset_name
+                .as_deref()
+                .and_then(|n| presets.iter().find(|p| p.name == n))
+                .is_some_and(|p| !p.builtin);
+
+            let mut trigger_auto = false;
+            ui.horizontal(|ui| {
+                ui.label("Preset");
+                let combo_label = matched_preset_name
+                    .as_deref()
+                    .unwrap_or("Benutzerdefiniert");
+                egui::ComboBox::from_id_salt("unfold_preset_combo")
+                    .width(154.0)
+                    .selected_text(combo_label)
+                    .show_ui(ui, |ui| {
+                        let mut saw_custom = false;
+                        for preset in &presets {
+                            if !preset.builtin && !saw_custom {
+                                ui.separator();
+                                saw_custom = true;
+                            }
+                            let is_sel =
+                                matched_preset_name.as_deref() == Some(preset.name.as_str());
+                            let label = if preset.builtin {
+                                preset.name.clone()
+                            } else {
+                                format!("★ {}", preset.name)
+                            };
+                            if ui.selectable_label(is_sel, label).clicked() {
+                                self.load_preset_into_draft(preset);
+                                trigger_auto = true;
+                            }
+                        }
+                    });
+            });
+
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.preset_name_input)
+                        .desired_width(116.0)
+                        .hint_text("Preset-Name…"),
+                );
+                if ui
+                    .button("Speichern")
+                    .on_hover_text("Aktuelle Abwicklungsparameter als eigenes Preset speichern")
+                    .clicked()
+                {
+                    let preset = self.draft_as_preset(&self.preset_name_input);
+                    match self.ctrl.save_custom_unfold_preset(preset.clone()) {
+                        Ok(()) => {
+                            self.selected_preset_name = Some(preset.name.trim().to_string());
+                        }
+                        Err(err) => {
+                            self.ctrl.status_message = err;
+                        }
+                    }
+                }
+                if selected_is_custom
+                    && let Some(del_name) = matched_preset_name.clone()
+                    && ui
+                        .button("×")
+                        .on_hover_text("Ausgewähltes eigenes Preset löschen")
+                        .clicked()
+                {
+                    self.ctrl.delete_custom_unfold_preset(&del_name);
+                    if self.selected_preset_name.as_deref() == Some(del_name.as_str()) {
+                        self.selected_preset_name = None;
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
             if ui
-                .button("⚡ Streifen + Einseitige Laschen")
+                .add_enabled(
+                    !self.is_busy(),
+                    egui::Button::new("⚡ Streifen + Einseitige Laschen"),
+                )
                 .on_hover_text(
                     "Schaltet auf Streifen-Abwicklung + automatische Ausrichtung + einseitige Laschen (Oben)",
                 )
                 .clicked()
             {
-                self.ctrl.apply_strip_one_side_preset();
-                self.sync_draft_from_document();
+                self.queue_task(PendingTask::StripOneSidePreset);
             }
 
             ui.add_space(6.0);
-            let mut trigger_auto = false;
             egui::Grid::new("grid_unfold")
                 .num_columns(2)
                 .spacing([8.0, 6.0])
