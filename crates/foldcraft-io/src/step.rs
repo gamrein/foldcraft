@@ -88,6 +88,139 @@ if not loaded_via_import:
 
 doc.recompute()
 
+def extract_step_colors_by_name(step_path):
+    """Extracts per-solid/product RGB colors from AP214/AP242 STEP files in headless mode."""
+    import re
+    try:
+        with open(step_path, "r", encoding="utf-8", errors="ignore") as fh:
+            text = fh.read()
+    except Exception:
+        return {}
+
+    entities = {}
+    for m in re.finditer(r"#(\d+)\s*=\s*([A-Z0-9_]+)\s*\(([^;]*)\)\s*;", text, re.DOTALL):
+        entities[m.group(1)] = (m.group(2), m.group(3))
+
+    def refs_in(args):
+        return re.findall(r"#(\d+)", args)
+
+    def first_str(args):
+        sm = re.search(r"'((?:[^']|'')*)'", args)
+        return sm.group(1).replace("''", "'").strip() if sm else ""
+
+    rgb_by_id = {}
+    for eid, (etype, args) in entities.items():
+        if etype == "COLOUR_RGB":
+            nums = re.findall(r"[-+]?\d*\.?\d+(?:[Ee][-+]?\d+)?", args)
+            if len(nums) >= 3:
+                try:
+                    r = max(0, min(255, int(round(float(nums[-3]) * 255.0))))
+                    g = max(0, min(255, int(round(float(nums[-2]) * 255.0))))
+                    b = max(0, min(255, int(round(float(nums[-1]) * 255.0))))
+                    rgb_by_id[eid] = f"#{r:02X}{g:02X}{b:02X}"
+                except ValueError:
+                    pass
+
+    if not rgb_by_id:
+        return {}
+
+    # Propagate colour IDs through AP214/AP242 style wrapper chain to STYLED_ITEM targets.
+    color_of = dict(rgb_by_id)
+    chain_types = {
+        "FILL_AREA_STYLE_COLOUR",
+        "FILL_AREA_STYLE",
+        "SURFACE_STYLE_FILL_AREA",
+        "SURFACE_SIDE_STYLE",
+        "SURFACE_STYLE_USAGE",
+        "PRESENTATION_STYLE_ASSIGNMENT",
+        "DRAUGHTING_PRE_DEFINED_COLOUR",
+    }
+    for _ in range(8):
+        changed = False
+        for eid, (etype, args) in entities.items():
+            if eid in color_of or etype not in chain_types:
+                continue
+            for ref in refs_in(args):
+                if ref in color_of:
+                    color_of[eid] = color_of[ref]
+                    changed = True
+                    break
+        if not changed:
+            break
+
+    # Map every named geometry / shape representation entity to its hex color.
+    by_name = {}
+    by_entity_id = {}
+    for eid, (etype, args) in entities.items():
+        if etype not in ("STYLED_ITEM", "OVER_RIDING_STYLED_ITEM"):
+            continue
+        refs = refs_in(args)
+        if len(refs) < 2:
+            continue
+        hex_col = None
+        for r in refs[:-1]:
+            if r in color_of:
+                hex_col = color_of[r]
+                break
+        if not hex_col:
+            continue
+        target_id = refs[-1]
+        by_entity_id[target_id] = hex_col
+        t_ent = entities.get(target_id)
+        if t_ent:
+            t_name = first_str(t_ent[1])
+            if t_name:
+                by_name[t_name] = hex_col
+                by_name[t_name.lower()] = hex_col
+
+    # Also bridge SHAPE_DEFINITION_REPRESENTATION -> PRODUCT name -> MANIFOLD_SOLID_BREP color.
+    for eid, (etype, args) in entities.items():
+        if etype != "SHAPE_DEFINITION_REPRESENTATION":
+            continue
+        refs = refs_in(args)
+        if len(refs) < 2:
+            continue
+        pds_id, rep_id = refs[0], refs[1]
+        rep = entities.get(rep_id)
+        if not rep:
+            continue
+        rep_refs = refs_in(rep[1])
+        rep_col = by_entity_id.get(rep_id)
+        if not rep_col:
+            for rr in rep_refs:
+                if rr in by_entity_id:
+                    rep_col = by_entity_id[rr]
+                    break
+        if not rep_col:
+            continue
+        # Walk PDS -> PDF -> PD -> PRODUCT for label
+        cur_ids = [pds_id]
+        seen = set()
+        while cur_ids:
+            cid = cur_ids.pop()
+            if cid in seen:
+                continue
+            seen.add(cid)
+            ent = entities.get(cid)
+            if not ent:
+                continue
+            if ent[0] == "PRODUCT":
+                pname = first_str(ent[1])
+                if pname:
+                    by_name[pname] = rep_col
+                    by_name[pname.lower()] = rep_col
+            elif ent[0] in (
+                "PRODUCT_DEFINITION_SHAPE",
+                "PRODUCT_DEFINITION",
+                "PRODUCT_DEFINITION_FORMATION",
+                "PRODUCT_DEFINITION_FORMATION_WITH_SPECIFIED_SOURCE",
+            ):
+                cur_ids.extend(refs_in(ent[1]))
+
+    return by_name
+
+step_colors = extract_step_colors_by_name(step_in)
+
 objects_xml = []
 build_xml = []
 materials_xml = []
@@ -107,8 +240,15 @@ for obj in doc.Objects:
     if not verts or not tris:
         continue
 
+    label = (getattr(obj, "Label", None) or obj.Name or f"Part_{next_obj_id}").strip()
     mat_idx = (next_obj_id - 1) % len(palette)
-    color_hex = palette[mat_idx]
+    color_hex = (
+        step_colors.get(label)
+        or step_colors.get(label.lower())
+        or step_colors.get(obj.Name)
+        or step_colors.get(obj.Name.lower())
+        or palette[mat_idx]
+    )
     vo = getattr(obj, "ViewObject", None)
     if vo is not None:
         try:
@@ -120,7 +260,6 @@ for obj in doc.Objects:
         except Exception:
             pass
 
-    label = (getattr(obj, "Label", None) or obj.Name or f"Part_{next_obj_id}").strip()
     label_xml = xml_escape(label, {'"': "&quot;"})
     mat_name_xml = xml_escape(f"Mat_{next_obj_id}", {'"': "&quot;"})
     pid = next_obj_id - 1
@@ -633,5 +772,56 @@ PY
             "selecting install root must resolve bin/freecadcmd"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bridge_script_extracts_step_rgb_colors_headlessly() {
+        let Ok(python) = Command::new("python3").arg("--version").output() else {
+            return;
+        };
+        if !python.status.success() {
+            return;
+        }
+        let script = freecad_step_bridge_script();
+        let start = script
+            .find("def extract_step_colors_by_name")
+            .expect("extract fn start");
+        let end = script
+            .find("step_colors = extract_step_colors_by_name")
+            .expect("extract fn end");
+        let fn_src = &script[start..end];
+
+        let dir = std::env::temp_dir().join(format!("foldcraft_step_col_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let step_path = dir.join("penguin.step");
+        let step_sample = "\
+#10 = PRODUCT('08_Pinguin_Koerper','08_Pinguin_Koerper','',(#11));
+#12 = PRODUCT_DEFINITION_FORMATION('',$,#10);
+#13 = PRODUCT_DEFINITION('design','',#12,#14);
+#15 = PRODUCT_DEFINITION_SHAPE('',$,#13);
+#16 = MANIFOLD_SOLID_BREP('Pinguin_Body',#17);
+#18 = ADVANCED_BREP_SHAPE_REPRESENTATION('',(#16),#19);
+#20 = SHAPE_DEFINITION_REPRESENTATION(#15,#18);
+#21 = COLOUR_RGB('',0.15,0.17,0.21);
+#22 = FILL_AREA_STYLE_COLOUR('',#21);
+#23 = FILL_AREA_STYLE('',(#22));
+#24 = SURFACE_STYLE_FILL_AREA(#23);
+#25 = SURFACE_SIDE_STYLE('',(#24));
+#26 = SURFACE_STYLE_USAGE(.BOTH.,#25);
+#27 = PRESENTATION_STYLE_ASSIGNMENT((#26));
+#28 = STYLED_ITEM('color',(#27),#16);
+";
+        std::fs::write(&step_path, step_sample).expect("write step sample");
+
+        let runner = format!(
+            "{fn_src}\ncols = extract_step_colors_by_name(r'{}')\nassert cols.get('08_Pinguin_Koerper') == '#262B36', cols\nassert cols.get('Pinguin_Body') == '#262B36', cols\n",
+            step_path.display()
+        );
+        let status = Command::new("python3")
+            .args(["-c", &runner])
+            .status()
+            .expect("run python3 color parser test");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.success(), "AP214 STEP RGB parser must resolve #262B36");
     }
 }
