@@ -20,8 +20,12 @@ use crate::threemf::load_3mf;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Default linear tessellation deflection (mm) passed to FreeCAD's `shape.tessellate(...)`.
-pub const DEFAULT_STEP_DEFLECTION_MM: f64 = 0.25;
+/// Default linear tessellation deflection (mm) passed to FreeCAD's mesher.
+pub const DEFAULT_STEP_DEFLECTION_MM: f64 = 0.35;
+
+/// Default angular tessellation deflection (radians, ~22° ≈ 16 segments per circle)
+/// preventing OpenCASCADE from producing 120+ tiny sliver faces around curved bores & cams.
+pub const DEFAULT_STEP_ANGULAR_DEFLECTION_RAD: f64 = 0.38;
 
 /// Options controlling the headless FreeCAD `.step` → `.3mf` conversion bridge.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,8 +34,11 @@ pub struct StepImportOptions {
     /// `FOLDCRAFT_FREECAD_CMD`, `PATH`, and standard Windows/macOS/Linux installation folders.
     pub freecad_cmd: Option<PathBuf>,
     /// Maximum chordal deviation in millimeters when tessellating curved B-Rep surfaces
-    /// (clamped to `0.05..=2.0 mm`; default `0.25 mm`).
+    /// (clamped to `0.05..=2.0 mm`; default `0.35 mm`).
     pub linear_deflection_mm: f64,
+    /// Maximum angular deviation in radians for curved B-Rep faces
+    /// (clamped to `0.15..=0.80 rad`; default `0.38 rad` ≈ 16 segments per full circle).
+    pub angular_deflection_rad: f64,
 }
 
 impl Default for StepImportOptions {
@@ -39,6 +46,7 @@ impl Default for StepImportOptions {
         Self {
             freecad_cmd: None,
             linear_deflection_mm: DEFAULT_STEP_DEFLECTION_MM,
+            angular_deflection_rad: DEFAULT_STEP_ANGULAR_DEFLECTION_RAD,
         }
     }
 }
@@ -46,7 +54,8 @@ impl Default for StepImportOptions {
 /// Embedded FreeCAD Python bridge script executed headless by `freecadcmd`.
 ///
 /// Parameters are passed via environment variables (`FOLDCRAFT_STEP_IN`, `FOLDCRAFT_3MF_OUT`,
-/// `FOLDCRAFT_DEFLECTION_MM`) to avoid CLI flag parsing differences across FreeCAD 0.20–1.1.
+/// `FOLDCRAFT_DEFLECTION_MM`, `FOLDCRAFT_ANGULAR_DEFLECTION_RAD`) to avoid CLI flag parsing
+/// differences across FreeCAD 0.20–1.1.
 pub const FREECAD_STEP_TO_3MF_SCRIPT: &str = r##"# -*- coding: utf-8 -*-
 import os
 import sys
@@ -58,7 +67,8 @@ import Part
 
 step_in = os.environ.get("FOLDCRAFT_STEP_IN", "").strip()
 out_3mf = os.environ.get("FOLDCRAFT_3MF_OUT", "").strip()
-deflection_raw = os.environ.get("FOLDCRAFT_DEFLECTION_MM", "0.25").strip()
+deflection_raw = os.environ.get("FOLDCRAFT_DEFLECTION_MM", "0.35").strip()
+angular_raw = os.environ.get("FOLDCRAFT_ANGULAR_DEFLECTION_RAD", "0.38").strip()
 
 if not step_in or not out_3mf:
     raise RuntimeError("Missing FOLDCRAFT_STEP_IN or FOLDCRAFT_3MF_OUT environment variable")
@@ -66,7 +76,12 @@ if not step_in or not out_3mf:
 try:
     deflection = max(0.05, min(2.0, float(deflection_raw)))
 except ValueError:
-    deflection = 0.25
+    deflection = 0.35
+
+try:
+    angular_deflection = max(0.15, min(0.80, float(angular_raw)))
+except ValueError:
+    angular_deflection = 0.38
 
 doc = App.newDocument("FoldCraftStepBridge")
 loaded_via_import = False
@@ -230,13 +245,32 @@ palette = [
     "#3B424D", "#F7B81F", "#87B5C9", "#9FB3A4",
 ]
 
+def tessellate_for_papercraft(shape, lin_deflection, ang_deflection):
+    """Uses MeshPart with explicit angular deflection so circles become ~16 clean segments
+    instead of 120+ tiny sliver faces (preserving glue flaps on cams & washers)."""
+    try:
+        import MeshPart
+
+        m = MeshPart.meshFromShape(
+            Shape=shape,
+            LinearDeflection=lin_deflection,
+            AngularDeflection=ang_deflection,
+            Relative=False,
+        )
+        verts, tris = m.Topology
+        if verts and tris:
+            return verts, tris
+    except Exception:
+        pass
+    return shape.tessellate(lin_deflection)
+
 for obj in doc.Objects:
     if not obj.isDerivedFrom("Part::Feature"):
         continue
     shape = getattr(obj, "Shape", None)
     if shape is None or shape.isNull():
         continue
-    verts, tris = shape.tessellate(deflection)
+    verts, tris = tessellate_for_papercraft(shape, deflection, angular_deflection)
     if not verts or not tris:
         continue
 
@@ -606,11 +640,13 @@ pub fn load_step_with_options(path: &Path, options: &StepImportOptions) -> Resul
     std::fs::write(&script_path, FREECAD_STEP_TO_3MF_SCRIPT)?;
 
     let deflection = options.linear_deflection_mm.clamp(0.05, 2.0);
+    let angular = options.angular_deflection_rad.clamp(0.15, 0.80);
     let output = Command::new(&freecad_bin)
         .arg(&script_path)
         .env("FOLDCRAFT_STEP_IN", path)
         .env("FOLDCRAFT_3MF_OUT", &out_3mf_path)
         .env("FOLDCRAFT_DEFLECTION_MM", format!("{deflection:.4}"))
+        .env("FOLDCRAFT_ANGULAR_DEFLECTION_RAD", format!("{angular:.4}"))
         .output()
         .map_err(|err| IoError::Parse {
             format: "STEP",
@@ -661,7 +697,8 @@ mod tests {
         assert!(s.contains("FOLDCRAFT_3MF_OUT"));
         assert!(s.contains("unit=\"millimeter\""));
         assert!(s.contains("3D/3dmodel.model"));
-        assert!(s.contains("shape.tessellate(deflection)"));
+        assert!(s.contains("MeshPart.meshFromShape"));
+        assert!(s.contains("FOLDCRAFT_ANGULAR_DEFLECTION_RAD"));
     }
 
     #[test]
@@ -731,7 +768,7 @@ PY
             &step_file,
             &StepImportOptions {
                 freecad_cmd: Some(mock_bin),
-                linear_deflection_mm: 0.25,
+                ..Default::default()
             },
         )
         .expect("mock step import");

@@ -49,9 +49,10 @@ pub use project::{
     serialize_project,
 };
 pub use step::{
-    DEFAULT_STEP_DEFLECTION_MM, StepImportOptions, default_freecad_cmd_store_path,
-    detect_freecad_cmd, freecad_step_bridge_script, is_step_extension, load_step,
-    load_step_with_options, resolve_freecad_cmd_path, save_freecad_cmd_path,
+    DEFAULT_STEP_ANGULAR_DEFLECTION_RAD, DEFAULT_STEP_DEFLECTION_MM, StepImportOptions,
+    default_freecad_cmd_store_path, detect_freecad_cmd, freecad_step_bridge_script,
+    is_step_extension, load_step, load_step_with_options, resolve_freecad_cmd_path,
+    save_freecad_cmd_path,
 };
 pub use stl::{load_stl, mesh_to_stl_binary, parse_stl};
 pub use svg::{
