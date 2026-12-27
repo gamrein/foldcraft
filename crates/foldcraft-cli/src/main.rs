@@ -67,6 +67,7 @@ struct ExportCliParams {
     auto_contact_flaps: bool,
     avoid_cardboard_flaps: bool,
     separate_backing_sheets: bool,
+    group_identical_islands: bool,
     page_dims_mm: Option<(f64, f64)>,
     margin_mm: Option<f64>,
     fold_threshold_deg: Option<f64>,
@@ -96,6 +97,7 @@ impl Default for ExportCliParams {
             auto_contact_flaps: true,
             avoid_cardboard_flaps: true,
             separate_backing_sheets: true,
+            group_identical_islands: false,
             page_dims_mm: None,
             margin_mm: None,
             fold_threshold_deg: None,
@@ -356,6 +358,15 @@ fn parse_common_export_flag(
             params.separate_backing_sheets = false;
             Ok(Some(1))
         }
+        "--group-identical" => {
+            params.group_identical_islands = true;
+            Ok(Some(1))
+        }
+        "--no-guides" => {
+            params.svg_opts.show_assembly_guides = false;
+            params.pdf_opts.show_assembly_guides = false;
+            Ok(Some(1))
+        }
         "--show-cuts" => {
             params.svg_opts.show_cut_lines = true;
             params.pdf_opts.show_cut_lines = true;
@@ -578,6 +589,7 @@ fn unfold_and_export(
     cfg.flaps.auto_contact_flaps = params.auto_contact_flaps;
     cfg.flaps.avoid_cardboard_flaps = params.avoid_cardboard_flaps;
     cfg.separate_backing_sheets = params.separate_backing_sheets;
+    cfg.group_identical_islands = params.group_identical_islands;
     if let Some(max_t) = params.cad_thin_mm {
         if let Some(s) = params.scale {
             engine.set_scale_without_unfold(s);
@@ -775,6 +787,8 @@ OPTIONS:
     --no-contact-flaps           Disable automatic 90° glue flaps on touching CAD box plates
     --allow-cardboard-flaps      Allow folding glue flaps directly on cardboard-backed parts
     --no-separate-backing        Pack cardboard-backed parts on the same sheets as paper parts
+    --group-identical            Group identical parts into one cutout with xN badge
+    --no-guides                  Omit dashed assembly footprints and 0 deg phase marks
     --flap-side <RULE>           Glue flap side rule: auto, top, bottom, per-seam
     --no-align                   Disable automatic horizontal alignment of unfolded strips
     --flap-width <MM>            Glue flap height in mm (default: 6)

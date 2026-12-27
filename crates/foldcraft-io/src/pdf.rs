@@ -56,6 +56,8 @@ pub struct PdfExportOptions {
     pub show_island_labels: bool,
     /// Render CAD / Blender component names on islands when available (default: `false`).
     pub show_component_names: bool,
+    /// Draw dashed assembly footprint outlines and `0°` phase ticks on CAD parts (default: `true`).
+    pub show_assembly_guides: bool,
     /// Draw printable-area corner registration/crop marks on every page.
     pub show_registration_marks: bool,
     /// Draw page title, scale info, page number, and fold legend in the margin.
@@ -86,6 +88,7 @@ impl Default for PdfExportOptions {
             show_edge_ids: false,
             show_island_labels: false,
             show_component_names: false,
+            show_assembly_guides: true,
             show_registration_marks: true,
             show_header_footer: true,
             skip_empty_pages: true,
@@ -680,6 +683,7 @@ fn emit_pdf_cuts(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn emit_pdf_labels(
     s: &mut String,
     pattern: &UnfoldedPattern,
@@ -716,6 +720,65 @@ fn emit_pdf_labels(
         }
     }
 
+    if options.show_assembly_guides {
+        let mut emitted_guide_style = false;
+        for island in &pattern.islands {
+            if !island_intersects_page(island, page) {
+                continue;
+            }
+            for fp in &island.footprints {
+                if fp.polyline.len() < 3 {
+                    continue;
+                }
+                if !emitted_guide_style {
+                    let _ = writeln!(s, "0.6 w 0.059 0.463 0.431 RG [4.8 3.2] 0 d");
+                    emitted_guide_style = true;
+                }
+                let p0 = page.to_pdf_pt(island.to_sheet(fp.polyline[0]));
+                let _ = write!(s, "{:.3} {:.3} m", p0.0, p0.1);
+                for &pt in &fp.polyline[1..] {
+                    let p = page.to_pdf_pt(island.to_sheet(pt));
+                    let _ = write!(s, " {:.3} {:.3} l", p.0, p.1);
+                }
+                let _ = writeln!(s, " h S");
+            }
+            for pm in &island.phase_marks {
+                let p0_mm = island.to_sheet(pm.origin);
+                let p1_mm = island.to_sheet(pm.origin + pm.dir * pm.length_mm);
+                let a = page.to_pdf_pt(p0_mm);
+                let b = page.to_pdf_pt(p1_mm);
+                let _ = writeln!(
+                    s,
+                    "0.95 w 0.059 0.463 0.431 RG [] 0 d {:.3} {:.3} m {:.3} {:.3} l S",
+                    a.0, a.1, b.0, b.1
+                );
+                let _ = writeln!(s, "0.059 0.463 0.431 rg");
+                emit_pdf_text(s, b.0 + 1.5, b.1 - 2.0, 5.2, pm.label);
+            }
+        }
+        let _ = writeln!(s, "0.059 0.463 0.431 rg");
+        for island in &pattern.islands {
+            if !island_intersects_page(island, page) {
+                continue;
+            }
+            for fp in &island.footprints {
+                if fp.polyline.is_empty() || fp.label.is_empty() {
+                    continue;
+                }
+                let mut sum = foldcraft_math::Vec2::new(0.0, 0.0);
+                for &pt in &fp.polyline {
+                    sum += island.to_sheet(pt);
+                }
+                let c = sum * (1.0 / fp.polyline.len() as f64);
+                if page.contains_sheet_point(c) {
+                    let (cx, cy) = page.to_pdf_pt(c);
+                    let approx_w = fp.label.chars().count() as f64 * 2.5;
+                    emit_pdf_text(s, cx - approx_w * 0.5, cy - 1.8, 4.6, &fp.label);
+                }
+            }
+        }
+    }
+
     if options.show_island_labels || options.show_component_names {
         let _ = writeln!(s, "0.392 0.455 0.545 rg");
         for island in &pattern.islands {
@@ -741,6 +804,22 @@ fn emit_pdf_labels(
             let font_pt = (avail_w / (char_count * 0.54)).clamp(5.2, 9.5);
             let approx_w = char_count * font_pt * 0.54;
             emit_pdf_text(s, x_pt - approx_w * 0.5, y_pt - font_pt * 0.34, font_pt, &label);
+        }
+    }
+
+    let _ = writeln!(s, "0.059 0.463 0.431 rg");
+    for island in &pattern.islands {
+        if !island_intersects_page(island, page) {
+            continue;
+        }
+        let Some(badge) = island.quantity_badge() else {
+            continue;
+        };
+        let bb = island.faces_sheet_bbox();
+        let pos = foldcraft_math::Vec2::new(bb.max.x - 1.5, bb.max.y - 1.5);
+        if page.contains_sheet_point(pos) {
+            let (bx, by) = page.to_pdf_pt(pos);
+            emit_pdf_text(s, bx - 9.0, by - 7.5, 7.5, &badge);
         }
     }
 }
@@ -894,6 +973,9 @@ pub(crate) fn escape_pdf_string(input: &str) -> String {
 }
 
 fn island_intersects_page(island: &UnfoldedIsland, page: PageGeometry) -> bool {
+    if island.is_grouped_duplicate {
+        return false;
+    }
     let b = island.sheet_bbox();
     if !b.is_valid() {
         return false;

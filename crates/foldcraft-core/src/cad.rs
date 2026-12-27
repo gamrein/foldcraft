@@ -575,6 +575,431 @@ pub fn detect_inter_component_contact_edges_with_backing(
     }
 }
 
+/// Dashed assembly footprint guide projected onto a planar CAD plate showing where another
+/// component rests flush on top of it (coordinates in island-local millimeters).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FootprintGuide {
+    /// Closed polygon outline in island-local millimeters.
+    pub polyline: Vec<Vec2>,
+    /// Short ASCII-safe component label (e.g. `07b_Traeger_L`, `08_Pinguin_Koerper`).
+    pub label: String,
+}
+
+/// Rotational `0°` phase alignment tick on an eccentric cam or rolled drive shaft
+/// (coordinates in island-local millimeters).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhaseMark {
+    /// Reference origin (e.g. bore center on cam or seam midpoint on shaft).
+    pub origin: Vec2,
+    /// Unit direction pointing toward the `0°` high-point / seam reference.
+    pub dir: Vec2,
+    /// Length of the indicator tick/arrow in millimeters.
+    pub length_mm: f64,
+    /// Short ASCII-safe label (e.g. `"0 deg"`).
+    pub label: &'static str,
+}
+
+struct PlateFrame {
+    comp_id: usize,
+    origin_3d: Vec3,
+    u_3d: Vec3,
+    normal: Vec3,
+    plane_d: f64,
+    origin_2d: Vec2,
+    local_bb: BBox2,
+    area_mm2: f64,
+}
+
+/// Projects closed 2D convex-hull footprints of CAD components that rest flush on top of
+/// planar plate islands (e.g. shoulder carriers & penguin torso standing on the box deck).
+#[allow(clippy::too_many_lines)]
+pub fn detect_assembly_footprints(mesh: &Mesh, islands: &mut [UnfoldedIsland], scale: f64) {
+    for isl in islands.iter_mut() {
+        isl.footprints.clear();
+    }
+    if !mesh.has_components() || scale <= 1e-9 || islands.len() < 2 {
+        return;
+    }
+
+    let verts = mesh.vertices();
+    let faces = mesh.faces();
+    let normals = mesh.face_normals();
+    let tol = 2.0 / scale;
+
+    // Precompute per-component vertex lists & names once.
+    let comp_count = mesh.components().len();
+    let mut comp_verts: Vec<Vec<Vec3>> = vec![Vec::new(); comp_count];
+    let mut comp_seen: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); comp_count];
+    for (fid, tri) in faces.iter().enumerate() {
+        if let Some(cid) = mesh.face_component_index(fid) {
+            for &vi in tri {
+                if comp_seen[cid].insert(vi) {
+                    comp_verts[cid].push(verts[vi]);
+                }
+            }
+        }
+    }
+
+    let mut frames: Vec<Option<PlateFrame>> = Vec::with_capacity(islands.len());
+    for isl in islands.iter() {
+        if isl.is_rolled_tube || isl.faces.is_empty() {
+            frames.push(None);
+            continue;
+        }
+        let Some(comp_id) = mesh.face_component_index(isl.faces[0].face_id) else {
+            frames.push(None);
+            continue;
+        };
+        let mut seen_fids = BTreeSet::new();
+        let mut ref_n: Option<Vec3> = None;
+        let mut is_planar = true;
+        let mut d_sum = 0.0;
+        let mut d_cnt = 0usize;
+        let mut bb2 = BBox2::empty();
+        for f in &isl.faces {
+            for &p2 in &f.vertices_2d {
+                bb2.expand_point(p2);
+            }
+            if !seen_fids.insert(f.face_id) {
+                continue;
+            }
+            let n = normals[f.face_id];
+            let nr = *ref_n.get_or_insert(n);
+            if nr.dot(n).abs() < 0.96 {
+                is_planar = false;
+                break;
+            }
+            for &vi in &faces[f.face_id] {
+                d_sum += verts[vi].dot(nr);
+                d_cnt += 1;
+            }
+        }
+        let Some(nr) = ref_n else {
+            frames.push(None);
+            continue;
+        };
+        let area_mm2 = bb2.width() * bb2.height();
+        if !is_planar || d_cnt == 0 || area_mm2 < 20.0 {
+            frames.push(None);
+            continue;
+        }
+        let f0 = &isl.faces[0];
+        let tri = faces[f0.face_id];
+        let p0_3d = verts[tri[0]];
+        let e1_3d = verts[tri[1]] - p0_3d;
+        let e1_len = e1_3d.length();
+        if e1_len <= 1e-6 {
+            frames.push(None);
+            continue;
+        }
+        frames.push(Some(PlateFrame {
+            comp_id,
+            origin_3d: p0_3d,
+            u_3d: e1_3d * (1.0 / e1_len),
+            normal: nr,
+            plane_d: d_sum / (d_cnt as f64),
+            origin_2d: f0.vertices_2d[0],
+            local_bb: bb2,
+            area_mm2,
+        }));
+    }
+
+    for (idx, isl) in islands.iter_mut().enumerate() {
+        let Some(pf) = frames[idx].as_ref() else {
+            continue;
+        };
+        let f0 = &isl.faces[0];
+        let e1_2d = f0.vertices_2d[1] - f0.vertices_2d[0];
+        let e1_2d_len = e1_2d.length().max(1e-9);
+        let u_2d = e1_2d * (1.0 / e1_2d_len);
+        let v_2d = Vec2::new(-u_2d.y, u_2d.x);
+        let e2_2d = f0.vertices_2d[2] - f0.vertices_2d[0];
+        let v_2d = if e2_2d.dot(v_2d) >= 0.0 {
+            v_2d
+        } else {
+            Vec2::new(u_2d.y, -u_2d.x)
+        };
+        let tri = faces[f0.face_id];
+        let e2_3d = verts[tri[2]] - pf.origin_3d;
+        let v_raw = e2_3d - pf.u_3d * e2_3d.dot(pf.u_3d);
+        let v_len = v_raw.length();
+        if v_len <= 1e-6 {
+            continue;
+        }
+        let v_3d = v_raw * (1.0 / v_len);
+
+        for (cid, cverts) in comp_verts.iter().enumerate() {
+            if cid == pf.comp_id || cverts.len() < 3 {
+                continue;
+            }
+            let mut min_d = f64::INFINITY;
+            let mut max_d = f64::NEG_INFINITY;
+            for &p in cverts {
+                let d = p.dot(pf.normal) - pf.plane_d;
+                min_d = min_d.min(d);
+                max_d = max_d.max(d);
+            }
+            // Component must sit flush on ONE side of the plate (resting on top, not straddling
+            // deeply or floating far away), and extend perpendicular away from the plate.
+            let rests_pos = min_d.abs() <= tol && max_d > 3.0 * tol;
+            let rests_neg = max_d.abs() <= tol && min_d < -3.0 * tol;
+            if !rests_pos && !rests_neg {
+                continue;
+            }
+            let target_d = if rests_pos { min_d } else { max_d };
+            let mut contact_2d: Vec<Vec2> = Vec::new();
+            for &p in cverts {
+                let d = p.dot(pf.normal) - pf.plane_d;
+                if (d - target_d).abs() <= tol {
+                    let rel = p - pf.origin_3d;
+                    let cu = rel.dot(pf.u_3d) * scale;
+                    let cv = rel.dot(v_3d) * scale;
+                    let p2 = pf.origin_2d + u_2d * cu + v_2d * cv;
+                    contact_2d.push(p2);
+                }
+            }
+            if contact_2d.len() < 3 {
+                continue;
+            }
+            let hull = convex_hull_2d(&contact_2d);
+            if hull.len() < 3 {
+                continue;
+            }
+            let mut h_bb = BBox2::empty();
+            for &p in &hull {
+                h_bb.expand_point(p);
+            }
+            // Reject footprints outside plate bounds or almost as big as the entire plate
+            // (e.g. box front/back walls flush on the outer perimeter).
+            let h_area = polygon_area_abs(&hull);
+            if h_area < 4.0 || h_area > pf.area_mm2 * 0.85 {
+                continue;
+            }
+            let margin = 1.5;
+            if h_bb.min.x < pf.local_bb.min.x + margin
+                || h_bb.max.x > pf.local_bb.max.x - margin
+                || h_bb.min.y < pf.local_bb.min.y + margin
+                || h_bb.max.y > pf.local_bb.max.y - margin
+            {
+                continue;
+            }
+            let raw_name = mesh.components()[cid].trim();
+            let short_label = if raw_name.chars().count() > 16 {
+                raw_name.chars().take(16).collect::<String>()
+            } else {
+                raw_name.to_string()
+            };
+            isl.footprints.push(FootprintGuide {
+                polyline: hull,
+                label: short_label,
+            });
+        }
+    }
+}
+
+fn polygon_area_abs(poly: &[Vec2]) -> f64 {
+    let n = poly.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        sum += a.x * b.y - b.x * a.y;
+    }
+    sum.abs() * 0.5
+}
+
+fn convex_hull_2d(pts: &[Vec2]) -> Vec<Vec2> {
+    let mut sorted = pts.to_vec();
+    sorted.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+    sorted.dedup_by(|a, b| (*a - *b).length_sq() < 1e-4);
+    if sorted.len() < 3 {
+        return sorted;
+    }
+    let cross = |o: Vec2, a: Vec2, b: Vec2| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    let mut lower: Vec<Vec2> = Vec::with_capacity(sorted.len());
+    for &p in &sorted {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 1e-6 {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper: Vec<Vec2> = Vec::with_capacity(sorted.len());
+    for &p in sorted.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 1e-6 {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+/// Detects rotational `0°` phase reference marks on eccentric cams (bore offset from outer
+/// center by `>= 1.0 mm`) and rolled drive shafts (`RolledTube` longitudinal seam tick).
+pub fn detect_phase_marks(islands: &mut [UnfoldedIsland]) {
+    for isl in islands.iter_mut() {
+        isl.phase_marks.clear();
+        if isl.is_rolled_tube {
+            let mut bb = BBox2::empty();
+            for f in &isl.faces {
+                for &p in &f.vertices_2d {
+                    bb.expand_point(p);
+                }
+            }
+            if bb.is_valid() && bb.width() >= 10.0 && bb.height() >= 6.0 {
+                isl.phase_marks.push(PhaseMark {
+                    origin: Vec2::new(bb.min.x + 2.0, bb.min.y),
+                    dir: Vec2::new(0.0, 1.0),
+                    length_mm: (bb.height() * 0.25).clamp(2.5, 6.0),
+                    label: "0 deg",
+                });
+            }
+            continue;
+        }
+        // Eccentric cam disc detection: one outer loop + closed inner cutout bore with offset >= 1.0 mm.
+        let loops = trace_cut_boundary_loops(isl);
+        if loops.len() < 2 {
+            continue;
+        }
+        let max_idx = loops
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.signed_area.abs().total_cmp(&b.signed_area.abs()))
+            .map_or(0, |(i, _)| i);
+        let loop_center = |lp: &BoundaryLoop| -> Option<(Vec2, f64)> {
+            if !lp.is_closed || lp.edge_indices.len() < 6 {
+                return None;
+            }
+            let mut sum = Vec2::new(0.0, 0.0);
+            for &ei in &lp.edge_indices {
+                sum += isl.edges[ei].p0;
+            }
+            let c = sum * (1.0 / lp.edge_indices.len() as f64);
+            let mut r_sum = 0.0;
+            for &ei in &lp.edge_indices {
+                r_sum += (isl.edges[ei].p0 - c).length();
+            }
+            Some((c, r_sum / lp.edge_indices.len() as f64))
+        };
+        let Some((outer_c, outer_r)) = loop_center(&loops[max_idx]) else {
+            continue;
+        };
+        let mut r_min = f64::INFINITY;
+        let mut r_max = 0.0_f64;
+        for &ei in &loops[max_idx].edge_indices {
+            let r = (isl.edges[ei].p0 - outer_c).length();
+            r_min = r_min.min(r);
+            r_max = r_max.max(r);
+        }
+        // Only treat nearly circular outer discs as eccentric cams (rejects wings, levers, and walls).
+        if r_min <= 1e-3 || r_max > r_min * 1.25 {
+            continue;
+        }
+        for (idx, lp) in loops.iter().enumerate() {
+            if idx == max_idx {
+                continue;
+            }
+            let Some((hole_c, hole_r)) = loop_center(lp) else {
+                continue;
+            };
+            let off = outer_c - hole_c;
+            let ecc = off.length();
+            if ecc >= 1.0 && hole_r < outer_r * 0.75 {
+                isl.phase_marks.push(PhaseMark {
+                    origin: hole_c,
+                    dir: off * (1.0 / ecc),
+                    length_mm: (outer_r * 0.85).max(ecc + 3.0),
+                    label: "0 deg",
+                });
+            }
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct IslandGroupKey {
+    backing: ComponentBacking,
+    is_rolled_tube: bool,
+    face_count: usize,
+    flap_count: usize,
+    cutout_count: usize,
+    material_id: usize,
+    span_hi_q: i64,
+    span_lo_q: i64,
+    cut_edge_lens_q: Vec<i64>,
+}
+
+/// Groups geometrically identical islands into a single representative carrying `quantity = N`
+/// and marks copies as `is_grouped_duplicate = true` so packing & export omit redundant copies
+/// while keeping every face intact for `.foldcraft` persistence and 3D hover picking.
+pub fn compute_island_quantity_groups(islands: &mut [UnfoldedIsland], enabled: bool) {
+    for isl in islands.iter_mut() {
+        isl.quantity = 1;
+        isl.is_grouped_duplicate = false;
+    }
+    if !enabled || islands.len() < 2 {
+        return;
+    }
+
+    let sig_of = |isl: &UnfoldedIsland| -> Option<IslandGroupKey> {
+        if isl.faces.is_empty() || !isl.footprints.is_empty() {
+            return None; // Never hide an island that carries unique assembly footprints.
+        }
+        let mut bb = BBox2::empty();
+        for f in &isl.faces {
+            for &p in &f.vertices_2d {
+                bb.expand_point(p);
+            }
+        }
+        let w = bb.width();
+        let h = bb.height();
+        let (hi, lo) = if w >= h { (w, h) } else { (h, w) };
+        let q = |v: f64| (v * 4.0).round() as i64; // 0.25 mm bucket tolerance
+        let cutout_count = isl.edges.iter().filter(|e| e.is_cutout).count();
+        let mut cut_edge_lens_q: Vec<i64> = isl
+            .edges
+            .iter()
+            .filter(|e| e.kind == PatternEdgeKind::Cut)
+            .map(|e| q((e.p1 - e.p0).length()))
+            .collect();
+        cut_edge_lens_q.sort_unstable();
+        if cut_edge_lens_q.len() > 64 {
+            return None;
+        }
+        let material_id = isl.faces[0].material_id.unwrap_or(usize::MAX);
+        Some(IslandGroupKey {
+            backing: isl.backing,
+            is_rolled_tube: isl.is_rolled_tube,
+            face_count: isl.faces.len(),
+            flap_count: isl.flaps.len(),
+            cutout_count,
+            material_id,
+            span_hi_q: q(hi),
+            span_lo_q: q(lo),
+            cut_edge_lens_q,
+        })
+    };
+
+    let mut rep_by_sig: BTreeMap<IslandGroupKey, usize> = BTreeMap::new();
+    for idx in 0..islands.len() {
+        let Some(sig) = sig_of(&islands[idx]) else {
+            continue;
+        };
+        if let Some(&rep_idx) = rep_by_sig.get(&sig) {
+            islands[rep_idx].quantity += 1;
+            islands[idx].quantity = 0;
+            islands[idx].is_grouped_duplicate = true;
+        } else {
+            rep_by_sig.insert(sig, idx);
+        }
+    }
+}
+
 /// Returns the set of edge indices inside `island.edges` that belong to closed **inner cutout /
 /// hole** boundary loops (negative 2D signed area on CCW triangles).
 pub fn detect_inner_hole_cut_edges(island: &UnfoldedIsland) -> BTreeSet<usize> {
@@ -1086,6 +1511,10 @@ fn project_cap_faces_to_island(
         component_name: None,
         is_rolled_tube: false,
         backing: ComponentBacking::Paper,
+        footprints: Vec::new(),
+        phase_marks: Vec::new(),
+        quantity: 1,
+        is_grouped_duplicate: false,
     };
 
     // Flag all inner hole loops as `is_cutout = true`.
@@ -1422,6 +1851,10 @@ fn build_rolled_tube_island(
         component_name: None,
         is_rolled_tube: true,
         backing: ComponentBacking::Paper,
+        footprints: Vec::new(),
+        phase_marks: Vec::new(),
+        quantity: 1,
+        is_grouped_duplicate: false,
     };
     island.normalize_local_origin();
     Some(island)
@@ -2138,5 +2571,190 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn assembly_footprint_projects_standing_pillar_onto_deck() {
+        let mut verts = Vec::new();
+        let mut faces = Vec::new();
+        let mut fcomps = Vec::new();
+        let push_box = |v: &mut Vec<Vec3>,
+                        f: &mut Vec<[usize; 3]>,
+                        fc: &mut Vec<Option<usize>>,
+                        cid: usize,
+                        lo: Vec3,
+                        hi: Vec3| {
+            let b = v.len();
+            v.extend([
+                Vec3::new(lo.x, lo.y, lo.z),
+                Vec3::new(hi.x, lo.y, lo.z),
+                Vec3::new(hi.x, hi.y, lo.z),
+                Vec3::new(lo.x, hi.y, lo.z),
+                Vec3::new(lo.x, lo.y, hi.z),
+                Vec3::new(hi.x, lo.y, hi.z),
+                Vec3::new(hi.x, hi.y, hi.z),
+                Vec3::new(lo.x, hi.y, hi.z),
+            ]);
+            for q in [
+                [0, 3, 2, 1],
+                [4, 5, 6, 7],
+                [0, 1, 5, 4],
+                [2, 3, 7, 6],
+                [3, 0, 4, 7],
+                [1, 2, 6, 5],
+            ] {
+                f.push([b + q[0], b + q[1], b + q[2]]);
+                f.push([b + q[0], b + q[2], b + q[3]]);
+                fc.push(Some(cid));
+                fc.push(Some(cid));
+            }
+        };
+        push_box(
+            &mut verts,
+            &mut faces,
+            &mut fcomps,
+            0,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(60.0, 40.0, 1.5),
+        );
+        push_box(
+            &mut verts,
+            &mut faces,
+            &mut fcomps,
+            1,
+            Vec3::new(20.0, 15.0, 1.5),
+            Vec3::new(30.0, 25.0, 30.0),
+        );
+        let mesh = Mesh::from_indexed_full(
+            verts,
+            faces,
+            Vec::new(),
+            &[],
+            &[],
+            &[],
+            vec!["Deck".to_string(), "Pillar".to_string()],
+            &fcomps,
+        )
+        .expect("deck+pillar");
+
+        let mut engine = crate::CommandEngine::default();
+        engine
+            .execute(crate::Command::LoadMesh {
+                name: "FootprintTest".to_string(),
+                mesh,
+            })
+            .expect("load");
+        engine
+            .execute(crate::Command::SetComponentMode {
+                component_id: 0,
+                mode: ComponentUnfoldMode::FlatPlate,
+            })
+            .expect("deck plate");
+        engine.execute(crate::Command::UnfoldAll).expect("unfold");
+
+        let pat = engine.document().pattern.as_ref().expect("pattern");
+        let deck = pat
+            .islands
+            .iter()
+            .find(|i| i.component_name.as_deref() == Some("Deck"))
+            .expect("deck island");
+        assert_eq!(deck.footprints.len(), 1, "pillar footprint must be projected onto deck");
+        assert_eq!(deck.footprints[0].label, "Pillar");
+        let area = polygon_area_abs(&deck.footprints[0].polyline);
+        assert!((area - 100.0).abs() < 1.0, "expected ~100 mm² footprint, got {area:.2}");
+    }
+
+    #[test]
+    fn eccentric_cam_phase_mark_points_toward_high_point() {
+        let segs = 20usize;
+        let r_out = 14.5;
+        let r_in = 4.0;
+        let ecc = 4.5;
+        let mut verts = Vec::new();
+        let mut faces = Vec::new();
+        for z in [0.0, 1.5] {
+            for k in 0..segs {
+                let a = std::f64::consts::TAU * (k as f64) / (segs as f64);
+                verts.push(Vec3::new(ecc + r_out * a.cos(), r_out * a.sin(), z));
+            }
+            for k in 0..segs {
+                let a = std::f64::consts::TAU * (k as f64) / (segs as f64);
+                verts.push(Vec3::new(r_in * a.cos(), r_in * a.sin(), z));
+            }
+        }
+        let ob = 0;
+        let ib = segs;
+        let ot = segs * 2;
+        let it = segs * 3;
+        for i in 0..segs {
+            let j = (i + 1) % segs;
+            faces.push([ob + i, ob + j, ot + j]);
+            faces.push([ob + i, ot + j, ot + i]);
+            faces.push([ib + i, it + i, it + j]);
+            faces.push([ib + i, it + j, ib + j]);
+            faces.push([ot + i, ot + j, it + j]);
+            faces.push([ot + i, it + j, it + i]);
+            faces.push([ob + i, ib + i, ib + j]);
+            faces.push([ob + i, ib + j, ob + j]);
+        }
+        let fcomps = vec![Some(0); faces.len()];
+        let mesh = Mesh::from_indexed_full(
+            verts,
+            faces,
+            Vec::new(),
+            &[],
+            &[],
+            &[],
+            vec!["Cam".to_string()],
+            &fcomps,
+        )
+        .expect("cam");
+        let mut islands = unfold_thin_plate_component(&mesh, 0, ComponentUnfoldMode::FlatPlate, 1.0);
+        detect_phase_marks(&mut islands);
+        assert_eq!(islands[0].phase_marks.len(), 1, "eccentric cam must receive a 0 deg phase mark");
+        assert_eq!(islands[0].phase_marks[0].label, "0 deg");
+    }
+
+    #[test]
+    fn washer_generator_and_quantity_grouping_work_end_to_end() {
+        let mut engine = crate::CommandEngine::default();
+        engine
+            .execute(crate::Command::AddWasher {
+                outer_diam_mm: 15.0,
+                inner_diam_mm: 8.4,
+                thickness_mm: 1.5,
+                count: 4,
+                segments: 16,
+            })
+            .expect("add washers");
+
+        let pat = engine.document().pattern.as_ref().expect("pattern");
+        assert_eq!(pat.islands.len(), 4);
+        assert!(
+            pat.islands
+                .iter()
+                .all(|i| i.backing == ComponentBacking::Cardboard15),
+            "1.5 mm washer must auto-select K1.5 backing"
+        );
+        assert!(
+            pat.islands
+                .iter()
+                .all(|i| i.edges.iter().any(|e| e.is_cutout)),
+            "washer inner bore must be marked is_cutout"
+        );
+
+        let mut cfg = engine.document().config;
+        cfg.group_identical_islands = true;
+        engine.execute(crate::Command::UpdateConfig(cfg)).expect("group");
+
+        let pat2 = engine.document().pattern.as_ref().expect("grouped pattern");
+        let visible: Vec<_> = pat2
+            .islands
+            .iter()
+            .filter(|i| !i.is_grouped_duplicate)
+            .collect();
+        assert_eq!(visible.len(), 1, "4 identical washers must collapse to 1 visible island");
+        assert_eq!(visible[0].quantity, 4);
+        assert_eq!(visible[0].quantity_badge().as_deref(), Some("x4"));
     }
 }

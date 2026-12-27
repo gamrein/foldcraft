@@ -61,6 +61,9 @@ pub fn export_dxf(pattern: &UnfoldedPattern, options: &DxfExportOptions) -> Stri
     out.push_str("0\nSECTION\n2\nENTITIES\n");
 
     for island in &pattern.islands {
+        if island.is_grouped_duplicate {
+            continue;
+        }
         for edge in &island.edges {
             let layer = match edge.kind {
                 PatternEdgeKind::Cut if edge.is_cutout => "CUTOUT",

@@ -48,6 +48,8 @@ pub struct SvgExportOptions {
     pub show_component_names: bool,
     /// Whether to render matching cut-edge pair IDs (`1`, `2`, ...).
     pub show_edge_ids: bool,
+    /// Draw dashed assembly footprint outlines and `0°` phase ticks on CAD parts (default: `true`).
+    pub show_assembly_guides: bool,
     /// Plotter/cutting-machine mode (Inkscape/Cricut/Silhouette): omits background, fills,
     /// textures, and labels, and annotates vector groups with `inkscape:groupmode="layer"`.
     pub plotter_mode: bool,
@@ -72,6 +74,7 @@ impl Default for SvgExportOptions {
             show_island_labels: false,
             show_component_names: false,
             show_edge_ids: false,
+            show_assembly_guides: true,
             plotter_mode: false,
         }
     }
@@ -174,6 +177,9 @@ fn emit_fill_layers(
     if options.fill_faces && options.show_flaps {
         let _ = writeln!(out, r##"  <g id="glue-flaps" fill="#edece6" stroke="none">"##);
         for island in &pattern.islands {
+            if island.is_grouped_duplicate {
+                continue;
+            }
             for flap in &island.flaps {
                 let p0 = island.to_sheet(flap.polygon[0]);
                 let p1 = island.to_sheet(flap.polygon[1]);
@@ -203,6 +209,9 @@ fn emit_fill_layers(
     if options.fill_faces {
         let _ = writeln!(out, r##"  <g id="faces" fill="#f7f7f5" stroke="none">"##);
         for island in &pattern.islands {
+            if island.is_grouped_duplicate {
+                continue;
+            }
             for face in &island.faces {
                 let p0 = island.to_sheet(face.vertices_2d[0]);
                 let p1 = island.to_sheet(face.vertices_2d[1]);
@@ -231,6 +240,9 @@ fn emit_fill_layers(
         if options.show_textures && !materials.is_empty() {
             let mut has_baked = false;
             for island in &pattern.islands {
+                if island.is_grouped_duplicate {
+                    continue;
+                }
                 if let Some(baked) =
                     bake_island_texture(island, materials, options.texture_dpi, options.bleed_mm)
                 {
@@ -270,6 +282,7 @@ fn layer_attrs(plotter_mode: bool, label: &str) -> String {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn emit_line_layers(out: &mut String, pattern: &UnfoldedPattern, options: &SvgExportOptions) {
     if options.show_flat_edges {
         let la = layer_attrs(options.plotter_mode, "FLAT_FOLD");
@@ -316,6 +329,9 @@ fn emit_line_layers(out: &mut String, pattern: &UnfoldedPattern, options: &SvgEx
         options.cut_stroke_mm
     );
     for island in &pattern.islands {
+        if island.is_grouped_duplicate {
+            continue;
+        }
         for edge in &island.edges {
             if edge.kind == PatternEdgeKind::Cut
                 && (options.show_cut_lines || edge.is_cutout)
@@ -356,6 +372,9 @@ fn emit_line_layers(out: &mut String, pattern: &UnfoldedPattern, options: &SvgEx
             (options.cut_stroke_mm * 1.4).max(0.28)
         );
         for island in &pattern.islands {
+            if island.is_grouped_duplicate {
+                continue;
+            }
             for edge in &island.edges {
                 if edge.kind == PatternEdgeKind::Cut && edge.is_cardboard_stop && !edge.has_flap {
                     let p0 = island.to_sheet(edge.p0);
@@ -379,6 +398,9 @@ fn emit_fold_edges(
     show_flaps: bool,
 ) {
     for island in &pattern.islands {
+        if island.is_grouped_duplicate {
+            continue;
+        }
         for edge in &island.edges {
             if edge.kind == target_kind {
                 let p0 = island.to_sheet(edge.p0);
@@ -406,6 +428,7 @@ fn emit_fold_edges(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn emit_label_layers(
     out: &mut String,
     pattern: &UnfoldedPattern,
@@ -418,6 +441,9 @@ fn emit_label_layers(
             r##"  <g id="edge-ids" fill="#475569" font-family="sans-serif" font-size="2.6" text-anchor="middle" dominant-baseline="central">"##
         );
         for island in &pattern.islands {
+            if island.is_grouped_duplicate {
+                continue;
+            }
             for edge in &island.edges {
                 let Some(pair_id) = edge.pair_id else {
                     continue;
@@ -442,12 +468,71 @@ fn emit_label_layers(
         let _ = writeln!(out, "  </g>");
     }
 
+    if options.show_assembly_guides {
+        let _ = writeln!(out, r#"  <g id="assembly-guides" fill="none">"#);
+        for island in &pattern.islands {
+            if island.is_grouped_duplicate {
+                continue;
+            }
+            for fp in &island.footprints {
+                if fp.polyline.len() < 3 {
+                    continue;
+                }
+                let mut pts_attr = String::new();
+                let mut sum = foldcraft_math::Vec2::new(0.0, 0.0);
+                for &pt in &fp.polyline {
+                    let s = island.to_sheet(pt);
+                    sum += s;
+                    let _ = write!(pts_attr, "{:.3},{:.3} ", s.x, mirror_y - s.y);
+                }
+                let _ = writeln!(
+                    out,
+                    r##"    <polygon points="{}" stroke="#0f766e" stroke-width="0.24" stroke-dasharray="1.8,1.2"/>"##,
+                    pts_attr.trim_end()
+                );
+                if !fp.label.is_empty() {
+                    let c = sum * (1.0 / fp.polyline.len() as f64);
+                    let _ = writeln!(
+                        out,
+                        r##"    <text x="{:.3}" y="{:.3}" fill="#0f766e" font-family="sans-serif" font-size="1.9" text-anchor="middle" dominant-baseline="central">{}</text>"##,
+                        c.x,
+                        mirror_y - c.y,
+                        escape_xml(&fp.label)
+                    );
+                }
+            }
+            for pm in &island.phase_marks {
+                let p0 = island.to_sheet(pm.origin);
+                let p1 = island.to_sheet(pm.origin + pm.dir * pm.length_mm);
+                let _ = writeln!(
+                    out,
+                    r##"    <line x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}" stroke="#0f766e" stroke-width="0.35" stroke-linecap="round"/>"##,
+                    p0.x,
+                    mirror_y - p0.y,
+                    p1.x,
+                    mirror_y - p1.y
+                );
+                let _ = writeln!(
+                    out,
+                    r##"    <text x="{:.3}" y="{:.3}" fill="#0f766e" font-family="sans-serif" font-size="2.0" dominant-baseline="central">{}</text>"##,
+                    p1.x + 0.8,
+                    mirror_y - p1.y,
+                    escape_xml(pm.label)
+                );
+            }
+        }
+        let _ = writeln!(out, "  </g>");
+    }
+
     if options.show_island_labels || options.show_component_names {
         let _ = writeln!(
             out,
             r##"  <g id="labels" fill="#64748b" font-family="sans-serif" font-weight="600" text-anchor="middle" dominant-baseline="central">"##
         );
         for island in &pattern.islands {
+            if island.is_grouped_duplicate {
+                continue;
+            }
             let Some(mut label) =
                 island.display_label(options.show_island_labels, options.show_component_names)
             else {
@@ -467,6 +552,33 @@ fn emit_label_layers(
                 center.x,
                 mirror_y - center.y,
                 escape_xml(&label)
+            );
+        }
+        let _ = writeln!(out, "  </g>");
+    }
+
+    let has_badges = pattern
+        .islands
+        .iter()
+        .any(|isl| isl.quantity_badge().is_some());
+    if has_badges {
+        let _ = writeln!(
+            out,
+            r##"  <g id="quantity-badges" fill="#0f766e" font-family="sans-serif" font-weight="700" font-size="3.0" text-anchor="end">"##
+        );
+        for island in &pattern.islands {
+            if island.is_grouped_duplicate {
+                continue;
+            }
+            let Some(badge) = island.quantity_badge() else {
+                continue;
+            };
+            let bb = island.faces_sheet_bbox();
+            let _ = writeln!(
+                out,
+                r#"    <text x="{:.3}" y="{:.3}">{badge}</text>"#,
+                bb.max.x - 1.0,
+                mirror_y - (bb.max.y - 3.2)
             );
         }
         let _ = writeln!(out, "  </g>");

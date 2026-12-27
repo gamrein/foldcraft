@@ -232,3 +232,64 @@ pub fn textured_cube(size: f64) -> Result<Mesh, CoreError> {
     Mesh::from_indexed_with_materials(vertices, faces, vec![mat], &face_materials, &face_uvs)
 }
 
+/// Parametric hollow annular washer / spacer ring centered at the origin along Z.
+///
+/// Generates a clean watertight single-component mesh ready for `FlatPlate` unfolding
+/// with an automatic `is_cutout` inner bore.
+pub fn washer_ring(
+    outer_diam_mm: f64,
+    inner_diam_mm: f64,
+    thickness_mm: f64,
+    segments: usize,
+) -> Result<Mesh, CoreError> {
+    let segs = segments.clamp(8, 64);
+    let r_out = (outer_diam_mm * 0.5).max(1.5);
+    let r_in = (inner_diam_mm * 0.5).clamp(0.4, r_out - 0.6);
+    let h = thickness_mm.clamp(0.2, 10.0);
+
+    let mut vertices = Vec::with_capacity(segs * 4);
+    for z in [0.0, h] {
+        for r in [r_out, r_in] {
+            for k in 0..segs {
+                let ang = std::f64::consts::TAU * (k as f64) / (segs as f64);
+                vertices.push(Vec3::new(r * ang.cos(), r * ang.sin(), z));
+            }
+        }
+    }
+
+    let mut faces = Vec::with_capacity(segs * 8);
+    let ob = 0;
+    let ib = segs;
+    let ot = segs * 2;
+    let it = segs * 3;
+    for i in 0..segs {
+        let j = (i + 1) % segs;
+        faces.push([ob + i, ob + j, ot + j]);
+        faces.push([ob + i, ot + j, ot + i]);
+        faces.push([ib + i, it + i, it + j]);
+        faces.push([ib + i, it + j, ib + j]);
+        faces.push([ot + i, ot + j, it + j]);
+        faces.push([ot + i, it + j, it + i]);
+        faces.push([ob + i, ib + i, ib + j]);
+        faces.push([ob + i, ib + j, ob + j]);
+    }
+
+    let comp_name = format!(
+        "Distanzscheibe_{:.0}x{:.1}x{:.1}",
+        r_out * 2.0,
+        r_in * 2.0,
+        h
+    );
+    let fcomps = vec![Some(0); faces.len()];
+    Mesh::from_indexed_full(
+        vertices,
+        faces,
+        Vec::new(),
+        &[],
+        &[],
+        &[],
+        vec![comp_name],
+        &fcomps,
+    )
+}
+

@@ -223,6 +223,14 @@ pub enum Command {
     },
     /// Automatically classify thin planar CAD components (`thickness <= max_thickness_mm`), rolled tubes, and cardboard backings.
     AutoDetectCadComponents { max_thickness_mm: f64 },
+    /// Append `count` parametric hollow washer / spacer rings as FlatPlate components (auto-matched to cardboard backing).
+    AddWasher {
+        outer_diam_mm: f64,
+        inner_diam_mm: f64,
+        thickness_mm: f64,
+        count: usize,
+        segments: usize,
+    },
 }
 
 impl Command {
@@ -258,6 +266,7 @@ impl Command {
             Self::SetComponentMode { .. } => "cad.component_mode",
             Self::SetComponentBacking { .. } => "cad.component_backing",
             Self::AutoDetectCadComponents { .. } => "cad.auto_detect_plates",
+            Self::AddWasher { .. } => "cad.add_washer",
         }
     }
 
@@ -290,6 +299,7 @@ impl Command {
             Self::SetComponentMode { .. } => "Komponenten-Modus",
             Self::SetComponentBacking { .. } => "Karton-Träger",
             Self::AutoDetectCadComponents { .. } => "CAD-Teile erkennen",
+            Self::AddWasher { .. } => "Unterlegscheibe hinzufügen",
         }
     }
 }
@@ -674,6 +684,108 @@ fn apply_command(doc: &mut Document, cmd: Command) -> Result<(), CoreError> {
             if doc.pattern.is_some() {
                 doc.recompute_unfold()?;
             }
+            Ok(())
+        }
+        Command::AddWasher {
+            outer_diam_mm,
+            inner_diam_mm,
+            thickness_mm,
+            count,
+            segments,
+        } => {
+            let count = count.clamp(1, 24);
+            let scale = doc.config.scale.max(1e-6);
+            let r_out_mm = (outer_diam_mm * 0.5).max(1.5);
+            let thick_mm = thickness_mm.clamp(0.2, 10.0);
+            let backing = if thick_mm >= 1.8 {
+                crate::ComponentBacking::Cardboard20
+            } else if thick_mm >= 1.3 {
+                crate::ComponentBacking::Cardboard15
+            } else if thick_mm >= 0.8 {
+                crate::ComponentBacking::Cardboard10
+            } else {
+                crate::ComponentBacking::Paper
+            };
+            let proto = crate::primitives::washer_ring(
+                outer_diam_mm / scale,
+                inner_diam_mm / scale,
+                thick_mm / scale,
+                segments,
+            )?;
+
+            let (mut verts, mut faces, mut mats, mut fmats, mut fuvs, mut comps, mut fcomps, base_x) =
+                if let Some(existing) = doc.mesh.as_ref() {
+                    let bb = existing.bbox();
+                    let bx = bb.max.x + (r_out_mm + 4.0) / scale;
+                    let f_len = existing.faces().len();
+                    (
+                        existing.vertices().to_vec(),
+                        existing.faces().to_vec(),
+                        existing.materials().to_vec(),
+                        (0..f_len).map(|i| existing.face_material_index(i)).collect(),
+                        (0..f_len).map(|i| existing.face_uvs(i)).collect(),
+                        existing.components().to_vec(),
+                        (0..f_len).map(|i| existing.face_component_index(i)).collect(),
+                        bx,
+                    )
+                } else {
+                    (
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        0.0,
+                    )
+                };
+
+            let step_x = (r_out_mm * 2.0 + 4.0) / scale;
+            let base_name = proto
+                .components()
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Distanzscheibe".to_string());
+            let mut new_cids = Vec::with_capacity(count);
+            for k in 0..count {
+                let offset = foldcraft_math::Vec3::new(base_x + (k as f64) * step_x, 0.0, 0.0);
+                let cid = comps.len();
+                let label = if count == 1 {
+                    format!("{base_name}_{}", cid + 1)
+                } else {
+                    format!("{base_name}_{}", k + 1)
+                };
+                comps.push(label);
+                new_cids.push(cid);
+
+                let v_base = verts.len();
+                for &v in proto.vertices() {
+                    verts.push(v + offset);
+                }
+                for &tri in proto.faces() {
+                    faces.push([v_base + tri[0], v_base + tri[1], v_base + tri[2]]);
+                    fmats.push(None);
+                    fuvs.push(None);
+                    fcomps.push(Some(cid));
+                }
+            }
+
+            if mats.is_empty() && !fmats.is_empty() {
+                mats.shrink_to_fit();
+            }
+            let combined = crate::Mesh::from_indexed_full(
+                verts, faces, mats, &fmats, &fuvs, &[], comps, &fcomps,
+            )?;
+            doc.mesh = Some(std::sync::Arc::new(combined));
+            for cid in new_cids {
+                doc.component_modes
+                    .insert(cid, crate::ComponentUnfoldMode::FlatPlate);
+                if backing != crate::ComponentBacking::Paper {
+                    doc.component_backings.insert(cid, backing);
+                }
+            }
+            doc.recompute_unfold()?;
             Ok(())
         }
     }

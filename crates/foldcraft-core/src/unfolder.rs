@@ -139,6 +139,9 @@ pub struct UnfoldConfig {
     /// When true, pack cardboard-backed components onto separate print sheets grouped by board
     /// thickness so an entire sheet can be spray-mounted onto greyboard before cutting (default `true`).
     pub separate_backing_sheets: bool,
+    /// When true, group geometrically identical parts into one representative carrying a `×N`
+    /// quantity badge on the print sheet (default `false`).
+    pub group_identical_islands: bool,
 }
 
 impl Default for UnfoldConfig {
@@ -162,6 +165,7 @@ impl Default for UnfoldConfig {
             cutout_clearance_mm: 0.0,
             paper_thickness_mm: 0.25,
             separate_backing_sheets: true,
+            group_identical_islands: false,
         }
     }
 }
@@ -211,9 +215,23 @@ pub struct UnfoldedIsland {
     pub is_rolled_tube: bool,
     /// Optional cardboard lamination backing (`Paper`, `Cardboard10`, `Cardboard15`, `Cardboard20`).
     pub backing: crate::ComponentBacking,
+    /// Dashed assembly footprint outlines of other CAD components resting flush on this plate.
+    pub footprints: Vec<crate::FootprintGuide>,
+    /// Rotational `0°` phase alignment marks on eccentric cams and rolled drive shafts.
+    pub phase_marks: Vec<crate::PhaseMark>,
+    /// Number of copies represented when identical parts are grouped (`1` normally, `0` on hidden copies).
+    pub quantity: usize,
+    /// True when this island is omitted from packing/export because an identical representative carries its count.
+    pub is_grouped_duplicate: bool,
 }
 
 impl UnfoldedIsland {
+    /// Returns an ASCII-safe quantity badge (`"x2"`, `"x4"`, ...) when grouped copies > 1.
+    #[must_use]
+    pub fn quantity_badge(&self) -> Option<String> {
+        (self.quantity > 1 && !self.is_grouped_duplicate).then(|| format!("x{}", self.quantity))
+    }
+
     /// Formats the optional island label from its 1-based `#id` and/or CAD `component_name`.
     #[must_use]
     pub fn display_label(&self, show_id: bool, show_component_name: bool) -> Option<String> {
@@ -273,6 +291,14 @@ impl UnfoldedIsland {
             for p in &mut flap.polygon {
                 *p -= origin;
             }
+        }
+        for fp in &mut self.footprints {
+            for p in &mut fp.polyline {
+                *p -= origin;
+            }
+        }
+        for pm in &mut self.phase_marks {
+            pm.origin -= origin;
         }
         self.recompute_local_bbox();
     }
@@ -455,6 +481,9 @@ impl UnfoldedPattern {
     pub fn recompute_sheet_bbox(&mut self) {
         let mut bbox = BBox2::empty();
         for island in &self.islands {
+            if island.is_grouped_duplicate {
+                continue;
+            }
             bbox.expand_box(island.sheet_bbox());
         }
         self.sheet_bbox = bbox;
@@ -1472,9 +1501,12 @@ pub fn unfold_mesh_with_components_and_backing(
             crate::apply_cutout_clearance_offset(island, config.cutout_clearance_mm);
         }
     }
+    crate::detect_assembly_footprints(mesh, &mut islands, config.scale);
+    crate::detect_phase_marks(&mut islands);
     for island in &mut islands {
         island.normalize_local_origin();
     }
+    crate::compute_island_quantity_groups(&mut islands, config.group_identical_islands);
 
     let cut_edges: BTreeSet<usize> = (0..mesh.edges().len())
         .filter(|eid| !joined_edges.contains(eid))
@@ -4709,6 +4741,10 @@ fn build_island(
         component_name,
         is_rolled_tube: false,
         backing: crate::ComponentBacking::Paper,
+            footprints: Vec::new(),
+            phase_marks: Vec::new(),
+            quantity: 1,
+            is_grouped_duplicate: false,
     }
 }
 
@@ -4821,6 +4857,10 @@ pub fn rebuild_pattern_from_saved_islands(
             component_name,
             is_rolled_tube: false,
             backing: crate::ComponentBacking::Paper,
+            footprints: Vec::new(),
+            phase_marks: Vec::new(),
+            quantity: 1,
+            is_grouped_duplicate: false,
         };
         island.recompute_local_bbox();
         islands.push(island);
@@ -5407,18 +5447,25 @@ pub fn pack_islands_shelf(islands: &mut [UnfoldedIsland], config: &UnfoldConfig)
 
     let mut groups: BTreeSet<crate::ComponentBacking> = BTreeSet::new();
     for island in islands.iter() {
-        groups.insert(island.backing);
+        if !island.is_grouped_duplicate {
+            groups.insert(island.backing);
+        }
     }
 
     if !config.separate_backing_sheets || groups.len() <= 1 {
-        let all_mask = vec![true; islands.len()];
-        pack_island_subset_into_pages(islands, &all_mask, config, 0);
+        let mask: Vec<bool> = islands.iter().map(|isl| !isl.is_grouped_duplicate).collect();
+        if mask.iter().any(|&v| v) {
+            pack_island_subset_into_pages(islands, &mask, config, 0);
+        }
         return;
     }
 
     let mut page_col_offset = 0usize;
     for backing in groups {
-        let mask: Vec<bool> = islands.iter().map(|isl| isl.backing == backing).collect();
+        let mask: Vec<bool> = islands
+            .iter()
+            .map(|isl| !isl.is_grouped_duplicate && isl.backing == backing)
+            .collect();
         if mask.iter().any(|&v| v) {
             page_col_offset += pack_island_subset_into_pages(islands, &mask, config, page_col_offset);
         }

@@ -20,10 +20,12 @@ mod unfolder;
 
 pub use assembly::{AssemblyPlan, AssemblyStep, build_assembly_plan};
 pub use cad::{
-    ComponentBacking, ComponentUnfoldMode, ContactEdgeSets, apply_cutout_clearance_offset,
-    attach_rolled_tube_overlap_flap, detect_cad_component_backings, detect_inner_hole_cut_edges,
+    ComponentBacking, ComponentUnfoldMode, ContactEdgeSets, FootprintGuide, PhaseMark,
+    apply_cutout_clearance_offset, attach_rolled_tube_overlap_flap, compute_island_quantity_groups,
+    detect_assembly_footprints, detect_cad_component_backings, detect_inner_hole_cut_edges,
     detect_inter_component_contact_edges, detect_inter_component_contact_edges_with_backing,
-    detect_thin_plate_components, unfold_cad_component_with_paper, unfold_thin_plate_component,
+    detect_phase_marks, detect_thin_plate_components, unfold_cad_component_with_paper,
+    unfold_thin_plate_component,
 };
 pub use command::{COMMAND_REGISTRY, Command, CommandEngine, CommandRecord, CommandSpec};
 pub use document::{Document, ScaleAxis};

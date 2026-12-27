@@ -546,6 +546,7 @@ impl AppController {
             show_island_labels: self.pdf_options.show_island_labels,
             show_component_names: self.pdf_options.show_component_names,
             show_edge_ids: self.pdf_options.show_edge_ids,
+            show_assembly_guides: self.pdf_options.show_assembly_guides,
             plotter_mode: self.svg_plotter_mode,
             ..SvgExportOptions::default()
         };
@@ -2816,6 +2817,39 @@ impl AppController {
             }
             Err(err) => {
                 self.status_message = format!("CAD-Erkennung fehlgeschlagen: {err}");
+            }
+        }
+    }
+
+    /// Appends `count` parametric hollow spacer/washer rings as `FlatPlate` components
+    /// (automatically matched to the nearest cardboard backing thickness).
+    pub fn add_washer(
+        &mut self,
+        outer_diam_mm: f64,
+        inner_diam_mm: f64,
+        thickness_mm: f64,
+        count: usize,
+        segments: usize,
+    ) {
+        self.cancel_island_drag();
+        match self.engine.execute(Command::AddWasher {
+            outer_diam_mm,
+            inner_diam_mm,
+            thickness_mm,
+            count,
+            segments,
+        }) {
+            Ok(()) => {
+                self.mesh_generation = self.mesh_generation.wrapping_add(1);
+                self.clamp_selected_island();
+                self.fit_3d_camera();
+                self.needs_fit_2d = true;
+                self.status_message = format!(
+                    "{count}× Unterlegscheibe Ø{outer_diam_mm:.1}/Ø{inner_diam_mm:.1} × {thickness_mm:.1} mm hinzugefügt"
+                );
+            }
+            Err(err) => {
+                self.status_message = format!("Scheibe konnte nicht erstellt werden: {err}");
             }
         }
     }

@@ -86,7 +86,13 @@ pub struct FoldCraftApp {
     cutout_clearance_draft: f64,
     paper_thickness_draft: f64,
     separate_backing_draft: bool,
+    group_identical_draft: bool,
     auto_align_draft: bool,
+    show_washer_dialog: bool,
+    washer_outer_mm: f64,
+    washer_inner_mm: f64,
+    washer_thick_mm: f64,
+    washer_count: usize,
     preset_name_input: String,
     selected_preset_name: Option<String>,
     auto_reunfold: bool,
@@ -135,7 +141,13 @@ impl FoldCraftApp {
             cutout_clearance_draft: cfg.cutout_clearance_mm,
             paper_thickness_draft: cfg.paper_thickness_mm,
             separate_backing_draft: cfg.separate_backing_sheets,
+            group_identical_draft: cfg.group_identical_islands,
             auto_align_draft: cfg.auto_align_islands,
+            show_washer_dialog: false,
+            washer_outer_mm: 15.0,
+            washer_inner_mm: 8.4,
+            washer_thick_mm: 1.5,
+            washer_count: 2,
             preset_name_input: String::new(),
             selected_preset_name: None,
             auto_reunfold: false,
@@ -206,6 +218,7 @@ impl FoldCraftApp {
         self.cutout_clearance_draft = cfg.cutout_clearance_mm;
         self.paper_thickness_draft = cfg.paper_thickness_mm;
         self.separate_backing_draft = cfg.separate_backing_sheets;
+        self.group_identical_draft = cfg.group_identical_islands;
         self.auto_align_draft = cfg.auto_align_islands;
     }
 
@@ -221,6 +234,7 @@ impl FoldCraftApp {
             || (self.cutout_clearance_draft - doc_cfg.cutout_clearance_mm).abs() > 1e-3
             || (self.paper_thickness_draft - doc_cfg.paper_thickness_mm).abs() > 1e-3
             || self.separate_backing_draft != doc_cfg.separate_backing_sheets
+            || self.group_identical_draft != doc_cfg.group_identical_islands
             || self.auto_align_draft != doc_cfg.auto_align_islands
     }
 
@@ -257,6 +271,7 @@ impl FoldCraftApp {
             clearance_mm,
             paper_mm,
             separate_backing,
+            group_identical,
             auto_align,
         ) = (
             self.strategy_draft,
@@ -269,6 +284,7 @@ impl FoldCraftApp {
             self.cutout_clearance_draft,
             self.paper_thickness_draft,
             self.separate_backing_draft,
+            self.group_identical_draft,
             self.auto_align_draft,
         );
 
@@ -286,6 +302,7 @@ impl FoldCraftApp {
                     cfg.cutout_clearance_mm = clearance_mm.clamp(0.0, 5.0);
                     cfg.paper_thickness_mm = paper_mm.clamp(0.05, 2.0);
                     cfg.separate_backing_sheets = separate_backing;
+                    cfg.group_identical_islands = group_identical;
                     cfg.auto_align_islands = auto_align;
                     match bg_engine.execute(Command::UpdateConfig(cfg)) {
                         Ok(()) => {
@@ -1896,6 +1913,18 @@ impl FoldCraftApp {
             {
                 trigger_auto = true;
             }
+            if ui
+                .checkbox(
+                    &mut self.group_identical_draft,
+                    "Gleiche Teile gruppieren (×2, ×4)",
+                )
+                .on_hover_text(
+                    "Fasst identische Bauteile (z. B. 4 Trägerwände, 2 Stellringe) zu einem Schnittteil mit ×N-Badge zusammen",
+                )
+                .changed()
+            {
+                trigger_auto = true;
+            }
 
             let has_pending = self.has_pending_unfold();
             ui.add_space(4.0);
@@ -2142,12 +2171,68 @@ impl FoldCraftApp {
                     {
                         self.ctrl.auto_detect_cad_plates(2.5);
                     }
+                    if ui
+                        .small_button("Scheibe +")
+                        .on_hover_text(
+                            "Parametrische Distanz-/Unterlegscheiben als Karton-Flachteile erzeugen",
+                        )
+                        .clicked()
+                    {
+                        self.show_washer_dialog = !self.show_washer_dialog;
+                    }
                     if !self.ctrl.hidden_components.is_empty()
                         && ui.small_button("Alle einblenden").clicked()
                     {
                         self.ctrl.show_all_components();
                     }
                 });
+                if self.show_washer_dialog {
+                    ui.add_space(4.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label(egui::RichText::new("Distanz-/Unterlegscheibe").strong().small());
+                        egui::Grid::new("washer_gen_grid")
+                            .num_columns(2)
+                            .spacing([6.0, 3.0])
+                            .show(ui, |ui| {
+                                ui.label("Außen-Ø (mm):");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.washer_outer_mm)
+                                        .range(3.0..=120.0)
+                                        .speed(0.5),
+                                );
+                                ui.end_row();
+                                ui.label("Innen-Ø (mm):");
+                                let max_in = (self.washer_outer_mm - 1.2).max(1.0);
+                                ui.add(
+                                    egui::DragValue::new(&mut self.washer_inner_mm)
+                                        .range(0.8..=max_in)
+                                        .speed(0.2),
+                                );
+                                ui.end_row();
+                                ui.label("Dicke (mm):");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.washer_thick_mm)
+                                        .range(0.2..=6.0)
+                                        .speed(0.1),
+                                );
+                                ui.end_row();
+                                ui.label("Stückzahl:");
+                                ui.add(egui::DragValue::new(&mut self.washer_count).range(1..=12));
+                                ui.end_row();
+                            });
+                        if ui.small_button("Hinzufügen & abwickeln").clicked() {
+                            self.ctrl.add_washer(
+                                self.washer_outer_mm,
+                                self.washer_inner_mm,
+                                self.washer_thick_mm,
+                                self.washer_count,
+                                20,
+                            );
+                            self.show_washer_dialog = false;
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("components_list_scroll")
                     .max_height(200.0)
@@ -2477,6 +2562,13 @@ impl FoldCraftApp {
             )
             .on_hover_text(
                 "Druckt CAD-/Blender-Komponentennamen direkt auf die Inseln im PDF/SVG",
+            );
+            ui.checkbox(
+                &mut self.ctrl.pdf_options.show_assembly_guides,
+                "Montagehilfen (Grundrisse & 0°)",
+            )
+            .on_hover_text(
+                "Zeichnet gestrichelte Klebe-Grundrisse aufstehender Bauteile und 0°-Phasenmarken auf Nocken/Wellen",
             );
             ui.checkbox(
                 &mut self.ctrl.pdf_options.show_registration_marks,
