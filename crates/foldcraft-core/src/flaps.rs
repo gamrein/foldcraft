@@ -162,6 +162,9 @@ pub struct FlapConfig {
     /// When true, dynamically scales each flap's height to its edge length, parent face depth,
     /// and gluing partner face depth (capped by `width_mm`).
     pub dynamic_height: bool,
+    /// When true, automatically adds 90° assembly glue flaps on perpendicular contact seams
+    /// between separate planar CAD plate components (e.g. box side walls meeting front/back/deck).
+    pub auto_contact_flaps: bool,
 }
 
 impl Default for FlapConfig {
@@ -175,6 +178,7 @@ impl Default for FlapConfig {
             color_flaps: false,
             side_rule: FlapSideRule::Auto,
             dynamic_height: true,
+            auto_contact_flaps: true,
         }
     }
 }
@@ -349,7 +353,7 @@ fn occurrences_share_endpoint(
 
 /// Assigns compact sequential pair IDs (`1, 2, 3, ...`) walking each island's 2D cut contour
 /// in physical order, then generates collision-checked glue flaps respecting `config.side_rule`
-/// and manual per-edge `overrides`.
+/// and manual per-edge `overrides` (assuming `scale = 1.0`).
 pub fn generate_flaps_and_pair_ids(
     mesh: &Mesh,
     islands: &mut [UnfoldedIsland],
@@ -357,6 +361,32 @@ pub fn generate_flaps_and_pair_ids(
     overrides: &BTreeMap<usize, FlapPlacement>,
     flat_threshold_rad: f64,
     overlap_eps_mm: f64,
+) {
+    generate_flaps_and_pair_ids_with_scale(
+        mesh,
+        islands,
+        config,
+        overrides,
+        flat_threshold_rad,
+        overlap_eps_mm,
+        1.0,
+    );
+}
+
+/// Full scale-aware glue-flap generator supporting:
+/// - Paired 2-sided 3D seams
+/// - Automatic 90° structural contact flaps between separate touching planar CAD plates
+/// - Manual 1-click free flaps (`FlapPlacement::SideA`/`SideB`) on any unpaired outer edge
+/// - Full-length wide roll-overlap tabs on `RolledTube` islands
+#[allow(clippy::too_many_lines)]
+pub fn generate_flaps_and_pair_ids_with_scale(
+    mesh: &Mesh,
+    islands: &mut [UnfoldedIsland],
+    config: &FlapConfig,
+    overrides: &BTreeMap<usize, FlapPlacement>,
+    flat_threshold_rad: f64,
+    overlap_eps_mm: f64,
+    scale: f64,
 ) {
     for island in islands.iter_mut() {
         island.flaps.clear();
@@ -442,6 +472,64 @@ pub fn generate_flaps_and_pair_ids(
             islands[island_idx].edges[edge_idx].has_flap = true;
             caches[island_idx].flap_aabbs.push(poly_aabb(&flap.polygon));
             islands[island_idx].flaps.push(flap);
+        }
+    }
+
+    // Unpaired outer cut edges: automatic 90° CAD wall-to-wall contact flaps + manual 1-click free flaps.
+    let paired_set: BTreeSet<usize> = paired_order.iter().copied().collect();
+    let contact_edges = if config.auto_contact_flaps {
+        crate::detect_inter_component_contact_edges(mesh, islands, scale, config.min_edge_length_mm)
+    } else {
+        BTreeSet::new()
+    };
+
+    for island_idx in 0..islands.len() {
+        if islands[island_idx].is_rolled_tube {
+            continue;
+        }
+        let mut seen_free_eids = BTreeSet::new();
+        let edge_count = islands[island_idx].edges.len();
+        for edge_idx in 0..edge_count {
+            let edge = islands[island_idx].edges[edge_idx];
+            if edge.kind != PatternEdgeKind::Cut
+                || edge.is_cutout
+                || edge.has_flap
+                || paired_set.contains(&edge.mesh_edge_id)
+            {
+                continue;
+            }
+            // Avoid duplicating a free flap on both mirrored halves of a DoubleFoldPlate.
+            if !seen_free_eids.insert(edge.mesh_edge_id) {
+                continue;
+            }
+            let placement = overrides
+                .get(&edge.mesh_edge_id)
+                .copied()
+                .unwrap_or(FlapPlacement::Auto);
+            let want_flap = match placement {
+                FlapPlacement::SideA | FlapPlacement::SideB => true,
+                FlapPlacement::None => false,
+                FlapPlacement::Auto => contact_edges.contains(&(island_idx, edge_idx)),
+            };
+            if !want_flap {
+                continue;
+            }
+            if let Some(flap) = try_build_flap_for_side(
+                mesh,
+                &islands[island_idx],
+                &caches[island_idx],
+                edge_idx,
+                edge.mesh_edge_id,
+                PatternEdgeKind::Mountain,
+                config,
+                overlap_eps_mm,
+                true,
+                None,
+            ) {
+                islands[island_idx].edges[edge_idx].has_flap = true;
+                caches[island_idx].flap_aabbs.push(poly_aabb(&flap.polygon));
+                islands[island_idx].flaps.push(flap);
+            }
         }
     }
 

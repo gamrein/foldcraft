@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::{
-    ComponentUnfoldMode, CoreError, FlapPlacement, Mesh, UnfoldConfig, UnfoldedPattern,
-    generate_flaps_and_pair_ids, unfold_mesh_with_components,
+    ComponentBacking, ComponentUnfoldMode, CoreError, FlapPlacement, Mesh, UnfoldConfig,
+    UnfoldedPattern, generate_flaps_and_pair_ids_with_scale,
+    unfold_mesh_with_components_and_backing,
 };
 
 /// Principal 3D bounding-box axis used for physical millimeter sizing.
@@ -31,7 +32,7 @@ impl ScaleAxis {
 }
 
 /// Pure-data FoldCraft document holding the 3D source mesh (shared via `Arc` for O(1) Undo/Redo snapshots),
-/// unfolding parameters, manual seam cuts & preferred joins, glue-flap overrides, CAD component modes, and the 2D pattern.
+/// unfolding parameters, manual seam cuts & preferred joins, glue-flap overrides, CAD component modes & backings, and the 2D pattern.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Document {
     pub name: String,
@@ -43,8 +44,10 @@ pub struct Document {
     pub preferred_joins: BTreeSet<usize>,
     /// Manual per-edge glue flap placement overrides.
     pub flap_overrides: BTreeMap<usize, FlapPlacement>,
-    /// Optional per-component CAD unfolding mode (`Solid3D`, `FlatPlate`, `DoubleFoldPlate`).
+    /// Optional per-component CAD unfolding mode (`Solid3D`, `FlatPlate`, `DoubleFoldPlate`, `RolledTube`).
     pub component_modes: BTreeMap<usize, ComponentUnfoldMode>,
+    /// Optional per-component cardboard lamination backing (`Paper`, `Cardboard10`, `Cardboard15`, `Cardboard20`).
+    pub component_backings: BTreeMap<usize, ComponentBacking>,
     pub pattern: Option<UnfoldedPattern>,
 }
 
@@ -64,6 +67,7 @@ impl Document {
             preferred_joins: BTreeSet::new(),
             flap_overrides: BTreeMap::new(),
             component_modes: BTreeMap::new(),
+            component_backings: BTreeMap::new(),
             pattern: None,
         }
     }
@@ -76,16 +80,25 @@ impl Document {
             .unwrap_or(ComponentUnfoldMode::Solid3D)
     }
 
+    /// Returns the active cardboard lamination backing for `component_id` (defaults to `Paper`).
+    pub fn component_backing(&self, component_id: usize) -> ComponentBacking {
+        self.component_backings
+            .get(&component_id)
+            .copied()
+            .unwrap_or(ComponentBacking::Paper)
+    }
+
     /// Recomputes the full 2D pattern (unfold + glue flaps + multi-page packing).
     pub fn recompute_unfold(&mut self) -> Result<&UnfoldedPattern, CoreError> {
         let mesh = self.mesh.as_ref().ok_or(CoreError::NoMeshLoaded)?;
-        let pattern = unfold_mesh_with_components(
+        let pattern = unfold_mesh_with_components_and_backing(
             mesh,
             &self.config,
             &self.forced_cuts,
             &self.preferred_joins,
             &self.flap_overrides,
             &self.component_modes,
+            &self.component_backings,
         );
         self.pattern = Some(pattern);
         self.pattern.as_ref().ok_or(CoreError::NoMeshLoaded)
@@ -99,13 +112,14 @@ impl Document {
             return Ok(());
         };
         let flat_rad = self.config.flat_angle_threshold_deg.to_radians();
-        generate_flaps_and_pair_ids(
+        generate_flaps_and_pair_ids_with_scale(
             mesh,
             &mut pattern.islands,
             &self.config.flaps,
             &self.flap_overrides,
             flat_rad,
             self.config.overlap_epsilon_mm,
+            self.config.scale,
         );
         for island in &mut pattern.islands {
             island.recompute_local_bbox();

@@ -6,7 +6,7 @@ use foldcraft_math::{
     unfold_adjacent_triangle,
 };
 
-use crate::flaps::{FlapConfig, FlapPlacement, GlueFlap, generate_flaps_and_pair_ids};
+use crate::flaps::{FlapConfig, FlapPlacement, GlueFlap};
 use crate::mesh::classify_fold;
 use crate::{FoldKind, Mesh};
 
@@ -133,6 +133,12 @@ pub struct UnfoldConfig {
     /// Optional radial/per-side clearance expansion (mm) applied to interior cutout/hole loops
     /// (`is_cutout`) to prevent tight paper axles/slots from binding (default `0.0`).
     pub cutout_clearance_mm: f64,
+    /// Physical paper/cardstock thickness in millimeters (default `0.25` mm ≈ 200 g/m²).
+    /// Used for rolled-tube neutral-axis circumference compensation and sheet headers.
+    pub paper_thickness_mm: f64,
+    /// When true, pack cardboard-backed components onto separate print sheets grouped by board
+    /// thickness so an entire sheet can be spray-mounted onto greyboard before cutting (default `true`).
+    pub separate_backing_sheets: bool,
 }
 
 impl Default for UnfoldConfig {
@@ -154,6 +160,8 @@ impl Default for UnfoldConfig {
             auto_align_islands: true,
             flaps: FlapConfig::default(),
             cutout_clearance_mm: 0.0,
+            paper_thickness_mm: 0.25,
+            separate_backing_sheets: true,
         }
     }
 }
@@ -199,6 +207,8 @@ pub struct UnfoldedIsland {
     pub component_name: Option<String>,
     /// True when this island was unrolled via `ComponentUnfoldMode::RolledTube` (uses a single wide roll-overlap tab).
     pub is_rolled_tube: bool,
+    /// Optional cardboard lamination backing (`Paper`, `Cardboard10`, `Cardboard15`, `Cardboard20`).
+    pub backing: crate::ComponentBacking,
 }
 
 impl UnfoldedIsland {
@@ -1113,9 +1123,8 @@ pub fn unfold_mesh_full(
     )
 }
 
-/// Unfolds `mesh` into 2D islands, honoring per-component CAD plate modes (`FlatPlate` /
-/// `DoubleFoldPlate`) for thin solid components while unfolding `Solid3D` components normally.
-#[allow(clippy::too_many_lines)]
+/// Unfolds `mesh` into 2D islands, honoring per-component CAD plate/tube modes while unfolding
+/// `Solid3D` components normally.
 pub fn unfold_mesh_with_components(
     mesh: &Mesh,
     config: &UnfoldConfig,
@@ -1123,6 +1132,29 @@ pub fn unfold_mesh_with_components(
     preferred_joins: &BTreeSet<usize>,
     flap_overrides: &BTreeMap<usize, FlapPlacement>,
     component_modes: &BTreeMap<usize, crate::ComponentUnfoldMode>,
+) -> UnfoldedPattern {
+    unfold_mesh_with_components_and_backing(
+        mesh,
+        config,
+        forced_cuts,
+        preferred_joins,
+        flap_overrides,
+        component_modes,
+        &BTreeMap::new(),
+    )
+}
+
+/// Unfolds `mesh` into 2D islands, honoring per-component CAD plate/tube modes, paper-thickness
+/// rolled-tube compensation, cardboard lamination backings, and optional separated backing sheets.
+#[allow(clippy::too_many_lines)]
+pub fn unfold_mesh_with_components_and_backing(
+    mesh: &Mesh,
+    config: &UnfoldConfig,
+    forced_cuts: &BTreeSet<usize>,
+    preferred_joins: &BTreeSet<usize>,
+    flap_overrides: &BTreeMap<usize, FlapPlacement>,
+    component_modes: &BTreeMap<usize, crate::ComponentUnfoldMode>,
+    component_backings: &BTreeMap<usize, crate::ComponentBacking>,
 ) -> UnfoldedPattern {
     let face_count = mesh.faces().len();
     let flat_threshold_rad = config.flat_angle_threshold_deg.to_radians();
@@ -1141,7 +1173,13 @@ pub fn unfold_mesh_with_components(
             if mode == crate::ComponentUnfoldMode::Solid3D {
                 continue;
             }
-            let built = crate::unfold_thin_plate_component(mesh, comp_id, mode, config.scale);
+            let built = crate::unfold_cad_component_with_paper(
+                mesh,
+                comp_id,
+                mode,
+                config.scale,
+                config.paper_thickness_mm,
+            );
             if !built.is_empty() {
                 handled_components.insert(comp_id);
                 cad_islands.extend(built);
@@ -1402,15 +1440,30 @@ pub fn unfold_mesh_with_components(
             .collect();
     }
 
-    // Generate collision-checked glue flaps and sequential contour pair numbers, apply optional
-    // cutout clearance expansion, then normalize bboxes.
-    generate_flaps_and_pair_ids(
+    // Assign per-component cardboard lamination backing to every island before packing.
+    if !component_backings.is_empty() {
+        for island in &mut islands {
+            if let Some(cid) = island
+                .faces
+                .first()
+                .and_then(|f| mesh.face_component_index(f.face_id))
+                && let Some(&backing) = component_backings.get(&cid)
+            {
+                island.backing = backing;
+            }
+        }
+    }
+
+    // Generate collision-checked glue flaps (including auto 90° CAD wall contact flaps),
+    // sequential contour pair numbers, optional cutout clearance expansion, then normalize bboxes.
+    crate::generate_flaps_and_pair_ids_with_scale(
         mesh,
         &mut islands,
         &config.flaps,
         flap_overrides,
         flat_threshold_rad,
         config.overlap_epsilon_mm,
+        config.scale,
     );
     if config.cutout_clearance_mm > 1e-4 {
         for island in &mut islands {
@@ -4651,6 +4704,7 @@ fn build_island(
         transform: Transform2D::IDENTITY,
         component_name,
         is_rolled_tube: false,
+        backing: crate::ComponentBacking::Paper,
     }
 }
 
@@ -4760,18 +4814,20 @@ pub fn rebuild_pattern_from_saved_islands(
             transform,
             component_name,
             is_rolled_tube: false,
+            backing: crate::ComponentBacking::Paper,
         };
         island.recompute_local_bbox();
         islands.push(island);
     }
 
-    generate_flaps_and_pair_ids(
+    crate::generate_flaps_and_pair_ids_with_scale(
         mesh,
         &mut islands,
         &config.flaps,
         flap_overrides,
         flat_threshold_rad,
         config.overlap_epsilon_mm,
+        config.scale,
     );
     for island in &mut islands {
         island.recompute_local_bbox();
@@ -5331,15 +5387,11 @@ impl MaxRectsPage {
 /// `0°/90°/180°/270°` so matching gluing edges and flaps face each other closely,
 /// fills leftover pockets on earlier pages before opening new sheets, and strictly
 /// guarantees `island_spacing_mm` clearance and printable page margins.
-#[allow(clippy::too_many_lines)]
+///
+/// When `config.separate_backing_sheets` is enabled and multiple `ComponentBacking` materials
+/// are present (e.g. normal paper + 1.5 mm cardboard-mounted parts), each material group starts
+/// cleanly on its own print sheet so a full sheet can be spray-mounted onto cardboard at once.
 pub fn pack_islands_shelf(islands: &mut [UnfoldedIsland], config: &UnfoldConfig) {
-    let pw = config.page_width_mm.max(40.0);
-    let ph = config.page_height_mm.max(40.0);
-    let margin = config.page_margin_mm.clamp(0.0, pw.min(ph) * 0.35);
-    let usable_w = (pw - 2.0 * margin).max(20.0);
-    let usable_h = (ph - 2.0 * margin).max(20.0);
-    let spacing = config.island_spacing_mm.max(0.0);
-
     for island in islands.iter_mut() {
         island.recompute_local_bbox();
     }
@@ -5347,21 +5399,62 @@ pub fn pack_islands_shelf(islands: &mut [UnfoldedIsland], config: &UnfoldConfig)
         return;
     }
 
+    let mut groups: BTreeSet<crate::ComponentBacking> = BTreeSet::new();
+    for island in islands.iter() {
+        groups.insert(island.backing);
+    }
+
+    if !config.separate_backing_sheets || groups.len() <= 1 {
+        let all_mask = vec![true; islands.len()];
+        pack_island_subset_into_pages(islands, &all_mask, config, 0);
+        return;
+    }
+
+    let mut page_col_offset = 0usize;
+    for backing in groups {
+        let mask: Vec<bool> = islands.iter().map(|isl| isl.backing == backing).collect();
+        if mask.iter().any(|&v| v) {
+            page_col_offset += pack_island_subset_into_pages(islands, &mask, config, page_col_offset);
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn pack_island_subset_into_pages(
+    islands: &mut [UnfoldedIsland],
+    in_subset: &[bool],
+    config: &UnfoldConfig,
+    page_col_offset: usize,
+) -> usize {
+    let pw = config.page_width_mm.max(40.0);
+    let ph = config.page_height_mm.max(40.0);
+    let margin = config.page_margin_mm.clamp(0.0, pw.min(ph) * 0.35);
+    let usable_w = (pw - 2.0 * margin).max(20.0);
+    let usable_h = (ph - 2.0 * margin).max(20.0);
+    let spacing = config.island_spacing_mm.max(0.0);
+
     let adj = build_island_adjacency(islands);
     let cut_edge_map = build_cut_edge_map(islands);
     let mut island_shared_edges: Vec<Vec<usize>> = vec![Vec::new(); islands.len()];
     for (&eid, occs) in &cut_edge_map {
-        if occs.len() == 2 && occs[0].island_idx != occs[1].island_idx {
+        if occs.len() == 2
+            && occs[0].island_idx != occs[1].island_idx
+            && in_subset[occs[0].island_idx]
+            && in_subset[occs[1].island_idx]
+        {
             island_shared_edges[occs[0].island_idx].push(eid);
             island_shared_edges[occs[1].island_idx].push(eid);
         }
     }
 
-    let has_any_seam = adj.iter().any(|m| !m.is_empty());
-    let order = if has_any_seam {
+    let has_any_seam = island_shared_edges.iter().any(|m| !m.is_empty());
+    let order: Vec<usize> = if has_any_seam {
         compute_adjacency_order(islands, &adj)
+            .into_iter()
+            .filter(|&idx| in_subset[idx])
+            .collect()
     } else {
-        let mut fallback: Vec<usize> = (0..islands.len()).collect();
+        let mut fallback: Vec<usize> = (0..islands.len()).filter(|&idx| in_subset[idx]).collect();
         fallback.sort_by(|&a, &b| {
             islands[b]
                 .local_bbox
@@ -5476,12 +5569,15 @@ pub fn pack_islands_shelf(islands: &mut [UnfoldedIsland], config: &UnfoldConfig)
         pages[page_col].commit_placement(idx, placed_box, rot_k, spacing);
         island_page[idx] = Some((page_col, placed_box, rot_k));
 
-        let target_min = Vec2::new(page_col as f64 * pw + local_min.x, local_min.y);
+        let global_col = page_col_offset + page_col;
+        let target_min = Vec2::new(global_col as f64 * pw + local_min.x, local_min.y);
         let rot = f64::from(rot_k) * std::f64::consts::FRAC_PI_2;
         islands[idx].transform = Transform2D::new(Vec2::ZERO, rot);
         let current_min = islands[idx].sheet_bbox().min;
         islands[idx].transform.translation = target_min - current_min;
     }
+
+    pages.len()
 }
 
 /// Converts all faces of `island` into 2D sheet coordinates (mm).

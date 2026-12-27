@@ -166,7 +166,16 @@ pub fn build_scene_2d_full(
     scene.page_rows = rows;
 
     if options.show_page_grid {
-        push_page_grid(&mut scene, cols, rows, config, camera, viewport, *options);
+        push_page_grid(
+            &mut scene,
+            active_pattern,
+            cols,
+            rows,
+            config,
+            camera,
+            viewport,
+            *options,
+        );
     }
 
     let Some(pat) = active_pattern else {
@@ -191,8 +200,10 @@ pub fn build_scene_2d_full(
     scene
 }
 
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn push_page_grid(
     scene: &mut Scene2D,
+    pattern: Option<&UnfoldedPattern>,
     cols: usize,
     rows: usize,
     config: &UnfoldConfig,
@@ -203,6 +214,8 @@ fn push_page_grid(
     let pw = config.page_width_mm.max(20.0);
     let ph = config.page_height_mm.max(20.0);
     let margin = config.page_margin_mm.clamp(0.0, pw.min(ph) * 0.4);
+    let any_cardboard =
+        pattern.is_some_and(|pat| pat.islands.iter().any(|i| i.backing.is_cardboard()));
 
     let mut page_num = 1usize;
     for row in 0..rows {
@@ -218,6 +231,24 @@ fn push_page_grid(
                 (p_b.y - p_a.y).abs(),
             );
 
+            let page_backing = pattern.and_then(|pat| {
+                let mut found: Option<foldcraft_core::ComponentBacking> = None;
+                for isl in &pat.islands {
+                    let bb = isl.sheet_bbox();
+                    if bb.is_valid()
+                        && bb.max.x >= x0
+                        && bb.min.x <= x0 + pw
+                        && bb.max.y >= y0
+                        && bb.min.y <= y0 + ph
+                    {
+                        found = Some(found.map_or(isl.backing, |prev| prev.max(isl.backing)));
+                    }
+                }
+                found
+            });
+            let is_cardboard_page =
+                page_backing.is_some_and(foldcraft_core::ComponentBacking::is_cardboard);
+
             scene.page_rects.push(DrawRect {
                 rect: Rect2::new(
                     page_rect.x + 4.0,
@@ -230,8 +261,20 @@ fn push_page_grid(
             });
             scene.page_rects.push(DrawRect {
                 rect: page_rect,
-                fill: Some(palette::PAPER_FILL),
-                stroke: Some((palette::PAPER_BORDER, 1.0, LineStyle::Solid)),
+                fill: Some(if is_cardboard_page {
+                    Color::rgb(252, 248, 238)
+                } else {
+                    palette::PAPER_FILL
+                }),
+                stroke: Some((
+                    if is_cardboard_page {
+                        Color::rgb(196, 136, 52)
+                    } else {
+                        palette::PAPER_BORDER
+                    },
+                    if is_cardboard_page { 1.6 } else { 1.0 },
+                    LineStyle::Solid,
+                )),
             });
 
             if options.show_page_margins && margin > 0.0 {
@@ -250,10 +293,26 @@ fn push_page_grid(
                 });
             }
 
+            let label_text = if let Some(b) = page_backing
+                && b.is_cardboard()
+            {
+                format!("Seite {page_num} ({pw:.0}×{ph:.0} mm · {})", b.sheet_banner())
+            } else if any_cardboard {
+                format!(
+                    "Seite {page_num} ({pw:.0}×{ph:.0} mm · Papier {:.2} mm)",
+                    config.paper_thickness_mm
+                )
+            } else {
+                format!("Seite {page_num} ({pw:.0}×{ph:.0} mm)")
+            };
             scene.page_labels.push(DrawLabel {
                 pos: Vec2::new(page_rect.x + 8.0, page_rect.y + 12.0),
-                text: format!("Seite {page_num} ({pw:.0}×{ph:.0} mm)"),
-                color: palette::LABEL_MUTED,
+                text: label_text,
+                color: if is_cardboard_page {
+                    Color::rgb(154, 92, 18)
+                } else {
+                    palette::LABEL_MUTED
+                },
                 size_px: 10.5,
                 centered: false,
             });

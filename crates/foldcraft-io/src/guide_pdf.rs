@@ -618,7 +618,7 @@ fn render_cover_page(
     s
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn render_parts_index_pages(
     pattern: &UnfoldedPattern,
     plan: &AssemblyPlan,
@@ -717,13 +717,22 @@ fn render_parts_index_pages(
                     &clipped,
                 );
             }
+            let footer_line = if let Some(badge) = island.backing.guide_badge() {
+                format!("S.{} | {badge}", step.step_number)
+            } else {
+                format!("Schritt {}  |  {} Laschen", step.step_number, step.flap_count)
+            };
             draw_text(
                 &mut s,
                 rect.x + 8.0,
                 rect.y + 6.0,
                 7.0,
-                Rgb::new(0.40, 0.45, 0.50),
-                &format!("Schritt {}  |  {} Laschen", step.step_number, step.flap_count),
+                if island.backing.is_cardboard() {
+                    Rgb::new(0.62, 0.36, 0.06).for_mode(colored)
+                } else {
+                    Rgb::new(0.40, 0.45, 0.50)
+                },
+                &footer_line,
             );
         }
 
@@ -773,6 +782,10 @@ fn draw_step_card(
         Rgb::new(1.0, 1.0, 1.0),
         &num_str,
     );
+    let backing_badge = pattern
+        .islands
+        .get(step.island_idx)
+        .and_then(|isl| isl.backing.guide_badge());
     let header_title = if show_component_names
         && let Some(cname) = pattern
             .islands
@@ -781,8 +794,15 @@ fn draw_step_card(
             .map(str::trim)
             .filter(|name| !name.is_empty())
     {
-        let max_chars = ((rect.w - 110.0) / 5.0).clamp(10.0, 32.0) as usize;
-        format!("{} - {}", step.part_label, clip_ascii_label(cname, max_chars))
+        let reserve = if backing_badge.is_some() { 165.0 } else { 110.0 };
+        let max_chars = ((rect.w - reserve) / 5.0).clamp(8.0, 30.0) as usize;
+        if let Some(badge) = backing_badge {
+            format!("{} - {} {badge}", step.part_label, clip_ascii_label(cname, max_chars))
+        } else {
+            format!("{} - {}", step.part_label, clip_ascii_label(cname, max_chars))
+        }
+    } else if let Some(badge) = backing_badge {
+        format!("Teil {} {badge}", step.part_label)
     } else {
         format!("Teil {}", step.part_label)
     };

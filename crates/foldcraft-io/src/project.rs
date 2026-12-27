@@ -88,9 +88,21 @@ pub fn serialize_project(doc: &Document) -> String {
             let _ = writeln!(out, "COMP_MODE {cid} {}", mode.as_str());
         }
     }
+    for (&cid, &backing) in &doc.component_backings {
+        if backing != foldcraft_core::ComponentBacking::Paper {
+            let _ = writeln!(out, "COMP_BACKING {cid} {}", backing.as_str());
+        }
+    }
     if doc.config.cutout_clearance_mm > 1e-6 {
         let _ = writeln!(out, "CAD_CLEARANCE {:.6}", doc.config.cutout_clearance_mm);
     }
+    let _ = writeln!(
+        out,
+        "CAD_PAPER {:.6} {} {}",
+        doc.config.paper_thickness_mm,
+        u8::from(doc.config.flaps.auto_contact_flaps),
+        u8::from(doc.config.separate_backing_sheets),
+    );
 
     if let Some(pat) = doc.pattern.as_ref() {
         for &eid in &pat.joined_edges {
@@ -230,6 +242,7 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
     let mut preferred_joins = BTreeSet::new();
     let mut flap_overrides = BTreeMap::new();
     let mut component_modes = BTreeMap::new();
+    let mut component_backings = BTreeMap::new();
     let mut island_transforms: BTreeMap<usize, Transform2D> = BTreeMap::new();
     let mut saved_joined_edges: BTreeSet<usize> = BTreeSet::new();
     let mut saved_islands: Vec<SavedIslandData> = Vec::new();
@@ -325,6 +338,7 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
                     color_flaps,
                     side_rule,
                     dynamic_height,
+                    auto_contact_flaps: config.flaps.auto_contact_flaps,
                 };
             }
             "FORCED_CUT" => {
@@ -469,9 +483,28 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
                     component_modes.insert(cid, mode);
                 }
             }
+            "COMP_BACKING" => {
+                let cid = next_usize(&mut parts, line_num)?;
+                if let Some(tok) = parts.next()
+                    && let Some(backing) = foldcraft_core::ComponentBacking::from_str_opt(tok)
+                    && backing != foldcraft_core::ComponentBacking::Paper
+                {
+                    component_backings.insert(cid, backing);
+                }
+            }
             "CAD_CLEARANCE" => {
                 let c = next_f64(&mut parts, line_num)?;
                 config.cutout_clearance_mm = c.clamp(0.0, 5.0);
+            }
+            "CAD_PAPER" => {
+                let t = next_f64(&mut parts, line_num)?;
+                config.paper_thickness_mm = t.clamp(0.05, 2.0);
+                if let Some(tok) = parts.next() {
+                    config.flaps.auto_contact_flaps = tok != "0";
+                }
+                if let Some(tok) = parts.next() {
+                    config.separate_backing_sheets = tok != "0";
+                }
             }
             _ => {}
         }
@@ -483,6 +516,7 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
     doc.preferred_joins = preferred_joins;
     doc.flap_overrides = flap_overrides;
     doc.component_modes = component_modes;
+    doc.component_backings = component_backings;
 
     if !vertices.is_empty() && !faces.is_empty() {
         let raw_vertex_count = vertices.len();
@@ -511,13 +545,25 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
             } else {
                 saved_joined_edges
             };
-            let pattern = rebuild_pattern_from_saved_islands(
+            let mut pattern = rebuild_pattern_from_saved_islands(
                 &mesh,
                 &doc.config,
                 &doc.flap_overrides,
                 effective_joined,
                 saved_islands,
             );
+            if !doc.component_backings.is_empty() {
+                for isl in &mut pattern.islands {
+                    if let Some(cid) = isl
+                        .faces
+                        .first()
+                        .and_then(|f| mesh.face_component_index(f.face_id))
+                        && let Some(&b) = doc.component_backings.get(&cid)
+                    {
+                        isl.backing = b;
+                    }
+                }
+            }
             doc.mesh = Some(std::sync::Arc::new(mesh));
             doc.pattern = Some(pattern);
         } else {

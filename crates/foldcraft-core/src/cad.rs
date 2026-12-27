@@ -83,6 +83,113 @@ impl ComponentUnfoldMode {
     }
 }
 
+/// Optional cardboard / chipboard lamination backing for printed CAD parts.
+///
+/// Parts backed by greyboard/chipboard are printed on normal paper, glued flat onto the
+/// specified board thickness, and cut out — and can be packed onto dedicated print sheets.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum ComponentBacking {
+    /// Standard printable paper/cardstock (`UnfoldConfig::paper_thickness_mm`).
+    #[default]
+    Paper,
+    /// Print on paper and laminate onto 1.0 mm cardboard/greyboard.
+    Cardboard10,
+    /// Print on paper and laminate onto 1.5 mm cardboard/greyboard.
+    Cardboard15,
+    /// Print on paper and laminate onto 2.0 mm cardboard/greyboard.
+    Cardboard20,
+}
+
+impl ComponentBacking {
+    pub const ALL: [Self; 4] = [
+        Self::Paper,
+        Self::Cardboard10,
+        Self::Cardboard15,
+        Self::Cardboard20,
+    ];
+
+    pub const fn is_cardboard(self) -> bool {
+        !matches!(self, Self::Paper)
+    }
+
+    pub const fn thickness_mm(self) -> Option<f64> {
+        match self {
+            Self::Paper => None,
+            Self::Cardboard10 => Some(1.0),
+            Self::Cardboard15 => Some(1.5),
+            Self::Cardboard20 => Some(2.0),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Paper => "Papier",
+            Self::Cardboard10 => "Karton 1,0 mm",
+            Self::Cardboard15 => "Karton 1,5 mm",
+            Self::Cardboard20 => "Karton 2,0 mm",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Paper => "Pap",
+            Self::Cardboard10 => "K1.0",
+            Self::Cardboard15 => "K1.5",
+            Self::Cardboard20 => "K2.0",
+        }
+    }
+
+    /// ASCII-safe sheet header banner suitable for both PDF Type 1 Helvetica and 2D UI labels.
+    pub const fn sheet_banner(self) -> &'static str {
+        match self {
+            Self::Paper => "Papier",
+            Self::Cardboard10 => "Auf Karton 1.0 mm kleben",
+            Self::Cardboard15 => "Auf Karton 1.5 mm kleben",
+            Self::Cardboard20 => "Auf Karton 2.0 mm kleben",
+        }
+    }
+
+    /// Compact ASCII badge shown in PDF assembly guides.
+    pub const fn guide_badge(self) -> Option<&'static str> {
+        match self {
+            Self::Paper => None,
+            Self::Cardboard10 => Some("[Karton 1.0mm]"),
+            Self::Cardboard15 => Some("[Karton 1.5mm]"),
+            Self::Cardboard20 => Some("[Karton 2.0mm]"),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Paper => "paper",
+            Self::Cardboard10 => "k10",
+            Self::Cardboard15 => "k15",
+            Self::Cardboard20 => "k20",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "paper" | "papier" | "pap" => Some(Self::Paper),
+            "k10" | "k1.0" | "1.0" | "cardboard10" => Some(Self::Cardboard10),
+            "k15" | "k1.5" | "1.5" | "cardboard15" => Some(Self::Cardboard15),
+            "k20" | "k2.0" | "2.0" | "cardboard20" => Some(Self::Cardboard20),
+            _ => None,
+        }
+    }
+
+    /// Cycles through `Paper -> Cardboard10 -> Cardboard15 -> Cardboard20 -> Paper`.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Paper => Self::Cardboard10,
+            Self::Cardboard10 => Self::Cardboard15,
+            Self::Cardboard15 => Self::Cardboard20,
+            Self::Cardboard20 => Self::Paper,
+        }
+    }
+}
+
 /// Automatically inspects all named components of `mesh` and recommends:
 /// - `FlatPlate` for thin walls/decks/washers with inner cutouts (`thickness <= max_thickness_mm`)
 /// - `DoubleFoldPlate` for solid thin levers/arms/wings (`thickness <= max_thickness_mm`)
@@ -144,14 +251,63 @@ pub fn detect_thin_plate_components(
     modes
 }
 
+/// Recommends cardboard lamination backing (`1.0 / 1.5 / 2.0 mm`) for `FlatPlate` CAD components
+/// whose modeled thickness is `>= 0.85 mm` (structural walls with bearing holes, decks, washers).
+pub fn detect_cad_component_backings(
+    mesh: &Mesh,
+    scale: f64,
+    modes: &BTreeMap<usize, ComponentUnfoldMode>,
+) -> BTreeMap<usize, ComponentBacking> {
+    let mut backings = BTreeMap::new();
+    if !mesh.has_components() || scale <= 1e-9 {
+        return backings;
+    }
+    for (&comp_id, &mode) in modes {
+        if mode != ComponentUnfoldMode::FlatPlate {
+            continue;
+        }
+        let shells = component_connected_shells(mesh, comp_id);
+        let mut max_thick = 0.0_f64;
+        for shell in &shells {
+            if let Some(analysis) = analyze_plate_shell(mesh, shell, scale) {
+                max_thick = max_thick.max(analysis.thickness_mm);
+            }
+        }
+        let recommended = if max_thick >= 1.75 {
+            ComponentBacking::Cardboard20
+        } else if max_thick >= 1.15 {
+            ComponentBacking::Cardboard15
+        } else if max_thick >= 0.85 {
+            ComponentBacking::Cardboard10
+        } else {
+            ComponentBacking::Paper
+        };
+        if recommended != ComponentBacking::Paper {
+            backings.insert(comp_id, recommended);
+        }
+    }
+    backings
+}
+
 /// Unfolds a specialized CAD component (`FlatPlate`, `DoubleFoldPlate`, or `RolledTube`) into
-/// clean 2D paper island(s). Returns an empty vector for `Solid3D` or if the geometry is not
-/// compatible with the requested CAD mode (allowing callers to fall back to `Solid3D`).
+/// clean 2D paper island(s) assuming zero paper thickness (convenience wrapper).
 pub fn unfold_thin_plate_component(
     mesh: &Mesh,
     comp_id: usize,
     mode: ComponentUnfoldMode,
     scale: f64,
+) -> Vec<UnfoldedIsland> {
+    unfold_cad_component_with_paper(mesh, comp_id, mode, scale, 0.0)
+}
+
+/// Unfolds a specialized CAD component (`FlatPlate`, `DoubleFoldPlate`, or `RolledTube`) into
+/// clean 2D paper island(s), compensating rolled-tube circumference for `paper_thickness_mm`.
+pub fn unfold_cad_component_with_paper(
+    mesh: &Mesh,
+    comp_id: usize,
+    mode: ComponentUnfoldMode,
+    scale: f64,
+    paper_thickness_mm: f64,
 ) -> Vec<UnfoldedIsland> {
     if mode == ComponentUnfoldMode::Solid3D {
         return Vec::new();
@@ -165,7 +321,9 @@ pub fn unfold_thin_plate_component(
             ComponentUnfoldMode::FlatPlate | ComponentUnfoldMode::DoubleFoldPlate => {
                 build_plate_island(mesh, shell, mode, scale)
             }
-            ComponentUnfoldMode::RolledTube => build_rolled_tube_island(mesh, shell, scale),
+            ComponentUnfoldMode::RolledTube => {
+                build_rolled_tube_island(mesh, shell, scale, paper_thickness_mm)
+            }
         };
         if let Some(mut island) = built {
             island.component_name.clone_from(&comp_name);
@@ -173,6 +331,188 @@ pub fn unfold_thin_plate_component(
         }
     }
     islands
+}
+
+struct PlanarPlateInfo {
+    comp_id: usize,
+    normal: Vec3,
+    plane_d: f64,
+    min_3d: Vec3,
+    max_3d: Vec3,
+    is_double_fold: bool,
+    outer_cut_count: usize,
+}
+
+/// Detects 3D perpendicular wall-to-wall contact edges between separate planar CAD plate
+/// components (e.g. box side walls meeting front/back walls and top deck) and selects exactly
+/// one side per shared corner joint to receive a 90° assembly glue flap.
+#[allow(clippy::too_many_lines)]
+pub fn detect_inter_component_contact_edges(
+    mesh: &Mesh,
+    islands: &[UnfoldedIsland],
+    scale: f64,
+    min_edge_length_mm: f64,
+) -> BTreeSet<(usize, usize)> {
+    let mut result = BTreeSet::new();
+    if !mesh.has_components() || scale <= 1e-9 || islands.len() < 2 {
+        return result;
+    }
+
+    let verts = mesh.vertices();
+    let faces = mesh.faces();
+    let normals = mesh.face_normals();
+
+    // Extract 3D plane & bounding-box metadata for every planar CAD plate island.
+    let mut plates: Vec<Option<PlanarPlateInfo>> = Vec::with_capacity(islands.len());
+    for isl in islands {
+        if isl.is_rolled_tube || isl.faces.is_empty() {
+            plates.push(None);
+            continue;
+        }
+        let Some(comp_id) = mesh.face_component_index(isl.faces[0].face_id) else {
+            plates.push(None);
+            continue;
+        };
+        let mut seen_fids = BTreeSet::new();
+        let mut is_double_fold = false;
+        let mut ref_n: Option<Vec3> = None;
+        let mut is_planar = true;
+        let mut min_3d = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut max_3d = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let mut d_sum = 0.0;
+        let mut d_cnt = 0usize;
+
+        for f in &isl.faces {
+            if !seen_fids.insert(f.face_id) {
+                is_double_fold = true;
+                continue;
+            }
+            let n = normals[f.face_id];
+            let nr = *ref_n.get_or_insert(n);
+            if nr.dot(n).abs() < 0.96 {
+                is_planar = false;
+                break;
+            }
+            for &vi in &faces[f.face_id] {
+                let p = verts[vi];
+                min_3d = Vec3::new(min_3d.x.min(p.x), min_3d.y.min(p.y), min_3d.z.min(p.z));
+                max_3d = Vec3::new(max_3d.x.max(p.x), max_3d.y.max(p.y), max_3d.z.max(p.z));
+                d_sum += p.dot(nr);
+                d_cnt += 1;
+            }
+        }
+        let Some(normal) = ref_n else {
+            plates.push(None);
+            continue;
+        };
+        if !is_planar || d_cnt == 0 {
+            plates.push(None);
+            continue;
+        }
+        // Only treat islands that actually belong to a reduced planar plate (i.e. all interior
+        // non-hinge edges are Flat, or no non-hinge Mountain folds exist) as CAD plate walls.
+        let has_3d_folds = isl.edges.iter().any(|e| {
+            matches!(e.kind, PatternEdgeKind::Mountain)
+                || (e.kind == PatternEdgeKind::Valley
+                    && (e.dihedral_angle_rad.abs() - std::f64::consts::PI).abs() > 0.15)
+        });
+        if has_3d_folds {
+            plates.push(None);
+            continue;
+        }
+        let outer_cut_count = isl
+            .edges
+            .iter()
+            .filter(|e| e.kind == PatternEdgeKind::Cut && !e.is_cutout)
+            .count();
+
+        plates.push(Some(PlanarPlateInfo {
+            comp_id,
+            normal,
+            plane_d: d_sum / (d_cnt as f64),
+            min_3d,
+            max_3d,
+            is_double_fold,
+            outer_cut_count,
+        }));
+    }
+
+    // Contact tolerance in model units (~2.6 mm bridges solid CAD wall offsets of 1.0–2.5 mm).
+    let tol = 2.6 / scale;
+    let in_expanded_box = |p: Vec3, lo: Vec3, hi: Vec3| -> bool {
+        p.x >= lo.x - tol
+            && p.x <= hi.x + tol
+            && p.y >= lo.y - tol
+            && p.y <= hi.y + tol
+            && p.z >= lo.z - tol
+            && p.z <= hi.z + tol
+    };
+
+    for (ia, isl_a) in islands.iter().enumerate() {
+        let Some(pa) = plates[ia].as_ref() else {
+            continue;
+        };
+        let mut seen_eids_on_a = BTreeSet::new();
+        for (edge_idx, edge) in isl_a.edges.iter().enumerate() {
+            if edge.kind != PatternEdgeKind::Cut
+                || edge.is_cutout
+                || edge.pair_id.is_some()
+                || (edge.p1 - edge.p0).length() < min_edge_length_mm
+            {
+                continue;
+            }
+            if pa.is_double_fold && !seen_eids_on_a.insert(edge.mesh_edge_id) {
+                continue;
+            }
+            let Some(me) = mesh.edges().get(edge.mesh_edge_id) else {
+                continue;
+            };
+            let p0 = verts[me.v0];
+            let p1 = verts[me.v1];
+            let mid = (p0 + p1) * 0.5;
+            let q1 = p0 * 0.8 + p1 * 0.2;
+            let q2 = p0 * 0.2 + p1 * 0.8;
+
+            for (ib, pb_opt) in plates.iter().enumerate() {
+                if ia == ib {
+                    continue;
+                }
+                let Some(pb) = pb_opt.as_ref() else {
+                    continue;
+                };
+                if pb.comp_id == pa.comp_id {
+                    continue;
+                }
+                // Must be a ~90° perpendicular structural joint (rejects parallel washers/cranks).
+                if pa.normal.dot(pb.normal).abs() > 0.25 {
+                    continue;
+                }
+                // The 3D edge must lie within contact tolerance of plate B's plane AND extent.
+                if (mid.dot(pb.normal) - pb.plane_d).abs() > tol {
+                    continue;
+                }
+                if !in_expanded_box(q1, pb.min_3d, pb.max_3d)
+                    || !in_expanded_box(mid, pb.min_3d, pb.max_3d)
+                    || !in_expanded_box(q2, pb.min_3d, pb.max_3d)
+                {
+                    continue;
+                }
+
+                // Deterministic tie-breaker so only ONE wall per corner joint receives a flap:
+                // 1) Prefer single-layer FlatPlate over DoubleFoldPlate
+                // 2) Prefer fewer outer segments (continuous full-length lid flaps over segmented walls)
+                // 3) Break ties by lower island index
+                let a_rank = (pa.is_double_fold, pa.outer_cut_count, ia);
+                let b_rank = (pb.is_double_fold, pb.outer_cut_count, ib);
+                if a_rank < b_rank {
+                    result.insert((ia, edge_idx));
+                    break;
+                }
+            }
+        }
+    }
+
+    result
 }
 
 /// Returns the set of edge indices inside `island.edges` that belong to closed **inner cutout /
@@ -683,6 +1023,7 @@ fn project_cap_faces_to_island(
         transform: Transform2D::IDENTITY,
         component_name: None,
         is_rolled_tube: false,
+        backing: ComponentBacking::Paper,
     };
 
     // Flag all inner hole loops as `is_cutout = true`.
@@ -899,13 +1240,17 @@ fn build_rolled_tube_island(
     mesh: &Mesh,
     shell_faces: &[usize],
     scale: f64,
+    paper_thickness_mm: f64,
 ) -> Option<UnfoldedIsland> {
     let tube = analyze_tube_shell(mesh, shell_faces, scale)?;
     let verts = mesh.vertices();
     let faces = mesh.faces();
     let side_set: BTreeSet<usize> = tube.side_faces.iter().copied().collect();
     let r_mm = tube.radius * scale;
-    let circumference = std::f64::consts::TAU * r_mm;
+    // Neutral bending axis radius: outer diameter D rolled from paper of thickness t has neutral
+    // circumference pi * (D - t) = 2 * pi * (R - t/2).
+    let r_neutral = (r_mm - 0.5 * paper_thickness_mm.max(0.0)).max(r_mm * 0.70);
+    let circumference = std::f64::consts::TAU * r_neutral;
 
     let mut unfolded_faces = Vec::with_capacity(tube.side_faces.len());
     let mut face_raw_pts: Vec<[Vec2; 3]> = Vec::with_capacity(tube.side_faces.len());
@@ -931,9 +1276,9 @@ fn build_rolled_tube_island(
                 }
             }
         }
-        let q0 = Vec2::new(xs[0], thetas[0] * r_mm);
-        let q1 = Vec2::new(xs[1], thetas[1] * r_mm);
-        let q2 = Vec2::new(xs[2], thetas[2] * r_mm);
+        let q0 = Vec2::new(xs[0], thetas[0] * r_neutral);
+        let q1 = Vec2::new(xs[1], thetas[1] * r_neutral);
+        let q2 = Vec2::new(xs[2], thetas[2] * r_neutral);
         face_raw_pts.push([q0, q1, q2]);
 
         let flipped = (q1 - q0).perp_dot(q2 - q0) < 0.0;
@@ -1012,6 +1357,7 @@ fn build_rolled_tube_island(
         transform: Transform2D::IDENTITY,
         component_name: None,
         is_rolled_tube: true,
+        backing: ComponentBacking::Paper,
     };
     island.normalize_local_origin();
     Some(island)
@@ -1436,6 +1782,176 @@ mod tests {
                 .iter()
                 .all(|f| (f.vertices_2d[1] - f.vertices_2d[0]).perp_dot(f.vertices_2d[2] - f.vertices_2d[0]) > 0.0),
             "all plate triangles must stay positively oriented (CCW)"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn contact_flaps_free_toggle_and_cardboard_sheet_packing_work() {
+        // Two touching 1.2 mm perpendicular CAD walls (Floor in XY + Side wall in XZ)
+        // meeting along y = 0, x in [0..40].
+        let mut verts = Vec::new();
+        let mut faces = Vec::new();
+        let mut fcomps = Vec::new();
+        let push_box = |v: &mut Vec<Vec3>,
+                        f: &mut Vec<[usize; 3]>,
+                        fc: &mut Vec<Option<usize>>,
+                        cid: usize,
+                        x0: f64,
+                        x1: f64,
+                        y0: f64,
+                        y1: f64,
+                        z0: f64,
+                        z1: f64| {
+            let b = v.len();
+            v.extend([
+                Vec3::new(x0, y0, z0),
+                Vec3::new(x1, y0, z0),
+                Vec3::new(x1, y1, z0),
+                Vec3::new(x0, y1, z0),
+                Vec3::new(x0, y0, z1),
+                Vec3::new(x1, y0, z1),
+                Vec3::new(x1, y1, z1),
+                Vec3::new(x0, y1, z1),
+            ]);
+            let quads = [
+                [0, 3, 2, 1],
+                [4, 5, 6, 7],
+                [0, 1, 5, 4],
+                [2, 3, 7, 6],
+                [3, 0, 4, 7],
+                [1, 2, 6, 5],
+            ];
+            for q in quads {
+                f.push([b + q[0], b + q[1], b + q[2]]);
+                f.push([b + q[0], b + q[2], b + q[3]]);
+                fc.push(Some(cid));
+                fc.push(Some(cid));
+            }
+        };
+        push_box(&mut verts, &mut faces, &mut fcomps, 0, 0.0, 40.0, 0.0, 30.0, 0.0, 1.2);
+        push_box(&mut verts, &mut faces, &mut fcomps, 1, 0.0, 40.0, 0.0, 1.2, 1.2, 30.0);
+
+        let comps = vec!["Deck".to_string(), "Wall".to_string()];
+        let mesh = Mesh::from_indexed_full(verts, faces, Vec::new(), &[], &[], &[], comps, &fcomps)
+            .expect("box walls");
+
+        let mut engine = crate::CommandEngine::default();
+        engine
+            .execute(crate::Command::LoadMesh {
+                name: "TwoWalls".to_string(),
+                mesh,
+            })
+            .expect("load");
+        engine
+            .execute(crate::Command::SetComponentMode {
+                component_id: 0,
+                mode: ComponentUnfoldMode::FlatPlate,
+            })
+            .expect("mode 0");
+        engine
+            .execute(crate::Command::SetComponentMode {
+                component_id: 1,
+                mode: ComponentUnfoldMode::FlatPlate,
+            })
+            .expect("mode 1");
+        engine
+            .execute(crate::Command::SetComponentBacking {
+                component_id: 0,
+                backing: ComponentBacking::Cardboard15,
+            })
+            .expect("backing 0");
+        engine.execute(crate::Command::UnfoldAll).expect("unfold");
+
+        let pat = engine.document().pattern.as_ref().expect("pattern");
+        assert_eq!(pat.islands.len(), 2);
+        // Exactly ONE contact flap on the shared 40mm corner joint!
+        assert_eq!(
+            pat.total_flap_count(),
+            1,
+            "touching perpendicular CAD walls must receive exactly one 90-deg contact flap"
+        );
+        // Cardboard-backed Deck (backing=Cardboard15) and Paper Wall must live on SEPARATE A4 sheets!
+        let pw = engine.document().config.page_width_mm;
+        let col0 = (pat.islands[0].sheet_bbox().min.x / pw).floor() as usize;
+        let col1 = (pat.islands[1].sheet_bbox().min.x / pw).floor() as usize;
+        assert_ne!(
+            col0, col1,
+            "paper and cardboard-backed islands must be packed onto separate print pages"
+        );
+
+        // 1-click free outer-edge flap toggle adds a manual flap on an unflapped outer edge!
+        let free_eid = pat.islands[0]
+            .edges
+            .iter()
+            .find(|e| e.kind == PatternEdgeKind::Cut && !e.has_flap && !e.is_cutout)
+            .map(|e| e.mesh_edge_id)
+            .expect("free edge");
+        engine
+            .execute(crate::Command::CycleEdgeFlap(free_eid))
+            .expect("add free flap");
+        assert_eq!(
+            engine
+                .document()
+                .pattern
+                .as_ref()
+                .expect("pat")
+                .total_flap_count(),
+            2
+        );
+        // Clicking again turns it right back off!
+        engine
+            .execute(crate::Command::CycleEdgeFlap(free_eid))
+            .expect("remove free flap");
+        assert_eq!(
+            engine
+                .document()
+                .pattern
+                .as_ref()
+                .expect("pat")
+                .total_flap_count(),
+            1
+        );
+    }
+
+    #[test]
+    fn paper_thickness_compensates_rolled_tube_neutral_circumference() {
+        let segs = 16usize;
+        let r = 4.0;
+        let len = 50.0;
+        let mut verts = Vec::new();
+        let mut faces = Vec::new();
+        for k in 0..segs {
+            let ang = std::f64::consts::TAU * (k as f64) / (segs as f64);
+            verts.push(Vec3::new(0.0, r * ang.cos(), r * ang.sin()));
+        }
+        for k in 0..segs {
+            let ang = std::f64::consts::TAU * (k as f64) / (segs as f64);
+            verts.push(Vec3::new(len, r * ang.cos(), r * ang.sin()));
+        }
+        let c0 = verts.len();
+        verts.push(Vec3::new(0.0, 0.0, 0.0));
+        let c1 = verts.len();
+        verts.push(Vec3::new(len, 0.0, 0.0));
+        for i in 0..segs {
+            let j = (i + 1) % segs;
+            faces.push([i, segs + i, segs + j]);
+            faces.push([i, segs + j, j]);
+            faces.push([c0, j, i]);
+            faces.push([c1, segs + i, segs + j]);
+        }
+        let comps = vec!["Shaft".to_string()];
+        let fcomps = vec![Some(0); faces.len()];
+        let mesh = Mesh::from_indexed_full(verts, faces, Vec::new(), &[], &[], &[], comps, &fcomps)
+            .expect("shaft");
+
+        let thin = unfold_cad_component_with_paper(&mesh, 0, ComponentUnfoldMode::RolledTube, 1.0, 0.0);
+        let thick = unfold_cad_component_with_paper(&mesh, 0, ComponentUnfoldMode::RolledTube, 1.0, 0.30);
+        let expected_diff = std::f64::consts::PI * 0.30;
+        let actual_diff = thin[0].local_bbox.height() - thick[0].local_bbox.height();
+        assert!(
+            (actual_diff - expected_diff).abs() < 1e-3,
+            "neutral-axis circumference should shrink by pi*t ({expected_diff:.3}), got {actual_diff:.3}"
         );
     }
 }

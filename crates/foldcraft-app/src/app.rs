@@ -84,6 +84,8 @@ pub struct FoldCraftApp {
     small_island_cells_draft: usize,
     flat_angle_draft: f64,
     cutout_clearance_draft: f64,
+    paper_thickness_draft: f64,
+    separate_backing_draft: bool,
     auto_align_draft: bool,
     preset_name_input: String,
     selected_preset_name: Option<String>,
@@ -131,6 +133,8 @@ impl FoldCraftApp {
             small_island_cells_draft: cfg.small_island_max_cells,
             flat_angle_draft: cfg.flat_angle_threshold_deg,
             cutout_clearance_draft: cfg.cutout_clearance_mm,
+            paper_thickness_draft: cfg.paper_thickness_mm,
+            separate_backing_draft: cfg.separate_backing_sheets,
             auto_align_draft: cfg.auto_align_islands,
             preset_name_input: String::new(),
             selected_preset_name: None,
@@ -200,6 +204,8 @@ impl FoldCraftApp {
         self.small_island_cells_draft = cfg.small_island_max_cells;
         self.flat_angle_draft = cfg.flat_angle_threshold_deg;
         self.cutout_clearance_draft = cfg.cutout_clearance_mm;
+        self.paper_thickness_draft = cfg.paper_thickness_mm;
+        self.separate_backing_draft = cfg.separate_backing_sheets;
         self.auto_align_draft = cfg.auto_align_islands;
     }
 
@@ -213,6 +219,8 @@ impl FoldCraftApp {
             || self.small_island_cells_draft != doc_cfg.small_island_max_cells
             || (self.flat_angle_draft - doc_cfg.flat_angle_threshold_deg).abs() > 1e-3
             || (self.cutout_clearance_draft - doc_cfg.cutout_clearance_mm).abs() > 1e-3
+            || (self.paper_thickness_draft - doc_cfg.paper_thickness_mm).abs() > 1e-3
+            || self.separate_backing_draft != doc_cfg.separate_backing_sheets
             || self.auto_align_draft != doc_cfg.auto_align_islands
     }
 
@@ -247,6 +255,8 @@ impl FoldCraftApp {
             small_cells,
             flat_deg,
             clearance_mm,
+            paper_mm,
+            separate_backing,
             auto_align,
         ) = (
             self.strategy_draft,
@@ -257,6 +267,8 @@ impl FoldCraftApp {
             self.small_island_cells_draft,
             self.flat_angle_draft,
             self.cutout_clearance_draft,
+            self.paper_thickness_draft,
+            self.separate_backing_draft,
             self.auto_align_draft,
         );
 
@@ -272,6 +284,8 @@ impl FoldCraftApp {
                     cfg.small_island_max_cells = small_cells.min(128);
                     cfg.flat_angle_threshold_deg = flat_deg.clamp(0.1, 45.0);
                     cfg.cutout_clearance_mm = clearance_mm.clamp(0.0, 5.0);
+                    cfg.paper_thickness_mm = paper_mm.clamp(0.05, 2.0);
+                    cfg.separate_backing_sheets = separate_backing;
                     cfg.auto_align_islands = auto_align;
                     match bg_engine.execute(Command::UpdateConfig(cfg)) {
                         Ok(()) => {
@@ -1763,21 +1777,58 @@ impl FoldCraftApp {
                     }
                     ui.end_row();
 
+                    ui.label("Papierdicke");
+                    ui.horizontal(|ui| {
+                        let resp = ui
+                            .add(
+                                egui::DragValue::new(&mut self.paper_thickness_draft)
+                                    .range(0.05..=2.0)
+                                    .speed(0.02)
+                                    .suffix(" mm")
+                                    .max_decimals(2),
+                            )
+                            .on_hover_text(
+                                "Physikalische Papier-/Kartonstärke (korrigiert Wickelröhren-Umfang auf neutraler Faser & dient als Basis für Lochspiel)",
+                            );
+                        if resp.drag_stopped() || resp.lost_focus() {
+                            trigger_auto = true;
+                        }
+                        for (lbl, t_mm) in [("160g", 0.20), ("200g", 0.25), ("300g", 0.38)] {
+                            let active = (self.paper_thickness_draft - t_mm).abs() < 0.015;
+                            if ui.selectable_label(active, lbl).clicked() {
+                                self.paper_thickness_draft = t_mm;
+                                trigger_auto = true;
+                            }
+                        }
+                    });
+                    ui.end_row();
+
                     ui.label("Lochspiel");
-                    let resp = ui
-                        .add(
-                            egui::DragValue::new(&mut self.cutout_clearance_draft)
-                                .range(0.0..=2.0)
-                                .speed(0.05)
-                                .suffix(" mm")
-                                .max_decimals(2),
-                        )
-                        .on_hover_text(
-                            "Weitet erkannte Achslöcher & Schlitze pro Seite auf (z. B. +0.30 mm Spiel gegen Klemmen durch Kartonstärke)",
-                        );
-                    if resp.drag_stopped() || resp.lost_focus() {
-                        trigger_auto = true;
-                    }
+                    ui.horizontal(|ui| {
+                        let resp = ui
+                            .add(
+                                egui::DragValue::new(&mut self.cutout_clearance_draft)
+                                    .range(0.0..=2.0)
+                                    .speed(0.05)
+                                    .suffix(" mm")
+                                    .max_decimals(2),
+                            )
+                            .on_hover_text(
+                                "Weitet erkannte Achslöcher & Schlitze pro Seite auf (z. B. +0.30 mm Spiel gegen Klemmen durch Kartonstärke)",
+                            );
+                        if resp.drag_stopped() || resp.lost_focus() {
+                            trigger_auto = true;
+                        }
+                        if ui
+                            .small_button("Auto")
+                            .on_hover_text("Setzt Lochspiel auf Papierdicke + 0.10 mm")
+                            .clicked()
+                        {
+                            self.cutout_clearance_draft =
+                                ((self.paper_thickness_draft + 0.10) * 20.0).round() / 20.0;
+                            trigger_auto = true;
+                        }
+                    });
                     ui.end_row();
                 });
 
@@ -1793,6 +1844,18 @@ impl FoldCraftApp {
                     self.ctrl.align_islands();
                 }
             });
+            if ui
+                .checkbox(
+                    &mut self.separate_backing_draft,
+                    "Karton-Teile auf eigene Druckseite",
+                )
+                .on_hover_text(
+                    "Packt Teile mit Karton-Träger (K1.0/K1.5/K2.0) auf separate A4-Seiten zum vollflächigen Aufkleben auf Graupappe",
+                )
+                .changed()
+            {
+                trigger_auto = true;
+            }
 
             let has_pending = self.has_pending_unfold();
             ui.add_space(4.0);
@@ -1832,6 +1895,18 @@ impl FoldCraftApp {
             let mut changed = false;
             if ui
                 .checkbox(&mut self.flap_draft.enabled, "Klebelaschen aktiv")
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .checkbox(
+                    &mut self.flap_draft.auto_contact_flaps,
+                    "Kontakt-Laschen (CAD-Gehäuse)",
+                )
+                .on_hover_text(
+                    "Erzeugt automatisch 90°-Klebelaschen an rechtwinkligen Kontaktkanten zwischen getrennten CAD-Platten (z. B. Gehäusewände)",
+                )
                 .changed()
             {
                 changed = true;
@@ -1963,7 +2038,14 @@ impl FoldCraftApp {
             ui.checkbox(&mut self.ctrl.view_3d.backface_culling, "Backface Culling");
         });
 
-        let comp_rows: Vec<(usize, String, usize, bool, foldcraft_core::ComponentUnfoldMode)> = {
+        let comp_rows: Vec<(
+            usize,
+            String,
+            usize,
+            bool,
+            foldcraft_core::ComponentUnfoldMode,
+            foldcraft_core::ComponentBacking,
+        )> = {
             let doc = self.ctrl.document();
             doc.mesh
                 .as_ref()
@@ -1986,6 +2068,7 @@ impl FoldCraftApp {
                                 counts[cid],
                                 !self.ctrl.hidden_components.contains(&cid),
                                 doc.component_mode(cid),
+                                doc.component_backing(cid),
                             )
                         })
                         .collect()
@@ -2001,7 +2084,7 @@ impl FoldCraftApp {
                     if ui
                         .small_button("CAD-Teile erkennen")
                         .on_hover_text(
-                            "Erkennt dünne CAD-Platten (≤ 2.5 mm) als 1×/2×-Platte und runde Wellen/Griffe automatisch als Wickelröhre",
+                            "Erkennt dünne CAD-Platten (≤ 2.5 mm), runde Wellen als Wickelröhre und empfiehlt Karton-Träger (K1.0/K1.5/K2.0)",
                         )
                         .clicked()
                     {
@@ -2017,7 +2100,7 @@ impl FoldCraftApp {
                     .id_salt("components_list_scroll")
                     .max_height(200.0)
                     .show(ui, |ui| {
-                        for (cid, name, face_count, visible, mode) in comp_rows {
+                        for (cid, name, face_count, visible, mode, backing) in comp_rows {
                             ui.horizontal(|ui| {
                                 let eye_lbl = if visible { "●" } else { "○" };
                                 if ui
@@ -2041,6 +2124,17 @@ impl FoldCraftApp {
                                     .clicked()
                                 {
                                     self.ctrl.cycle_component_mode(cid);
+                                }
+                                let is_card = backing.is_cardboard();
+                                if ui
+                                    .selectable_label(is_card, backing.short_label())
+                                    .on_hover_text(format!(
+                                        "Träger: {} (Klick wechselt: Papier → Karton 1.0 → 1.5 → 2.0 mm für eigene Karton-Druckseite)",
+                                        backing.label()
+                                    ))
+                                    .clicked()
+                                {
+                                    self.ctrl.cycle_component_backing(cid);
                                 }
                                 let btn_lbl = format!("{name} ({face_count})");
                                 if ui

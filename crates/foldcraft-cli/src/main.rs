@@ -55,6 +55,7 @@ fn run(args: &[String]) -> Result<(), String> {
 }
 
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)]
 struct ExportCliParams {
     scale: Option<f64>,
     height_mm: Option<f64>,
@@ -62,6 +63,9 @@ struct ExportCliParams {
     min_flap_edge_mm: Option<f64>,
     cad_thin_mm: Option<f64>,
     cutout_clearance_mm: Option<f64>,
+    paper_thickness_mm: Option<f64>,
+    auto_contact_flaps: bool,
+    separate_backing_sheets: bool,
     page_dims_mm: Option<(f64, f64)>,
     margin_mm: Option<f64>,
     fold_threshold_deg: Option<f64>,
@@ -87,6 +91,9 @@ impl Default for ExportCliParams {
             min_flap_edge_mm: None,
             cad_thin_mm: None,
             cutout_clearance_mm: None,
+            paper_thickness_mm: None,
+            auto_contact_flaps: true,
+            separate_backing_sheets: true,
             page_dims_mm: None,
             margin_mm: None,
             fold_threshold_deg: None,
@@ -330,6 +337,19 @@ fn parse_common_export_flag(
                 Some(parse_f64_arg(args, idx + 1, "--cutout-clearance-mm")?.clamp(0.0, 5.0));
             Ok(Some(2))
         }
+        "--paper-thickness-mm" => {
+            params.paper_thickness_mm =
+                Some(parse_f64_arg(args, idx + 1, "--paper-thickness-mm")?.clamp(0.05, 2.0));
+            Ok(Some(2))
+        }
+        "--no-contact-flaps" => {
+            params.auto_contact_flaps = false;
+            Ok(Some(1))
+        }
+        "--no-separate-backing" => {
+            params.separate_backing_sheets = false;
+            Ok(Some(1))
+        }
         "--show-cuts" => {
             params.svg_opts.show_cut_lines = true;
             params.pdf_opts.show_cut_lines = true;
@@ -546,6 +566,11 @@ fn unfold_and_export(
     if let Some(clr) = params.cutout_clearance_mm {
         cfg.cutout_clearance_mm = clr.clamp(0.0, 5.0);
     }
+    if let Some(pt) = params.paper_thickness_mm {
+        cfg.paper_thickness_mm = pt.clamp(0.05, 2.0);
+    }
+    cfg.flaps.auto_contact_flaps = params.auto_contact_flaps;
+    cfg.separate_backing_sheets = params.separate_backing_sheets;
     if let Some(max_t) = params.cad_thin_mm {
         if let Some(s) = params.scale {
             engine.set_scale_without_unfold(s);
@@ -736,9 +761,12 @@ OPTIONS:
     --min-strip-width <MM>       Auto-merge parallel strips narrower than MM (0 = off, default: 8)
     --small-island-mm <MM>       Auto-attach small islands up to span MM (0 = off, default: 25)
     --small-island-cells <N>     Max cells (quads/tris) for small-island attach (0 = off, default: 12)
-    --cad-auto                   Auto-classify thin CAD plates (<= 2.5 mm) and cylindrical rolled tubes
-    --cad-thin-mm <MM>           Auto-classify thin CAD plates up to thickness MM (plus rolled tubes)
+    --cad-auto                   Auto-classify thin CAD plates (<= 2.5 mm), rolled tubes & cardboard backings
+    --cad-thin-mm <MM>           Auto-classify thin CAD plates up to thickness MM (plus tubes & backings)
+    --paper-thickness-mm <MM>    Paper/cardstock thickness in mm (default: 0.25)
     --cutout-clearance-mm <MM>   Widen interior cutout holes/slots per side by MM (default: 0.0)
+    --no-contact-flaps           Disable automatic 90° glue flaps on touching CAD box plates
+    --no-separate-backing        Pack cardboard-backed parts on the same sheets as paper parts
     --flap-side <RULE>           Glue flap side rule: auto, top, bottom, per-seam
     --no-align                   Disable automatic horizontal alignment of unfolded strips
     --flap-width <MM>            Glue flap height in mm (default: 6)

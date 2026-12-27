@@ -2762,7 +2762,43 @@ impl AppController {
         self.set_component_mode(comp_id, next);
     }
 
-    /// Automatically classifies thin planar CAD components (`<= max_thickness_mm`) as flat/double plates.
+    /// Sets the cardboard lamination backing (`Paper`, `Cardboard10/15/20`) for one named component.
+    pub fn set_component_backing(
+        &mut self,
+        comp_id: usize,
+        backing: foldcraft_core::ComponentBacking,
+    ) {
+        self.cancel_island_drag();
+        match self.engine.execute(Command::SetComponentBacking {
+            component_id: comp_id,
+            backing,
+        }) {
+            Ok(()) => {
+                self.clamp_selected_island();
+                self.needs_fit_2d = true;
+                let cname = self
+                    .engine
+                    .document()
+                    .mesh
+                    .as_ref()
+                    .and_then(|m| m.components().get(comp_id))
+                    .cloned()
+                    .unwrap_or_else(|| format!("#{comp_id}"));
+                self.status_message = format!("Träger '{cname}': {}", backing.label());
+            }
+            Err(err) => {
+                self.status_message = format!("Karton-Träger fehlgeschlagen: {err}");
+            }
+        }
+    }
+
+    /// Cycles a component's cardboard backing (`Pap -> K1.0 -> K1.5 -> K2.0 -> Pap`).
+    pub fn cycle_component_backing(&mut self, comp_id: usize) {
+        let next = self.engine.document().component_backing(comp_id).next();
+        self.set_component_backing(comp_id, next);
+    }
+
+    /// Automatically classifies thin planar CAD components (`<= max_thickness_mm`), rolled tubes, and cardboard backings.
     pub fn auto_detect_cad_plates(&mut self, max_thickness_mm: f64) {
         self.cancel_island_drag();
         match self
@@ -2773,8 +2809,9 @@ impl AppController {
                 self.clamp_selected_island();
                 self.needs_fit_2d = true;
                 let n = self.engine.document().component_modes.len();
+                let nb = self.engine.document().component_backings.len();
                 self.status_message = format!(
-                    "CAD-Teile erkannt (Platten ≤ {max_thickness_mm:.1} mm + Röhren): {n} Komponente(n)"
+                    "CAD-Teile erkannt (Platten ≤ {max_thickness_mm:.1} mm + Röhren): {n} Teile, {nb}× Karton"
                 );
             }
             Err(err) => {

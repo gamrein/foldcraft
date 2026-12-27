@@ -211,12 +211,17 @@ pub enum Command {
     },
     /// Automatically bisect oversized island(s) until each piece fits on one printable page.
     AutoSplitForPage(Option<usize>),
-    /// Set the CAD unfolding mode (`Solid3D`, `FlatPlate`, `DoubleFoldPlate`) for one named component.
+    /// Set the CAD unfolding mode (`Solid3D`, `FlatPlate`, `DoubleFoldPlate`, `RolledTube`) for one named component.
     SetComponentMode {
         component_id: usize,
         mode: crate::ComponentUnfoldMode,
     },
-    /// Automatically classify thin planar CAD components (`thickness <= max_thickness_mm`) as flat / double-fold plates.
+    /// Set the cardboard lamination backing (`Paper`, `Cardboard10/15/20`) for one named component.
+    SetComponentBacking {
+        component_id: usize,
+        backing: crate::ComponentBacking,
+    },
+    /// Automatically classify thin planar CAD components (`thickness <= max_thickness_mm`), rolled tubes, and cardboard backings.
     AutoDetectCadComponents { max_thickness_mm: f64 },
 }
 
@@ -251,6 +256,7 @@ impl Command {
             Self::KnifeCut2D { .. } => "island.knife_cut",
             Self::AutoSplitForPage(_) => "island.auto_split",
             Self::SetComponentMode { .. } => "cad.component_mode",
+            Self::SetComponentBacking { .. } => "cad.component_backing",
             Self::AutoDetectCadComponents { .. } => "cad.auto_detect_plates",
         }
     }
@@ -282,7 +288,8 @@ impl Command {
             Self::KnifeCut2D { .. } => "Fläche schneiden",
             Self::AutoSplitForPage(_) => "Auto-Split für Seite",
             Self::SetComponentMode { .. } => "Komponenten-Modus",
-            Self::AutoDetectCadComponents { .. } => "CAD-Platten erkennen",
+            Self::SetComponentBacking { .. } => "Karton-Träger",
+            Self::AutoDetectCadComponents { .. } => "CAD-Teile erkennen",
         }
     }
 }
@@ -644,10 +651,26 @@ fn apply_command(doc: &mut Document, cmd: Command) -> Result<(), CoreError> {
             }
             Ok(())
         }
+        Command::SetComponentBacking {
+            component_id,
+            backing,
+        } => {
+            if backing == crate::ComponentBacking::Paper {
+                doc.component_backings.remove(&component_id);
+            } else {
+                doc.component_backings.insert(component_id, backing);
+            }
+            if doc.pattern.is_some() {
+                doc.recompute_unfold()?;
+            }
+            Ok(())
+        }
         Command::AutoDetectCadComponents { max_thickness_mm } => {
             let mesh = doc.mesh.as_ref().ok_or(CoreError::NoMeshLoaded)?;
             doc.component_modes =
                 crate::detect_thin_plate_components(mesh, doc.config.scale, max_thickness_mm);
+            doc.component_backings =
+                crate::detect_cad_component_backings(mesh, doc.config.scale, &doc.component_modes);
             if doc.pattern.is_some() {
                 doc.recompute_unfold()?;
             }
@@ -775,6 +798,35 @@ fn apply_cycle_edge_flap(doc: &mut Document, edge_id: usize) -> Result<(), CoreE
             edge_count,
         });
     }
+    let (is_paired, has_flap_now) = doc.pattern.as_ref().map_or((true, false), |pat| {
+        let mut paired = false;
+        let mut flapped = false;
+        for isl in &pat.islands {
+            for e in &isl.edges {
+                if e.mesh_edge_id == edge_id && e.kind == crate::PatternEdgeKind::Cut {
+                    if e.pair_id.is_some() {
+                        paired = true;
+                    }
+                    if e.has_flap {
+                        flapped = true;
+                    }
+                }
+            }
+        }
+        (paired, flapped)
+    });
+
+    if !is_paired {
+        let next = if has_flap_now {
+            FlapPlacement::None
+        } else {
+            FlapPlacement::SideA
+        };
+        doc.flap_overrides.insert(edge_id, next);
+        doc.regenerate_flaps_in_place()?;
+        return Ok(());
+    }
+
     let current = doc
         .flap_overrides
         .get(&edge_id)

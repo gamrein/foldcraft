@@ -235,6 +235,7 @@ pub fn export_pdf_bytes_with_materials(
                 &baked_images,
                 title,
                 options,
+                config.paper_thickness_mm,
                 PageGeometry {
                     page_num,
                     total_pages: total_unfiltered,
@@ -393,6 +394,7 @@ fn build_page_stream(
     baked_images: &[(usize, BakedIslandImage)],
     title: &str,
     options: &PdfExportOptions,
+    paper_thickness_mm: f64,
     page: PageGeometry,
 ) -> String {
     let mut s = String::with_capacity(8192);
@@ -405,7 +407,7 @@ fn build_page_stream(
         emit_registration_marks(&mut s, w_pt, h_pt, m_pt);
     }
     if options.show_header_footer {
-        emit_header_footer(&mut s, title, page, w_pt, h_pt, m_pt);
+        emit_header_footer(&mut s, pattern, title, paper_thickness_mm, page, w_pt, h_pt, m_pt);
     }
 
     // 2. Clip pattern artwork cleanly to the printable area
@@ -756,19 +758,41 @@ fn emit_registration_marks(s: &mut String, w_pt: f64, h_pt: f64, m_pt: f64) {
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_header_footer(
     s: &mut String,
+    pattern: &UnfoldedPattern,
     title: &str,
+    paper_thickness_mm: f64,
     page: PageGeometry,
     w_pt: f64,
     h_pt: f64,
     m_pt: f64,
 ) {
-    let _ = writeln!(s, "0.28 0.33 0.41 rg");
+    let any_cardboard = pattern.islands.iter().any(|i| i.backing.is_cardboard());
+    let page_backing = pattern
+        .islands
+        .iter()
+        .filter(|isl| island_intersects_page(isl, page))
+        .map(|isl| isl.backing)
+        .max();
+
     let header_y = (h_pt - m_pt + 4.0).min(h_pt - 10.0);
-    let header_left = format!("FoldCraft  |  {title}");
+    let header_left = if let Some(b) = page_backing
+        && b.is_cardboard()
+    {
+        let _ = writeln!(s, "0.60 0.35 0.06 rg");
+        format!("FoldCraft  |  {title}  |  [{}]", b.sheet_banner())
+    } else if any_cardboard {
+        let _ = writeln!(s, "0.28 0.33 0.41 rg");
+        format!("FoldCraft  |  {title}  |  Papier ({paper_thickness_mm:.2} mm)")
+    } else {
+        let _ = writeln!(s, "0.28 0.33 0.41 rg");
+        format!("FoldCraft  |  {title}")
+    };
     emit_pdf_text(s, m_pt, header_y, 8.5, &header_left);
 
+    let _ = writeln!(s, "0.28 0.33 0.41 rg");
     let header_right = format!(
         "Seite {}/{}  (Raster {},{})  |  {:.0}x{:.0} mm  |  100% Massstab",
         page.page_num,
