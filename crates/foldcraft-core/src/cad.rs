@@ -340,22 +340,60 @@ struct PlanarPlateInfo {
     min_3d: Vec3,
     max_3d: Vec3,
     is_double_fold: bool,
+    is_cardboard: bool,
     outer_cut_count: usize,
+}
+
+/// Result of perpendicular CAD plate contact detection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContactEdgeSets {
+    /// Edges selected to receive a 90° folded assembly glue flap.
+    pub flap_edges: BTreeSet<(usize, usize)>,
+    /// Cardboard-to-cardboard contact edges marked as butt-joint stop/glue lines.
+    pub stop_edges: BTreeSet<(usize, usize)>,
 }
 
 /// Detects 3D perpendicular wall-to-wall contact edges between separate planar CAD plate
 /// components (e.g. box side walls meeting front/back walls and top deck) and selects exactly
 /// one side per shared corner joint to receive a 90° assembly glue flap.
-#[allow(clippy::too_many_lines)]
 pub fn detect_inter_component_contact_edges(
     mesh: &Mesh,
     islands: &[UnfoldedIsland],
     scale: f64,
     min_edge_length_mm: f64,
 ) -> BTreeSet<(usize, usize)> {
+    detect_inter_component_contact_edges_with_backing(
+        mesh,
+        islands,
+        scale,
+        min_edge_length_mm,
+        true,
+    )
+    .flap_edges
+}
+
+/// Cardboard-aware variant of [`detect_inter_component_contact_edges`].
+///
+/// - When `avoid_cardboard_flaps` is `true` and a **Paper** plate meets a **Cardboard** plate,
+///   the 90° glue flap is always routed onto the Paper plate.
+/// - When `avoid_cardboard_flaps` is `true` and **two Cardboard** plates meet, neither receives
+///   an un-foldable cardboard flap; both contact edges are returned in `stop_edges` so
+///   PDF/SVG/DXF exporters can mark them as butt-joint glue/stop lines.
+#[allow(clippy::too_many_lines)]
+pub fn detect_inter_component_contact_edges_with_backing(
+    mesh: &Mesh,
+    islands: &[UnfoldedIsland],
+    scale: f64,
+    min_edge_length_mm: f64,
+    avoid_cardboard_flaps: bool,
+) -> ContactEdgeSets {
     let mut result = BTreeSet::new();
+    let mut stop_edges = BTreeSet::new();
     if !mesh.has_components() || scale <= 1e-9 || islands.len() < 2 {
-        return result;
+        return ContactEdgeSets {
+            flap_edges: result,
+            stop_edges,
+        };
     }
 
     let verts = mesh.vertices();
@@ -433,6 +471,7 @@ pub fn detect_inter_component_contact_edges(
             min_3d,
             max_3d,
             is_double_fold,
+            is_cardboard: isl.backing.is_cardboard(),
             outer_cut_count,
         }));
     }
@@ -498,12 +537,30 @@ pub fn detect_inter_component_contact_edges(
                     continue;
                 }
 
+                // When two cardboard plates meet and cardboard flaps are avoided, mark as a
+                // butt-joint stop/glue line instead of emitting an un-foldable cardboard flap.
+                if avoid_cardboard_flaps && pa.is_cardboard && pb.is_cardboard {
+                    stop_edges.insert((ia, edge_idx));
+                    break;
+                }
+
                 // Deterministic tie-breaker so only ONE wall per corner joint receives a flap:
-                // 1) Prefer single-layer FlatPlate over DoubleFoldPlate
-                // 2) Prefer fewer outer segments (continuous full-length lid flaps over segmented walls)
-                // 3) Break ties by lower island index
-                let a_rank = (pa.is_double_fold, pa.outer_cut_count, ia);
-                let b_rank = (pb.is_double_fold, pb.outer_cut_count, ib);
+                // 1) Prefer printable Paper over thick Cardboard backing (never fold greyboard if avoidable!)
+                // 2) Prefer single-layer FlatPlate over DoubleFoldPlate
+                // 3) Prefer fewer outer segments (continuous full-length lid flaps over segmented walls)
+                // 4) Break ties by lower island index
+                let a_rank = (
+                    avoid_cardboard_flaps && pa.is_cardboard,
+                    pa.is_double_fold,
+                    pa.outer_cut_count,
+                    ia,
+                );
+                let b_rank = (
+                    avoid_cardboard_flaps && pb.is_cardboard,
+                    pb.is_double_fold,
+                    pb.outer_cut_count,
+                    ib,
+                );
                 if a_rank < b_rank {
                     result.insert((ia, edge_idx));
                     break;
@@ -512,7 +569,10 @@ pub fn detect_inter_component_contact_edges(
         }
     }
 
-    result
+    ContactEdgeSets {
+        flap_edges: result,
+        stop_edges,
+    }
 }
 
 /// Returns the set of edge indices inside `island.edges` that belong to closed **inner cutout /
@@ -997,6 +1057,7 @@ fn project_cap_faces_to_island(
                         pair_id: None,
                         has_flap: false,
                         is_cutout: false,
+                        is_cardboard_stop: false,
                     });
                 }
             } else {
@@ -1009,6 +1070,7 @@ fn project_cap_faces_to_island(
                     pair_id: None,
                     has_flap: false,
                     is_cutout: false,
+                        is_cardboard_stop: false,
                 });
             }
         }
@@ -1331,6 +1393,7 @@ fn build_rolled_tube_island(
                         pair_id: None,
                         has_flap: false,
                         is_cutout: false,
+                        is_cardboard_stop: false,
                     });
                 }
             } else {
@@ -1343,6 +1406,7 @@ fn build_rolled_tube_island(
                     pair_id: None,
                     has_flap: false,
                     is_cutout: false,
+                        is_cardboard_stop: false,
                 });
             }
         }
@@ -1952,6 +2016,127 @@ mod tests {
         assert!(
             (actual_diff - expected_diff).abs() < 1e-3,
             "neutral-axis circumference should shrink by pi*t ({expected_diff:.3}), got {actual_diff:.3}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cardboard_flap_intelligence_moves_flaps_to_paper_and_marks_stop_joints() {
+        let mut verts = Vec::new();
+        let mut faces = Vec::new();
+        let mut fcomps = Vec::new();
+        let push_box = |v: &mut Vec<Vec3>,
+                        f: &mut Vec<[usize; 3]>,
+                        fc: &mut Vec<Option<usize>>,
+                        cid: usize,
+                        x0: f64,
+                        x1: f64,
+                        y0: f64,
+                        y1: f64,
+                        z0: f64,
+                        z1: f64| {
+            let b = v.len();
+            v.extend([
+                Vec3::new(x0, y0, z0),
+                Vec3::new(x1, y0, z0),
+                Vec3::new(x1, y1, z0),
+                Vec3::new(x0, y1, z0),
+                Vec3::new(x0, y0, z1),
+                Vec3::new(x1, y0, z1),
+                Vec3::new(x1, y1, z1),
+                Vec3::new(x0, y1, z1),
+            ]);
+            let quads = [
+                [0, 3, 2, 1],
+                [4, 5, 6, 7],
+                [0, 1, 5, 4],
+                [2, 3, 7, 6],
+                [3, 0, 4, 7],
+                [1, 2, 6, 5],
+            ];
+            for q in quads {
+                f.push([b + q[0], b + q[1], b + q[2]]);
+                f.push([b + q[0], b + q[2], b + q[3]]);
+                fc.push(Some(cid));
+                fc.push(Some(cid));
+            }
+        };
+        push_box(&mut verts, &mut faces, &mut fcomps, 0, 0.0, 40.0, 0.0, 30.0, 0.0, 1.2);
+        push_box(&mut verts, &mut faces, &mut fcomps, 1, 0.0, 40.0, 0.0, 1.2, 1.2, 30.0);
+
+        let comps = vec!["Deck".to_string(), "Wall".to_string()];
+        let mesh = Mesh::from_indexed_full(verts, faces, Vec::new(), &[], &[], &[], comps, &fcomps)
+            .expect("two perpendicular plates");
+
+        // Case 1: Deck = Cardboard15 (lower island id!), Wall = Paper => flap MUST move onto Wall (Paper).
+        let mut engine = crate::CommandEngine::default();
+        engine
+            .execute(crate::Command::LoadMesh {
+                name: "CardboardIntel".to_string(),
+                mesh,
+            })
+            .expect("load");
+        for cid in [0, 1] {
+            engine
+                .execute(crate::Command::SetComponentMode {
+                    component_id: cid,
+                    mode: ComponentUnfoldMode::FlatPlate,
+                })
+                .expect("mode");
+        }
+        engine
+            .execute(crate::Command::SetComponentBacking {
+                component_id: 0,
+                backing: ComponentBacking::Cardboard15,
+            })
+            .expect("backing deck");
+        engine.execute(crate::Command::UnfoldAll).expect("unfold");
+
+        let pat = engine.document().pattern.as_ref().expect("pattern");
+        let deck_isl = pat
+            .islands
+            .iter()
+            .find(|i| i.component_name.as_deref() == Some("Deck"))
+            .expect("deck island");
+        let wall_isl = pat
+            .islands
+            .iter()
+            .find(|i| i.component_name.as_deref() == Some("Wall"))
+            .expect("wall island");
+        assert_eq!(deck_isl.flaps.len(), 0, "cardboard deck must not receive folded glue flap");
+        assert_eq!(wall_isl.flaps.len(), 1, "paper wall must receive the shifted glue flap");
+
+        // Case 2: Both Deck and Wall are Cardboard15 => no folded flap, both edges marked stop_joint!
+        engine
+            .execute(crate::Command::SetComponentBacking {
+                component_id: 1,
+                backing: ComponentBacking::Cardboard15,
+            })
+            .expect("backing wall");
+        engine.execute(crate::Command::UnfoldAll).expect("unfold both cardboard");
+        let pat2 = engine.document().pattern.as_ref().expect("pattern 2");
+        assert_eq!(pat2.total_flap_count(), 0, "two cardboard plates must not fold glue flaps");
+        let stop_count: usize = pat2
+            .islands
+            .iter()
+            .flat_map(|i| &i.edges)
+            .filter(|e| e.is_cardboard_stop)
+            .count();
+        assert_eq!(stop_count, 2, "both cardboard contact edges must be marked as stop joints");
+
+        // Case 3: Disabling avoid_cardboard_flaps restores the normal 90-deg contact flap.
+        let mut cfg = engine.document().config;
+        cfg.flaps.avoid_cardboard_flaps = false;
+        engine.execute(crate::Command::UpdateConfig(cfg)).expect("disable avoid");
+        let pat3 = engine.document().pattern.as_ref().expect("pattern 3");
+        assert_eq!(pat3.total_flap_count(), 1, "allowing cardboard flaps must restore contact flap");
+        assert_eq!(
+            pat3.islands
+                .iter()
+                .flat_map(|i| &i.edges)
+                .filter(|e| e.is_cardboard_stop)
+                .count(),
+            0
         );
     }
 }

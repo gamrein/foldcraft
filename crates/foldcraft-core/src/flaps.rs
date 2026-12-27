@@ -165,6 +165,9 @@ pub struct FlapConfig {
     /// When true, automatically adds 90° assembly glue flaps on perpendicular contact seams
     /// between separate planar CAD plate components (e.g. box side walls meeting front/back/deck).
     pub auto_contact_flaps: bool,
+    /// When true, avoids folding thick cardboard glue flaps: moves flaps onto any adjacent paper
+    /// partner and marks cardboard-to-cardboard joints as butt-joint stop lines.
+    pub avoid_cardboard_flaps: bool,
 }
 
 impl Default for FlapConfig {
@@ -179,6 +182,7 @@ impl Default for FlapConfig {
             side_rule: FlapSideRule::Auto,
             dynamic_height: true,
             auto_contact_flaps: true,
+            avoid_cardboard_flaps: true,
         }
     }
 }
@@ -393,6 +397,7 @@ pub fn generate_flaps_and_pair_ids_with_scale(
         for edge in &mut island.edges {
             edge.pair_id = None;
             edge.has_flap = false;
+            edge.is_cardboard_stop = false;
         }
         let hole_edges = crate::detect_inner_hole_cut_edges(island);
         for edge_idx in hole_edges {
@@ -441,6 +446,13 @@ pub fn generate_flaps_and_pair_ids_with_scale(
         if placement == FlapPlacement::Auto && has_cutout_side {
             continue;
         }
+        let a_card = islands[occs[0].0].backing.is_cardboard();
+        let b_card = islands[occs[1].0].backing.is_cardboard();
+        if placement == FlapPlacement::Auto && config.avoid_cardboard_flaps && a_card && b_card {
+            islands[occs[0].0].edges[occs[0].1].is_cardboard_stop = true;
+            islands[occs[1].0].edges[occs[1].1].is_cardboard_stop = true;
+            continue;
+        }
         let mesh_edge = &mesh.edges()[mesh_edge_id];
         let hinge_kind = match crate::mesh::classify_fold(
             mesh_edge.dihedral_angle_rad,
@@ -477,11 +489,19 @@ pub fn generate_flaps_and_pair_ids_with_scale(
 
     // Unpaired outer cut edges: automatic 90° CAD wall-to-wall contact flaps + manual 1-click free flaps.
     let paired_set: BTreeSet<usize> = paired_order.iter().copied().collect();
-    let contact_edges = if config.auto_contact_flaps {
-        crate::detect_inter_component_contact_edges(mesh, islands, scale, config.min_edge_length_mm)
+    let contact = if config.auto_contact_flaps {
+        crate::detect_inter_component_contact_edges_with_backing(
+            mesh,
+            islands,
+            scale,
+            config.min_edge_length_mm,
+            config.avoid_cardboard_flaps,
+        )
     } else {
-        BTreeSet::new()
+        crate::ContactEdgeSets::default()
     };
+    let contact_edges = contact.flap_edges;
+    let stop_edges = contact.stop_edges;
 
     for island_idx in 0..islands.len() {
         if islands[island_idx].is_rolled_tube {
@@ -506,6 +526,10 @@ pub fn generate_flaps_and_pair_ids_with_scale(
                 .get(&edge.mesh_edge_id)
                 .copied()
                 .unwrap_or(FlapPlacement::Auto);
+            if placement == FlapPlacement::Auto && stop_edges.contains(&(island_idx, edge_idx)) {
+                islands[island_idx].edges[edge_idx].is_cardboard_stop = true;
+                continue;
+            }
             let want_flap = match placement {
                 FlapPlacement::SideA | FlapPlacement::SideB => true,
                 FlapPlacement::None => false,
@@ -895,6 +919,17 @@ fn choose_flap_for_pair(
         FlapPlacement::SideA => try_side(side_a, side_b, true),
         FlapPlacement::SideB => try_side(side_b, side_a, true),
         FlapPlacement::Auto => {
+            let a_card = islands[side_a.0].backing.is_cardboard();
+            let b_card = islands[side_b.0].backing.is_cardboard();
+            if config.avoid_cardboard_flaps && a_card != b_card {
+                let (paper, cardboard) = if a_card {
+                    (side_b, side_a)
+                } else {
+                    (side_a, side_b)
+                };
+                return try_side(paper, cardboard, false)
+                    .or_else(|| try_side(paper, cardboard, true));
+            }
             let (primary, secondary) = if prefer_side_a {
                 (side_a, side_b)
             } else {

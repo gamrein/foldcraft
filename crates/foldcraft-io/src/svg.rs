@@ -345,6 +345,31 @@ fn emit_line_layers(out: &mut String, pattern: &UnfoldedPattern, options: &SvgEx
         }
     }
     let _ = writeln!(out, "  </g>");
+    let has_stops = pattern
+        .islands
+        .iter()
+        .any(|isl| isl.edges.iter().any(|e| e.is_cardboard_stop && !e.has_flap));
+    if has_stops {
+        let _ = writeln!(
+            out,
+            r##"  <g id="cardboard-stop-lines" fill="none" stroke="#c26b14" stroke-width="{:.3}" stroke-dasharray="2.2,1.4" stroke-linecap="round">"##,
+            (options.cut_stroke_mm * 1.4).max(0.28)
+        );
+        for island in &pattern.islands {
+            for edge in &island.edges {
+                if edge.kind == PatternEdgeKind::Cut && edge.is_cardboard_stop && !edge.has_flap {
+                    let p0 = island.to_sheet(edge.p0);
+                    let p1 = island.to_sheet(edge.p1);
+                    let _ = writeln!(
+                        out,
+                        r#"    <line x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}"/>"#,
+                        p0.x, p0.y, p1.x, p1.y
+                    );
+                }
+            }
+        }
+        let _ = writeln!(out, "  </g>");
+    }
 }
 
 fn emit_fold_edges(

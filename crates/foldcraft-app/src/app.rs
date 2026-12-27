@@ -476,14 +476,18 @@ impl FoldCraftApp {
             .new_file_dialog()
             .set_title("3D-Modell oder Projekt öffnen")
             .add_filter(
-                "3D-Modelle, CAD & Projekte (3MF, OBJ, STL, glTF/GLB, FoldCraft)",
+                "3D-Modelle, CAD & Projekte (STEP, 3MF, OBJ, STL, glTF/GLB, FoldCraft)",
                 &[
+                    "step",
+                    "stp",
                     "3mf",
                     "obj",
                     "stl",
                     "gltf",
                     "glb",
                     "foldcraft",
+                    "STEP",
+                    "STP",
                     "3MF",
                     "OBJ",
                     "STL",
@@ -1906,6 +1910,18 @@ impl FoldCraftApp {
                 )
                 .on_hover_text(
                     "Erzeugt automatisch 90°-Klebelaschen an rechtwinkligen Kontaktkanten zwischen getrennten CAD-Platten (z. B. Gehäusewände)",
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .checkbox(
+                    &mut self.flap_draft.avoid_cardboard_flaps,
+                    "Karton-Laschen vermeiden",
+                )
+                .on_hover_text(
+                    "Verschiebt Klebelaschen bei Karton-Teilen (K1.0/K1.5/K2.0) automatisch auf den Papier-Partner und markiert Karton-an-Karton-Stöße als Klebekante (Stop-Linie)",
                 )
                 .changed()
             {

@@ -656,6 +656,28 @@ fn emit_pdf_cuts(
             }
         }
     }
+
+    let stop_w_pt = (cut_w_pt * 1.4).max(0.8);
+    let mut emitted_header = false;
+    for island in &pattern.islands {
+        if !island_intersects_page(island, page) {
+            continue;
+        }
+        for edge in &island.edges {
+            if edge.kind == PatternEdgeKind::Cut && edge.is_cardboard_stop && !edge.has_flap {
+                if !emitted_header {
+                    let _ = writeln!(
+                        s,
+                        "1 J 1 j {stop_w_pt:.3} w 0.761 0.420 0.078 RG [6.2 4.0] 0 d"
+                    );
+                    emitted_header = true;
+                }
+                let a = page.to_pdf_pt(island.to_sheet(edge.p0));
+                let b = page.to_pdf_pt(island.to_sheet(edge.p1));
+                let _ = writeln!(s, "{:.3} {:.3} m {:.3} {:.3} l S", a.0, a.1, b.0, b.1);
+            }
+        }
+    }
 }
 
 fn emit_pdf_labels(

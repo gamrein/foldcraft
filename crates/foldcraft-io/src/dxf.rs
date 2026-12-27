@@ -48,8 +48,10 @@ pub fn export_dxf(pattern: &UnfoldedPattern, options: &DxfExportOptions) -> Stri
     out.push_str("0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n");
 
     // Tables (semantic layers with standard ACI colors)
-    out.push_str("0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n4\n");
+    out.push_str("0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n6\n");
     write_layer_def(&mut out, "CUT", 7);
+    write_layer_def(&mut out, "CUTOUT", 6);
+    write_layer_def(&mut out, "STOP_JOINT", 30);
     write_layer_def(&mut out, "MOUNTAIN_FOLD", 1);
     write_layer_def(&mut out, "VALLEY_FOLD", 5);
     write_layer_def(&mut out, "FLAT_FOLD", 8);
@@ -62,6 +64,7 @@ pub fn export_dxf(pattern: &UnfoldedPattern, options: &DxfExportOptions) -> Stri
         for edge in &island.edges {
             let layer = match edge.kind {
                 PatternEdgeKind::Cut if edge.is_cutout => "CUTOUT",
+                PatternEdgeKind::Cut if edge.is_cardboard_stop && !edge.has_flap => "STOP_JOINT",
                 PatternEdgeKind::Cut if !options.show_flaps || !edge.has_flap => "CUT",
                 PatternEdgeKind::Mountain => "MOUNTAIN_FOLD",
                 PatternEdgeKind::Valley => "VALLEY_FOLD",

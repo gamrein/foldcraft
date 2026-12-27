@@ -192,6 +192,8 @@ pub struct IslandEdge {
     pub has_flap: bool,
     /// True when this cut edge belongs to an interior hole / cutout (e.g. axle bore or guide slot).
     pub is_cutout: bool,
+    /// True when this cut edge is a cardboard-to-cardboard stop/butt joint (no foldable glue flap).
+    pub is_cardboard_stop: bool,
 }
 
 /// A connected, non-overlapping 2D papercraft island (part/shell) with optional glue flaps.
@@ -4673,6 +4675,7 @@ fn build_island(
                         pair_id: None,
                         has_flap: false,
                         is_cutout: false,
+                        is_cardboard_stop: false,
                     });
                 }
             } else {
@@ -4685,6 +4688,7 @@ fn build_island(
                     pair_id: None,
                     has_flap: false,
                     is_cutout: false,
+                    is_cardboard_stop: false,
                 });
             }
         }
@@ -4783,6 +4787,7 @@ pub fn rebuild_pattern_from_saved_islands(
                             pair_id: None,
                             has_flap: false,
                             is_cutout: false,
+                        is_cardboard_stop: false,
                         });
                     }
                 } else {
@@ -4795,6 +4800,7 @@ pub fn rebuild_pattern_from_saved_islands(
                         pair_id: None,
                         has_flap: false,
                         is_cutout: false,
+                        is_cardboard_stop: false,
                     });
                 }
             }

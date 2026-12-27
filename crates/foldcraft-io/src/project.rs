@@ -98,10 +98,11 @@ pub fn serialize_project(doc: &Document) -> String {
     }
     let _ = writeln!(
         out,
-        "CAD_PAPER {:.6} {} {}",
+        "CAD_PAPER {:.6} {} {} {}",
         doc.config.paper_thickness_mm,
         u8::from(doc.config.flaps.auto_contact_flaps),
         u8::from(doc.config.separate_backing_sheets),
+        u8::from(doc.config.flaps.avoid_cardboard_flaps),
     );
 
     if let Some(pat) = doc.pattern.as_ref() {
@@ -339,6 +340,7 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
                     side_rule,
                     dynamic_height,
                     auto_contact_flaps: config.flaps.auto_contact_flaps,
+                    avoid_cardboard_flaps: config.flaps.avoid_cardboard_flaps,
                 };
             }
             "FORCED_CUT" => {
@@ -504,6 +506,9 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
                 }
                 if let Some(tok) = parts.next() {
                     config.separate_backing_sheets = tok != "0";
+                }
+                if let Some(tok) = parts.next() {
+                    config.flaps.avoid_cardboard_flaps = tok != "0";
                 }
             }
             _ => {}

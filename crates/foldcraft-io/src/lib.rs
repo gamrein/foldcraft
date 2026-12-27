@@ -17,6 +17,7 @@ pub mod mtl;
 pub mod obj;
 mod pdf;
 pub mod project;
+pub mod step;
 pub mod stl;
 mod svg;
 pub mod texture_bake;
@@ -47,6 +48,10 @@ pub use project::{
     load_project_file, parse_project, save_project_file, save_project_file_uncompressed,
     serialize_project,
 };
+pub use step::{
+    DEFAULT_STEP_DEFLECTION_MM, StepImportOptions, detect_freecad_cmd,
+    freecad_step_bridge_script, is_step_extension, load_step, load_step_with_options,
+};
 pub use stl::{load_stl, mesh_to_stl_binary, parse_stl};
 pub use svg::{
     SvgExportOptions, export_svg, export_svg_with_materials, write_svg_file,
@@ -55,7 +60,7 @@ pub use svg::{
 pub use texture_bake::{BakedIslandImage, bake_island_texture};
 pub use threemf::{load_3mf, parse_3mf_bytes};
 
-/// Loads a 3D mesh from disk, detecting `.obj`, `.stl`, `.gltf`, `.glb`, or `.3mf` by file extension.
+/// Loads a 3D mesh from disk, detecting `.obj`, `.stl`, `.gltf`, `.glb`, `.3mf`, or `.step`/`.stp` by file extension.
 pub fn load_mesh_file(path: &Path) -> Result<Mesh, IoError> {
     let ext = path
         .extension()
@@ -67,6 +72,7 @@ pub fn load_mesh_file(path: &Path) -> Result<Mesh, IoError> {
         "stl" => load_stl(path),
         "glb" | "gltf" => load_gltf(path),
         "3mf" => load_3mf(path),
+        "step" | "stp" => load_step(path),
         other => Err(IoError::UnsupportedFormat(other.to_string())),
     }
 }

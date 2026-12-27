@@ -24,7 +24,7 @@ impl fmt::Display for IoError {
                 if ext.is_empty() {
                     write!(f, "unsupported file format (missing file extension)")
                 } else {
-                    write!(f, "unsupported file format: '.{ext}' (supported: .obj, .stl)")
+                    write!(f, "unsupported file format: '.{ext}' (supported: .obj, .stl, .gltf, .glb, .3mf, .step, .stp)")
                 }
             }
             Self::Parse {

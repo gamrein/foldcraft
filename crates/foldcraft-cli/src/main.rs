@@ -65,6 +65,7 @@ struct ExportCliParams {
     cutout_clearance_mm: Option<f64>,
     paper_thickness_mm: Option<f64>,
     auto_contact_flaps: bool,
+    avoid_cardboard_flaps: bool,
     separate_backing_sheets: bool,
     page_dims_mm: Option<(f64, f64)>,
     margin_mm: Option<f64>,
@@ -93,6 +94,7 @@ impl Default for ExportCliParams {
             cutout_clearance_mm: None,
             paper_thickness_mm: None,
             auto_contact_flaps: true,
+            avoid_cardboard_flaps: true,
             separate_backing_sheets: true,
             page_dims_mm: None,
             margin_mm: None,
@@ -346,6 +348,10 @@ fn parse_common_export_flag(
             params.auto_contact_flaps = false;
             Ok(Some(1))
         }
+        "--allow-cardboard-flaps" => {
+            params.avoid_cardboard_flaps = false;
+            Ok(Some(1))
+        }
         "--no-separate-backing" => {
             params.separate_backing_sheets = false;
             Ok(Some(1))
@@ -570,6 +576,7 @@ fn unfold_and_export(
         cfg.paper_thickness_mm = pt.clamp(0.05, 2.0);
     }
     cfg.flaps.auto_contact_flaps = params.auto_contact_flaps;
+    cfg.flaps.avoid_cardboard_flaps = params.avoid_cardboard_flaps;
     cfg.separate_backing_sheets = params.separate_backing_sheets;
     if let Some(max_t) = params.cad_thin_mm {
         if let Some(s) = params.scale {
@@ -744,10 +751,10 @@ fn print_usage() {
 FoldCraft CLI v{} — 3D-to-2D Papercraft Unfolding Engine
 
 USAGE:
-    foldcraft inspect <model.3mf|obj|stl|gltf|glb|foldcraft>
-    foldcraft unfold <model.3mf|obj|stl|gltf|glb|foldcraft> -o <pattern.svg|pdf|foldcraft> [OPTIONS]
+    foldcraft inspect <model.step|stp|3mf|obj|stl|gltf|glb|foldcraft>
+    foldcraft unfold <model.step|stp|3mf|obj|stl|gltf|glb|foldcraft> -o <pattern.svg|pdf|foldcraft> [OPTIONS]
     foldcraft sample <cube|textured-cube|tetrahedron|pyramid|icosahedron|l-prism> -o <out.svg|pdf|obj|stl|foldcraft> [OPTIONS]
-    foldcraft preview <model.3mf|obj|stl|gltf|glb|foldcraft|sample> -o <split_preview.svg> [--width <px>] [--height <px>] [--show-names]
+    foldcraft preview <model.step|stp|3mf|obj|stl|gltf|glb|foldcraft|sample> -o <split_preview.svg> [--width <px>] [--height <px>] [--show-names]
 
 OPTIONS:
     -o, --output <PATH>          Output file path (.svg, multi-page .pdf, or .foldcraft)
@@ -766,6 +773,7 @@ OPTIONS:
     --paper-thickness-mm <MM>    Paper/cardstock thickness in mm (default: 0.25)
     --cutout-clearance-mm <MM>   Widen interior cutout holes/slots per side by MM (default: 0.0)
     --no-contact-flaps           Disable automatic 90° glue flaps on touching CAD box plates
+    --allow-cardboard-flaps      Allow folding glue flaps directly on cardboard-backed parts
     --no-separate-backing        Pack cardboard-backed parts on the same sheets as paper parts
     --flap-side <RULE>           Glue flap side rule: auto, top, bottom, per-seam
     --no-align                   Disable automatic horizontal alignment of unfolded strips
