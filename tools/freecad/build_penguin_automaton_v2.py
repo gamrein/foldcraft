@@ -68,8 +68,8 @@ GUIDE_Z1 = DECK_BOT
 
 PIVOT_X = 14.0
 PIVOT_Z = 100.0
-PIVOT_PIN_R = 1.5      # Ø 3.0 mm pivot axle
-PIVOT_BORE_R = 1.65    # Ø 3.3 mm bearing bore in wing & carrier
+PIVOT_PIN_R = 1.0      # Ø 2.0 mm pivot axle (toothpick / brass wire / rolled pin)
+PIVOT_BORE_R = 1.15    # Ø 2.3 mm bearing bore in wing & carrier
 INNER_ARM_LEN = 10.0   # pivot (14.0) -> inner drive tip (4.0)
 DRIVE_PIN_X = PIVOT_X - INNER_ARM_LEN  # 4.0 mm
 DRIVE_PIN_R = 1.15     # Ø 2.3 mm effective rounded contact radius
@@ -453,19 +453,19 @@ def build_mechanism_and_penguin() -> list[ComponentMesh]:
     # 2. Shoulder pivot carrier plates (left & right front/back bearing walls glued on deck)
     carriers = []
     for tag, sign in [("Links", -1.0), ("Rechts", 1.0)]:
-        px0 = min(sign * 11.5, sign * 16.5)
-        px1 = max(sign * 11.5, sign * 16.5)
+        px0 = min(sign * 10.5, sign * 17.5)
+        px1 = max(sign * 10.5, sign * 17.5)
         c_front = ComponentMesh(f"07b_Traeger_{tag}_Vorne", "thin_plate_with_hole", "GlacierTop", 1.5, has_holes=True)
         add_rect_plate_with_center_hole_y(
-            c_front, -6.5, -5.0, px0, px1, BOX_H, 105.0, sign * PIVOT_X, PIVOT_Z, PIVOT_BORE_R, segs=12
+            c_front, -6.5, -5.0, px0, px1, BOX_H, 107.0, sign * PIVOT_X, PIVOT_Z, PIVOT_BORE_R, segs=12
         )
         c_back = ComponentMesh(f"07b_Traeger_{tag}_Hinten", "thin_plate_with_hole", "GlacierTop", 1.5, has_holes=True)
         add_rect_plate_with_center_hole_y(
-            c_back, 5.0, 6.5, px0, px1, BOX_H, 105.0, sign * PIVOT_X, PIVOT_Z, PIVOT_BORE_R, segs=12
+            c_back, 5.0, 6.5, px0, px1, BOX_H, 107.0, sign * PIVOT_X, PIVOT_Z, PIVOT_BORE_R, segs=12
         )
         carriers.extend([c_front, c_back])
 
-    # 3. Fixed shoulder pivot pins (Ø 3.0 mm)
+    # 3. Fixed shoulder pivot pins (Ø 2.0 mm)
     pivots = []
     for tag, sign in [("Links", -1.0), ("Rechts", 1.0)]:
         pin = ComponentMesh(f"07c_Fluegel_Achse_{tag}", "cylinder_shaft", "CamOrange", PIVOT_PIN_R * 2.0, is_cylindrical=True)
@@ -473,24 +473,24 @@ def build_mechanism_and_penguin() -> list[ComponentMesh]:
         add_extruded_ring_y(pin, -8.0, 8.0, sign * PIVOT_X, PIVOT_Z, p_pts, None)
         pivots.append(pin)
 
-    # 4. ONE SINGLE WATERTIGHT WING LEVER per side (continuous star polygon around Ø 3.3 mm pivot hole!)
+    # 4. ONE SINGLE WATERTIGHT WING LEVER per side (continuous star polygon around Ø 2.3 mm pivot hole!)
     wings = []
     for tag, sign in [("Links", -1.0), ("Rechts", 1.0)]:
         wing = ComponentMesh(f"10_Fluegel_{tag}", "thin_plate_with_hole", "PenguinBlack", WING_T, has_holes=True)
         y0, y1 = -WING_T * 0.5, WING_T * 0.5
-        # Outline polygon in XZ (CCW order): inner rounded drive end -> pivot boss -> tapered penguin flipper
+        # Outline polygon in XZ (CCW order): inner rounded drive end -> strong pivot boss -> tapered flipper
         pts_local = [
             (sign * (DRIVE_PIN_X - DRIVE_PIN_R), PIVOT_Z - 1.3),
-            (sign * 10.5, PIVOT_Z - 2.0),
-            (sign * 14.0, PIVOT_Z - 3.8),
-            (sign * 20.0, PIVOT_Z - 4.0),
-            (sign * 34.0, PIVOT_Z - 4.4),
-            (sign * WING_TIP_X, PIVOT_Z - 2.4),
-            (sign * WING_TIP_X, PIVOT_Z + 2.4),
-            (sign * 34.0, PIVOT_Z + 4.4),
-            (sign * 20.0, PIVOT_Z + 4.0),
-            (sign * 14.0, PIVOT_Z + 3.8),
-            (sign * 10.5, PIVOT_Z + 2.0),
+            (sign * 10.5, PIVOT_Z - 3.0),
+            (sign * 14.0, PIVOT_Z - 5.2),
+            (sign * 20.0, PIVOT_Z - 4.6),
+            (sign * 34.0, PIVOT_Z - 4.6),
+            (sign * WING_TIP_X, PIVOT_Z - 2.6),
+            (sign * WING_TIP_X, PIVOT_Z + 2.6),
+            (sign * 34.0, PIVOT_Z + 4.6),
+            (sign * 20.0, PIVOT_Z + 4.6),
+            (sign * 14.0, PIVOT_Z + 5.2),
+            (sign * 10.5, PIVOT_Z + 3.0),
             (sign * (DRIVE_PIN_X - DRIVE_PIN_R), PIVOT_Z + 1.3),
         ]
         if sign < 0:
@@ -576,7 +576,7 @@ def verify_kinematics() -> dict[str, float]:
         st = cam_kinematics(math.radians(deg))
         foot_top = st["cam_top_z"] + FOOT_T
         min_foot_to_guide = min(min_foot_to_guide, GUIDE_Z0 - foot_top)
-        min_yoke_to_pillar = min(min_yoke_to_pillar, 11.5 - YOKE_HALF_X)
+        min_yoke_to_pillar = min(min_yoke_to_pillar, 10.5 - YOKE_HALF_X)
         pin_lo = st["pin_x_abs"] - DRIVE_PIN_R
         pin_hi = st["pin_x_abs"] + DRIVE_PIN_R
         min_pin_inner_margin = min(min_pin_inner_margin, pin_lo - YOKE_BRIDGE_HALF_X)

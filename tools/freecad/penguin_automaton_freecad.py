@@ -70,8 +70,8 @@ GUIDE_Z1 = DECK_BOT
 
 PIVOT_X = 14.0
 PIVOT_Z = 100.0
-PIVOT_PIN_R = 1.5      # Ø 3.0 mm pivot axle
-PIVOT_BORE_R = 1.65    # Ø 3.3 mm bearing bore in wing & carrier
+PIVOT_PIN_R = 1.0      # Ø 2.0 mm pivot axle (toothpick / brass wire / rolled pin)
+PIVOT_BORE_R = 1.15    # Ø 2.3 mm bearing bore in wing & carrier
 INNER_ARM_LEN = 10.0   # pivot (14.0) -> inner drive tip (4.0)
 DRIVE_PIN_X = PIVOT_X - INNER_ARM_LEN  # 4.0 mm
 DRIVE_PIN_R = 1.15
@@ -128,16 +128,16 @@ def add_part(
 def build_wing_shape(sign: float) -> Part.Shape:
     pts_xz = [
         (sign * (DRIVE_PIN_X - DRIVE_PIN_R), PIVOT_Z - 1.3),
-        (sign * 10.5, PIVOT_Z - 2.0),
-        (sign * 14.0, PIVOT_Z - 3.8),
-        (sign * 20.0, PIVOT_Z - 4.0),
-        (sign * 34.0, PIVOT_Z - 4.4),
-        (sign * WING_TIP_X, PIVOT_Z - 2.4),
-        (sign * WING_TIP_X, PIVOT_Z + 2.4),
-        (sign * 34.0, PIVOT_Z + 4.4),
-        (sign * 20.0, PIVOT_Z + 4.0),
-        (sign * 14.0, PIVOT_Z + 3.8),
-        (sign * 10.5, PIVOT_Z + 2.0),
+        (sign * 10.5, PIVOT_Z - 3.0),
+        (sign * 14.0, PIVOT_Z - 5.2),
+        (sign * 20.0, PIVOT_Z - 4.6),
+        (sign * 34.0, PIVOT_Z - 4.6),
+        (sign * WING_TIP_X, PIVOT_Z - 2.6),
+        (sign * WING_TIP_X, PIVOT_Z + 2.6),
+        (sign * 34.0, PIVOT_Z + 4.6),
+        (sign * 20.0, PIVOT_Z + 4.6),
+        (sign * 14.0, PIVOT_Z + 5.2),
+        (sign * 10.5, PIVOT_Z + 3.0),
         (sign * (DRIVE_PIN_X - DRIVE_PIN_R), PIVOT_Z + 1.3),
     ]
     vecs = [App.Vector(x, -WING_T * 0.5, z) for x, z in pts_xz]
@@ -290,11 +290,11 @@ def build_document(doc_name: str = "PenguinAutomatonV2") -> App.Document:
 
     # 4. Shoulder pivot carrier bearing walls + fixed pivot axles
     for tag, sign in [("Links", -1.0), ("Rechts", 1.0)]:
-        px0 = min(sign * 11.5, sign * 16.5)
-        px1 = max(sign * 11.5, sign * 16.5)
+        px0 = min(sign * 10.5, sign * 17.5)
+        px1 = max(sign * 10.5, sign * 17.5)
         bore_y = make_cyl_y(-8.0, 8.0, sign * PIVOT_X, PIVOT_Z, PIVOT_BORE_R)
-        c_front = make_box(px0, px1, -6.5, -5.0, BOX_H, 105.0).cut(bore_y)
-        c_back = make_box(px0, px1, 5.0, 6.5, BOX_H, 105.0).cut(bore_y)
+        c_front = make_box(px0, px1, -6.5, -5.0, BOX_H, 107.0).cut(bore_y)
+        c_back = make_box(px0, px1, 5.0, 6.5, BOX_H, 107.0).cut(bore_y)
         add_part(doc, f"07b_Traeger_{tag}_Vorne", c_front, "GlacierTop", g_mech)
         add_part(doc, f"07b_Traeger_{tag}_Hinten", c_back, "GlacierTop", g_mech)
 
@@ -322,10 +322,26 @@ def build_document(doc_name: str = "PenguinAutomatonV2") -> App.Document:
     doc.saveAs(fcstd_path)
 
     all_shapes = [o for o in doc.Objects if o.isDerivedFrom("Part::Feature")]
-    Part.export(all_shapes, step_path)
+    # Use ImportGui / Import (XCAF) so STEP preserves component Labels & colors!
+    # (`Part.export` strips all names and writes "Open CASCADE STEP translator".)
+    exported_with_names = False
+    try:
+        if App.GuiUp:
+            import ImportGui
+
+            ImportGui.export(all_shapes, step_path)
+        else:
+            import Import
+
+            Import.export(all_shapes, step_path)
+        exported_with_names = True
+    except Exception as exc:
+        App.Console.PrintWarning(f"Import.export Fallback auf Part.export: {exc}\n")
+        Part.export(all_shapes, step_path)
 
     App.Console.PrintMessage(f"Gespeichert: {fcstd_path}\n")
-    App.Console.PrintMessage(f"STEP exportiert: {step_path} ({len(all_shapes)} Bauteile)\n")
+    mode_lbl = "mit Bauteilnamen" if exported_with_names else "ohne Bauteilnamen (Fallback)"
+    App.Console.PrintMessage(f"STEP exportiert ({mode_lbl}): {step_path} ({len(all_shapes)} Bauteile)\n")
 
     if App.GuiUp:
         import FreeCADGui as Gui
