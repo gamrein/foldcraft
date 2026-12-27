@@ -378,7 +378,7 @@ impl AppController {
         }
     }
 
-    /// Loads an `.obj`, `.stl`, or `.foldcraft` file from disk.
+    /// Loads a `.step`, `.stp`, `.3mf`, `.obj`, `.stl`, `.gltf`, `.glb`, or `.foldcraft` file from disk.
     pub fn open_mesh_file(&mut self, path: &Path) -> Result<(), String> {
         let ext = path
             .extension()
@@ -422,7 +422,7 @@ impl AppController {
                 mesh,
             })
             .map_err(|e| e.to_string())?;
-        let cad_plate_info = if ext == "3mf" {
+        let cad_plate_info = if matches!(ext.as_str(), "3mf" | "step" | "stp") {
             self.engine.set_scale_without_unfold(1.0);
             let _ = self.engine.execute(Command::AutoDetectCadComponents {
                 max_thickness_mm: 2.5,
