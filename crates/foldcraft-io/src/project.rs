@@ -88,6 +88,9 @@ pub fn serialize_project(doc: &Document) -> String {
             let _ = writeln!(out, "COMP_MODE {cid} {}", mode.as_str());
         }
     }
+    if doc.config.cutout_clearance_mm > 1e-6 {
+        let _ = writeln!(out, "CAD_CLEARANCE {:.6}", doc.config.cutout_clearance_mm);
+    }
 
     if let Some(pat) = doc.pattern.as_ref() {
         for &eid in &pat.joined_edges {
@@ -466,6 +469,10 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
                     component_modes.insert(cid, mode);
                 }
             }
+            "CAD_CLEARANCE" => {
+                let c = next_f64(&mut parts, line_num)?;
+                config.cutout_clearance_mm = c.clamp(0.0, 5.0);
+            }
             _ => {}
         }
     }
@@ -517,15 +524,30 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
             doc.mesh = Some(std::sync::Arc::new(mesh));
             doc.recompute_unfold()?;
 
-            if let Some(pat) = doc.pattern.as_mut()
-                && !island_transforms.is_empty()
-            {
-                for island in &mut pat.islands {
-                    if let Some(&tr) = island_transforms.get(&island.id) {
-                        island.transform = tr;
+            if let Some(pat) = doc.pattern.as_mut() {
+                let mut restored = false;
+                if !island_transforms.is_empty() {
+                    for island in &mut pat.islands {
+                        if let Some(&tr) = island_transforms.get(&island.id) {
+                            island.transform = tr;
+                            restored = true;
+                        }
+                    }
+                } else if saved_islands.len() == pat.islands.len() {
+                    let saved_tr: BTreeMap<usize, Transform2D> = saved_islands
+                        .iter()
+                        .map(|(id, tr, _)| (*id, *tr))
+                        .collect();
+                    for island in &mut pat.islands {
+                        if let Some(&tr) = saved_tr.get(&island.id) {
+                            island.transform = tr;
+                            restored = true;
+                        }
                     }
                 }
-                pat.recompute_sheet_bbox();
+                if restored {
+                    pat.recompute_sheet_bbox();
+                }
             }
         }
     }

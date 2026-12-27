@@ -27,6 +27,7 @@ pub struct View2DOptions {
     pub show_flaps: bool,
     pub show_edge_ids: bool,
     pub show_island_labels: bool,
+    pub show_component_names: bool,
     /// Hide mountain/valley fold lines flatter than this angle (in degrees).
     pub min_fold_angle_deg: f64,
 }
@@ -42,6 +43,7 @@ impl Default for View2DOptions {
             show_flaps: true,
             show_edge_ids: true,
             show_island_labels: false,
+            show_component_names: false,
             min_fold_angle_deg: 5.0,
         }
     }
@@ -925,7 +927,13 @@ fn push_pattern_overlays(
             push_edge_pair_labels(scene, island, camera, viewport, interaction);
         }
 
-        if options.show_island_labels {
+        if (options.show_island_labels || options.show_component_names)
+            && let Some(mut base_label) =
+                island.display_label(options.show_island_labels, options.show_component_names)
+        {
+            if base_label.chars().count() > 26 {
+                base_label = format!("{}..", base_label.chars().take(24).collect::<String>());
+            }
             let suffix = if is_overlap {
                 " !"
             } else if is_margin_warn {
@@ -940,11 +948,18 @@ fn push_pattern_overlays(
             } else {
                 palette::LABEL_MUTED
             };
+            let size_px = if options.show_component_names && island.component_name.is_some() {
+                let avail_px = (faces_bbox.width() * camera.pixels_per_mm * 0.92).max(24.0);
+                let char_count = base_label.chars().count().max(1) as f64;
+                (avail_px / (char_count * 0.58)).clamp(5.5, 11.0)
+            } else {
+                12.0
+            };
             scene.island_labels.push(DrawLabel {
                 pos: camera.mm_to_screen(faces_bbox.center(), viewport),
-                text: format!("#{}{suffix}", island.id + 1),
+                text: format!("{base_label}{suffix}"),
                 color: label_color,
-                size_px: 12.0,
+                size_px,
                 centered: true,
             });
         }

@@ -54,6 +54,8 @@ pub struct PdfExportOptions {
     pub show_edge_ids: bool,
     /// Render island index labels (`#1`, `#2`, ...).
     pub show_island_labels: bool,
+    /// Render CAD / Blender component names on islands when available (default: `false`).
+    pub show_component_names: bool,
     /// Draw printable-area corner registration/crop marks on every page.
     pub show_registration_marks: bool,
     /// Draw page title, scale info, page number, and fold legend in the margin.
@@ -83,6 +85,7 @@ impl Default for PdfExportOptions {
             color_flaps: false,
             show_edge_ids: false,
             show_island_labels: false,
+            show_component_names: false,
             show_registration_marks: true,
             show_header_footer: true,
             skip_empty_pages: true,
@@ -689,20 +692,31 @@ fn emit_pdf_labels(
         }
     }
 
-    if options.show_island_labels {
+    if options.show_island_labels || options.show_component_names {
         let _ = writeln!(s, "0.392 0.455 0.545 rg");
         for island in &pattern.islands {
             if !island_intersects_page(island, page) {
                 continue;
             }
-            let center = island.faces_sheet_bbox().center();
+            let Some(mut label) =
+                island.display_label(options.show_island_labels, options.show_component_names)
+            else {
+                continue;
+            };
+            let bb = island.faces_sheet_bbox();
+            let center = bb.center();
             if !page.contains_sheet_point(center) {
                 continue;
             }
+            if label.chars().count() > 26 {
+                label = format!("{}..", label.chars().take(24).collect::<String>());
+            }
             let (x_pt, y_pt) = page.to_pdf_pt(center);
-            let label = format!("#{}", island.id + 1);
-            let approx_w = label.len() as f64 * 5.2;
-            emit_pdf_text(s, x_pt - approx_w * 0.5, y_pt - 3.2, 9.5, &label);
+            let avail_w = (bb.width() * PT_PER_MM * 0.88).max(24.0);
+            let char_count = label.chars().count().max(1) as f64;
+            let font_pt = (avail_w / (char_count * 0.54)).clamp(5.2, 9.5);
+            let approx_w = char_count * font_pt * 0.54;
+            emit_pdf_text(s, x_pt - approx_w * 0.5, y_pt - font_pt * 0.34, font_pt, &label);
         }
     }
 }

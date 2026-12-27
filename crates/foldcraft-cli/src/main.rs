@@ -61,6 +61,7 @@ struct ExportCliParams {
     flap_width_mm: Option<f64>,
     min_flap_edge_mm: Option<f64>,
     cad_thin_mm: Option<f64>,
+    cutout_clearance_mm: Option<f64>,
     page_dims_mm: Option<(f64, f64)>,
     margin_mm: Option<f64>,
     fold_threshold_deg: Option<f64>,
@@ -85,6 +86,7 @@ impl Default for ExportCliParams {
             flap_width_mm: None,
             min_flap_edge_mm: None,
             cad_thin_mm: None,
+            cutout_clearance_mm: None,
             page_dims_mm: None,
             margin_mm: None,
             fold_threshold_deg: None,
@@ -323,9 +325,19 @@ fn parse_common_export_flag(
             params.cad_thin_mm = Some(parse_f64_arg(args, idx + 1, "--cad-thin-mm")?);
             Ok(Some(2))
         }
+        "--cutout-clearance-mm" => {
+            params.cutout_clearance_mm =
+                Some(parse_f64_arg(args, idx + 1, "--cutout-clearance-mm")?.clamp(0.0, 5.0));
+            Ok(Some(2))
+        }
         "--show-cuts" => {
             params.svg_opts.show_cut_lines = true;
             params.pdf_opts.show_cut_lines = true;
+            Ok(Some(1))
+        }
+        "--show-names" => {
+            params.svg_opts.show_component_names = true;
+            params.pdf_opts.show_component_names = true;
             Ok(Some(1))
         }
         "--margin-mm" => {
@@ -531,6 +543,9 @@ fn unfold_and_export(
     if let Some(min_e) = params.min_flap_edge_mm {
         cfg.flaps.min_edge_length_mm = min_e.max(0.0);
     }
+    if let Some(clr) = params.cutout_clearance_mm {
+        cfg.cutout_clearance_mm = clr.clamp(0.0, 5.0);
+    }
     if let Some(max_t) = params.cad_thin_mm {
         if let Some(s) = params.scale {
             engine.set_scale_without_unfold(s);
@@ -616,7 +631,7 @@ fn export_existing_document(
             pattern.islands.len(),
             pattern.total_flap_count(),
             pattern.sheet_bbox.width(),
-            pattern.sheet_bbox.height()
+            pattern.sheet_bbox.height(),
         );
     }
     Ok(())
@@ -625,7 +640,7 @@ fn export_existing_document(
 fn cmd_preview(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err(
-            "usage: foldcraft preview <model.obj|stl|foldcraft|cube|textured-cube|tetrahedron|pyramid|icosahedron|l-prism> -o <preview.svg> [--width <px>] [--height <px>]"
+            "usage: foldcraft preview <model.obj|stl|foldcraft|cube|textured-cube|tetrahedron|pyramid|icosahedron|l-prism> -o <preview.svg> [--width <px>] [--height <px>] [--show-names]"
                 .to_string(),
         );
     }
@@ -634,6 +649,7 @@ fn cmd_preview(args: &[String]) -> Result<(), String> {
     let mut output = PathBuf::from("split_preview.svg");
     let mut width = 1280.0_f64;
     let mut height = 720.0_f64;
+    let mut show_names = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -653,12 +669,16 @@ fn cmd_preview(args: &[String]) -> Result<(), String> {
                 height = parse_f64_arg(args, i + 1, "--height")?;
                 i += 1;
             }
+            "--show-names" => {
+                show_names = true;
+            }
             flag => return Err(format!("unknown flag '{flag}'")),
         }
         i += 1;
     }
 
     let mut ctrl = AppController::default();
+    ctrl.view_2d.show_component_names = show_names;
     match target {
         "cube" => ctrl.load_sample(SampleModel::Cube),
         "textured-cube" => ctrl.load_sample(SampleModel::TexturedCube),
@@ -702,7 +722,7 @@ USAGE:
     foldcraft inspect <model.3mf|obj|stl|gltf|glb|foldcraft>
     foldcraft unfold <model.3mf|obj|stl|gltf|glb|foldcraft> -o <pattern.svg|pdf|foldcraft> [OPTIONS]
     foldcraft sample <cube|textured-cube|tetrahedron|pyramid|icosahedron|l-prism> -o <out.svg|pdf|obj|stl|foldcraft> [OPTIONS]
-    foldcraft preview <model.3mf|obj|stl|gltf|glb|foldcraft|sample> -o <split_preview.svg> [--width <px>] [--height <px>]
+    foldcraft preview <model.3mf|obj|stl|gltf|glb|foldcraft|sample> -o <split_preview.svg> [--width <px>] [--height <px>] [--show-names]
 
 OPTIONS:
     -o, --output <PATH>          Output file path (.svg, multi-page .pdf, or .foldcraft)
@@ -716,8 +736,9 @@ OPTIONS:
     --min-strip-width <MM>       Auto-merge parallel strips narrower than MM (0 = off, default: 8)
     --small-island-mm <MM>       Auto-attach small islands up to span MM (0 = off, default: 25)
     --small-island-cells <N>     Max cells (quads/tris) for small-island attach (0 = off, default: 12)
-    --cad-auto                   Auto-classify thin CAD plates (<= 2.5 mm) as flat/double plates
-    --cad-thin-mm <MM>           Auto-classify thin CAD plates up to thickness MM
+    --cad-auto                   Auto-classify thin CAD plates (<= 2.5 mm) and cylindrical rolled tubes
+    --cad-thin-mm <MM>           Auto-classify thin CAD plates up to thickness MM (plus rolled tubes)
+    --cutout-clearance-mm <MM>   Widen interior cutout holes/slots per side by MM (default: 0.0)
     --flap-side <RULE>           Glue flap side rule: auto, top, bottom, per-seam
     --no-align                   Disable automatic horizontal alignment of unfolded strips
     --flap-width <MM>            Glue flap height in mm (default: 6)
@@ -729,6 +750,7 @@ OPTIONS:
     --no-flaps                   Disable glue flaps
     --no-edge-ids                Hide cut-edge pair IDs
     --show-cuts                  Draw outer non-flap cut lines in SVG/PDF
+    --show-names                 Print CAD/Blender component names on islands in SVG/PDF/preview
     --show-flat                  Render coplanar flat interior seams in SVG
     --no-fill                    Omit face polygon fill
     --no-labels                  Omit island ID labels

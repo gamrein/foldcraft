@@ -7,7 +7,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use foldcraft_math::{BBox2, Transform2D, Vec2, Vec3};
 
-use crate::{IslandEdge, Mesh, PatternEdgeKind, UnfoldedFace, UnfoldedIsland};
+use crate::{
+    FlapConfig, FlapStyle, GlueFlap, IslandEdge, Mesh, PatternEdgeKind, UnfoldedFace,
+    UnfoldedIsland,
+};
 
 /// Per-component unfolding mode controlling how solid CAD bodies are converted to paper patterns.
 #[must_use]
@@ -20,16 +23,24 @@ pub enum ComponentUnfoldMode {
     FlatPlate,
     /// Collapse a thin solid CAD plate into two mirrored halves joined by one 180° fold hinge (stiff laminated part).
     DoubleFoldPlate,
+    /// Unroll a cylindrical CAD shaft/handle/roller into a smooth crease-free rectangle with a wide roll-overlap glue tab.
+    RolledTube,
 }
 
 impl ComponentUnfoldMode {
-    pub const ALL: [Self; 3] = [Self::Solid3D, Self::FlatPlate, Self::DoubleFoldPlate];
+    pub const ALL: [Self; 4] = [
+        Self::Solid3D,
+        Self::FlatPlate,
+        Self::DoubleFoldPlate,
+        Self::RolledTube,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Solid3D => "3D-Hohlkörper",
             Self::FlatPlate => "Flache Platte (1×)",
             Self::DoubleFoldPlate => "Klapp-Platte (2×)",
+            Self::RolledTube => "Wickelröhre",
         }
     }
 
@@ -38,6 +49,7 @@ impl ComponentUnfoldMode {
             Self::Solid3D => "3D",
             Self::FlatPlate => "1×",
             Self::DoubleFoldPlate => "2×",
+            Self::RolledTube => "Röhre",
         }
     }
 
@@ -46,6 +58,7 @@ impl ComponentUnfoldMode {
             Self::Solid3D => "solid",
             Self::FlatPlate => "plate",
             Self::DoubleFoldPlate => "double",
+            Self::RolledTube => "tube",
         }
     }
 
@@ -54,24 +67,26 @@ impl ComponentUnfoldMode {
             "solid" | "3d" | "hollow" => Some(Self::Solid3D),
             "plate" | "flat" | "1x" => Some(Self::FlatPlate),
             "double" | "fold" | "2x" => Some(Self::DoubleFoldPlate),
+            "tube" | "roll" | "rolled" | "cylinder" | "roehre" => Some(Self::RolledTube),
             _ => None,
         }
     }
 
-    /// Cycles through `Solid3D -> FlatPlate -> DoubleFoldPlate -> Solid3D`.
+    /// Cycles through `Solid3D -> FlatPlate -> DoubleFoldPlate -> RolledTube -> Solid3D`.
     pub const fn next(self) -> Self {
         match self {
             Self::Solid3D => Self::FlatPlate,
             Self::FlatPlate => Self::DoubleFoldPlate,
-            Self::DoubleFoldPlate => Self::Solid3D,
+            Self::DoubleFoldPlate => Self::RolledTube,
+            Self::RolledTube => Self::Solid3D,
         }
     }
 }
 
-/// Automatically inspects all named components of `mesh` and recommends `FlatPlate` (for thin
-/// walls/decks/washers with cutouts) or `DoubleFoldPlate` (for thin solid levers/arms/wings)
-/// whenever every connected sub-body of a component is a planar CAD plate with thickness
-/// `<= max_thickness_mm`.
+/// Automatically inspects all named components of `mesh` and recommends:
+/// - `FlatPlate` for thin walls/decks/washers with inner cutouts (`thickness <= max_thickness_mm`)
+/// - `DoubleFoldPlate` for solid thin levers/arms/wings (`thickness <= max_thickness_mm`)
+/// - `RolledTube` for circular cylindrical shafts, axles, rollers, and handles
 pub fn detect_thin_plate_components(
     mesh: &Mesh,
     scale: f64,
@@ -79,7 +94,7 @@ pub fn detect_thin_plate_components(
 ) -> BTreeMap<usize, ComponentUnfoldMode> {
     let mut modes = BTreeMap::new();
     let max_t = max_thickness_mm.max(0.0);
-    if !mesh.has_components() || max_t <= 1e-6 || scale <= 1e-9 {
+    if !mesh.has_components() || scale <= 1e-9 {
         return modes;
     }
 
@@ -88,39 +103,50 @@ pub fn detect_thin_plate_components(
         if shells.is_empty() {
             continue;
         }
-        let mut all_thin = true;
-        let mut any_has_hole = false;
-        for shell in &shells {
-            let Some(analysis) = analyze_plate_shell(mesh, shell, scale) else {
-                all_thin = false;
-                break;
-            };
-            if analysis.thickness_mm > max_t
-                || analysis.max_in_plane_span_mm < analysis.thickness_mm * 2.5
-                || analysis.cap_area_ratio < 0.48
-            {
-                all_thin = false;
-                break;
+        if max_t > 1e-6 {
+            let mut all_thin = true;
+            let mut any_has_hole = false;
+            for shell in &shells {
+                let Some(analysis) = analyze_plate_shell(mesh, shell, scale) else {
+                    all_thin = false;
+                    break;
+                };
+                if analysis.thickness_mm > max_t
+                    || analysis.max_in_plane_span_mm < analysis.thickness_mm * 2.5
+                    || analysis.cap_area_ratio < 0.48
+                {
+                    all_thin = false;
+                    break;
+                }
+                if analysis.has_inner_hole {
+                    any_has_hole = true;
+                }
             }
-            if analysis.has_inner_hole {
-                any_has_hole = true;
+            if all_thin {
+                let recommended = if any_has_hole {
+                    ComponentUnfoldMode::FlatPlate
+                } else {
+                    ComponentUnfoldMode::DoubleFoldPlate
+                };
+                modes.insert(comp_id, recommended);
+                continue;
             }
         }
-        if all_thin {
-            let recommended = if any_has_hole {
-                ComponentUnfoldMode::FlatPlate
-            } else {
-                ComponentUnfoldMode::DoubleFoldPlate
-            };
-            modes.insert(comp_id, recommended);
+
+        // Check if every connected shell in the component is a circular cylindrical shaft/tube.
+        if shells
+            .iter()
+            .all(|shell| analyze_tube_shell(mesh, shell, scale).is_some())
+        {
+            modes.insert(comp_id, ComponentUnfoldMode::RolledTube);
         }
     }
     modes
 }
 
-/// Unfolds a `FlatPlate` or `DoubleFoldPlate` component into clean 2D plate island(s)
-/// (one island per connected 3D sub-body), preserving exact outer contours and inner holes/slots
-/// while discarding thin solid CAD rim and bore walls.
+/// Unfolds a specialized CAD component (`FlatPlate`, `DoubleFoldPlate`, or `RolledTube`) into
+/// clean 2D paper island(s). Returns an empty vector for `Solid3D` or if the geometry is not
+/// compatible with the requested CAD mode (allowing callers to fall back to `Solid3D`).
 pub fn unfold_thin_plate_component(
     mesh: &Mesh,
     comp_id: usize,
@@ -130,10 +156,19 @@ pub fn unfold_thin_plate_component(
     if mode == ComponentUnfoldMode::Solid3D {
         return Vec::new();
     }
+    let comp_name = mesh.components().get(comp_id).cloned();
     let shells = component_connected_shells(mesh, comp_id);
     let mut islands = Vec::with_capacity(shells.len());
     for shell in &shells {
-        if let Some(island) = build_plate_island(mesh, shell, mode, scale) {
+        let built = match mode {
+            ComponentUnfoldMode::Solid3D => None,
+            ComponentUnfoldMode::FlatPlate | ComponentUnfoldMode::DoubleFoldPlate => {
+                build_plate_island(mesh, shell, mode, scale)
+            }
+            ComponentUnfoldMode::RolledTube => build_rolled_tube_island(mesh, shell, scale),
+        };
+        if let Some(mut island) = built {
+            island.component_name.clone_from(&comp_name);
             islands.push(island);
         }
     }
@@ -163,6 +198,177 @@ pub fn detect_inner_hole_cut_edges(island: &UnfoldedIsland) -> BTreeSet<usize> {
         }
     }
     hole_edges
+}
+
+/// Attaches a single full-length wide roll-overlap glue tab onto a `RolledTube` island's
+/// closing longitudinal seam (`y = max_y`, `has_flap = true` on that seam).
+pub fn attach_rolled_tube_overlap_flap(island: &mut UnfoldedIsland, config: &FlapConfig) {
+    if !island.is_rolled_tube || !config.enabled || config.style == FlapStyle::None {
+        return;
+    }
+    let mut bbox = BBox2::empty();
+    for f in &island.faces {
+        for &p in &f.vertices_2d {
+            bbox.expand_point(p);
+        }
+    }
+    if !bbox.is_valid() {
+        return;
+    }
+    let tol = 0.15;
+    let max_y = bbox.max.y;
+    let tube_len = bbox.width();
+    let circumference = bbox.height();
+    if circumference <= 1.0 || tube_len <= 1.0 {
+        return;
+    }
+
+    let mut seam_edge_indices = Vec::new();
+    let mut seam_mesh_edge_id = 0usize;
+    let mut x_min = f64::INFINITY;
+    let mut x_max = f64::NEG_INFINITY;
+    for (idx, e) in island.edges.iter().enumerate() {
+        if e.kind == PatternEdgeKind::Cut
+            && !e.is_cutout
+            && (e.p0.y - max_y).abs() <= tol
+            && (e.p1.y - max_y).abs() <= tol
+        {
+            seam_edge_indices.push(idx);
+            seam_mesh_edge_id = e.mesh_edge_id;
+            x_min = x_min.min(e.p0.x).min(e.p1.x);
+            x_max = x_max.max(e.p0.x).max(e.p1.x);
+        }
+    }
+    if seam_edge_indices.is_empty() || x_max - x_min <= 0.5 {
+        return;
+    }
+
+    // Wide roll-overlap tab (1.6× normal flap width, clamped cleanly to 8..14 mm and <= 55% circumference).
+    let tab_w = (config.width_mm * 1.6)
+        .clamp(8.0, 14.0)
+        .min((circumference * 0.55).max(5.0));
+    let taper = (tab_w * 0.12).min((x_max - x_min) * 0.12).min(1.5);
+    let p0 = Vec2::new(x_min, max_y);
+    let p1 = Vec2::new(x_max, max_y);
+    let t0 = Vec2::new(x_min + taper, max_y + tab_w);
+    let t1 = Vec2::new(x_max - taper, max_y + tab_w);
+
+    for &idx in &seam_edge_indices {
+        island.edges[idx].has_flap = true;
+    }
+
+    island.flaps.push(GlueFlap {
+        edge_index: seam_edge_indices[0],
+        mesh_edge_id: seam_mesh_edge_id,
+        hinge_kind: PatternEdgeKind::Mountain,
+        polygon: [p0, t0, t1, p1],
+        color_hint: None,
+    });
+}
+
+/// Widens all closed interior cutout / hole loops (`is_cutout == true`) outward into the
+/// surrounding paper by `clearance_mm` per side (radial clearance for circular bores, parallel
+/// miter expansion for rectangular guide slots), with an automatic triangle-inversion guard.
+pub fn apply_cutout_clearance_offset(island: &mut UnfoldedIsland, clearance_mm: f64) {
+    if !clearance_mm.is_finite() || clearance_mm <= 1e-4 {
+        return;
+    }
+    let loops = trace_cut_boundary_loops(island);
+    if loops.len() <= 1 {
+        return;
+    }
+
+    // Identify inner cutout loops (marked `is_cutout` and closed CW).
+    let mut shifts: BTreeMap<(i64, i64), Vec2> = BTreeMap::new();
+    for lp in &loops {
+        if !lp.is_closed
+            || lp.signed_area >= -1e-4
+            || lp.edge_indices.len() < 3
+            || !lp
+                .edge_indices
+                .iter()
+                .all(|&ei| island.edges.get(ei).is_some_and(|e| e.is_cutout))
+        {
+            continue;
+        }
+        let n = lp.edge_indices.len();
+        let mut loop_shifts: Vec<((i64, i64), Vec2)> = Vec::with_capacity(n);
+        for i in 0..n {
+            let prev_e = island.edges[lp.edge_indices[(i + n - 1) % n]];
+            let next_e = island.edges[lp.edge_indices[i]];
+            let d_prev = (prev_e.p1 - prev_e.p0).normalized();
+            let d_next = (next_e.p1 - next_e.p0).normalized();
+            let (Some(dp), Some(dn)) = (d_prev, d_next) else {
+                continue;
+            };
+            // On a CW inner hole loop, left normal (-dy, dx) points outward into the paper.
+            let n1 = Vec2::new(-dp.y, dp.x);
+            let n2 = Vec2::new(-dn.y, dn.x);
+            let bisector = n1 + n2;
+            let shift = if let Some(b_unit) = bisector.normalized() {
+                let denom = b_unit.dot(n1).max(0.5);
+                let mag = (clearance_mm / denom).min(clearance_mm * 2.0);
+                b_unit * mag
+            } else {
+                n2 * clearance_mm
+            };
+            loop_shifts.push((quantize_pt(next_e.p0), shift));
+        }
+
+        // Binary-search / scale guard: ensure no incident triangle flips orientation (stays CCW).
+        let mut factor = 1.0;
+        for _ in 0..6 {
+            let mut candidate = BTreeMap::new();
+            for &(key, sh) in &loop_shifts {
+                candidate.insert(key, sh * factor);
+            }
+            let valid = island.faces.iter().all(|f| {
+                let p0 = f.vertices_2d[0]
+                    + candidate
+                        .get(&quantize_pt(f.vertices_2d[0]))
+                        .copied()
+                        .unwrap_or(Vec2::ZERO);
+                let p1 = f.vertices_2d[1]
+                    + candidate
+                        .get(&quantize_pt(f.vertices_2d[1]))
+                        .copied()
+                        .unwrap_or(Vec2::ZERO);
+                let p2 = f.vertices_2d[2]
+                    + candidate
+                        .get(&quantize_pt(f.vertices_2d[2]))
+                        .copied()
+                        .unwrap_or(Vec2::ZERO);
+                (p1 - p0).perp_dot(p2 - p0) > 1e-5
+            });
+            if valid {
+                for (key, sh) in candidate {
+                    shifts.insert(key, sh);
+                }
+                break;
+            }
+            factor *= 0.5;
+        }
+    }
+
+    if shifts.is_empty() {
+        return;
+    }
+
+    for f in &mut island.faces {
+        for p in &mut f.vertices_2d {
+            if let Some(&sh) = shifts.get(&quantize_pt(*p)) {
+                *p += sh;
+            }
+        }
+    }
+    for e in &mut island.edges {
+        if let Some(&sh) = shifts.get(&quantize_pt(e.p0)) {
+            e.p0 += sh;
+        }
+        if let Some(&sh) = shifts.get(&quantize_pt(e.p1)) {
+            e.p1 += sh;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -475,6 +681,8 @@ fn project_cap_faces_to_island(
         flaps: Vec::new(),
         local_bbox: BBox2::empty(),
         transform: Transform2D::IDENTITY,
+        component_name: None,
+        is_rolled_tube: false,
     };
 
     // Flag all inner hole loops as `is_cutout = true`.
@@ -502,6 +710,310 @@ fn build_plate_island(
     if mode == ComponentUnfoldMode::DoubleFoldPlate {
         apply_double_fold_mirror(&mut island);
     }
+    Some(island)
+}
+
+struct TubeShellAnalysis {
+    axis: Vec3,
+    u: Vec3,
+    v: Vec3,
+    center_u: f64,
+    center_v: f64,
+    radius: f64,
+    t_min: f64,
+    side_faces: Vec<usize>,
+    score: f64,
+}
+
+#[allow(clippy::too_many_lines)]
+fn analyze_tube_shell(mesh: &Mesh, shell_faces: &[usize], scale: f64) -> Option<TubeShellAnalysis> {
+    if shell_faces.len() < 16 {
+        return None;
+    }
+    let verts = mesh.vertices();
+    let faces = mesh.faces();
+    let normals = mesh.face_normals();
+
+    // Cluster face normals (modulo sign) weighted by triangle area to discover candidate cylinder axes.
+    let mut clusters: Vec<(Vec3, f64)> = Vec::new();
+    let mut total_area = 0.0;
+    for &fid in shell_faces {
+        let [i0, i1, i2] = faces[fid];
+        let area = 0.5 * (verts[i1] - verts[i0]).cross(verts[i2] - verts[i0]).length();
+        if area <= 1e-12 {
+            continue;
+        }
+        total_area += area;
+        let n = normals[fid];
+        let mut matched = false;
+        for (axis, w) in &mut clusters {
+            let d = axis.dot(n);
+            if d.abs() >= 0.985 {
+                let aligned = if d >= 0.0 { n } else { -n };
+                *axis = (*axis * *w + aligned * area).normalized().unwrap_or(*axis);
+                *w += area;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            clusters.push((n, area));
+        }
+    }
+    if total_area <= 1e-12 {
+        return None;
+    }
+    clusters.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    // Candidate axes: top planar clusters (end caps) + cross products of top side-wall clusters (uncapped tubes).
+    let mut candidates: Vec<Vec3> = Vec::new();
+    for &(n, _) in clusters.iter().take(6) {
+        if !candidates.iter().any(|c| c.dot(n).abs() >= 0.985) {
+            candidates.push(n);
+        }
+    }
+    let top_n = clusters.len().min(6);
+    for a in 0..top_n {
+        for b in (a + 1)..top_n {
+            let na = clusters[a].0;
+            let nb = clusters[b].0;
+            if na.dot(nb).abs() < 0.92
+                && let Some(cross) = na.cross(nb).normalized()
+                && !candidates.iter().any(|c| c.dot(cross).abs() >= 0.985)
+            {
+                candidates.push(cross);
+            }
+        }
+    }
+
+    let mut best: Option<TubeShellAnalysis> = None;
+
+    for axis in candidates {
+        let (u, v) = tangent_basis(axis);
+        let mut side_faces = Vec::new();
+        let mut side_area = 0.0;
+        let mut other_area = 0.0;
+        let mut angle_buckets = [false; 36];
+
+        for &fid in shell_faces {
+            let [i0, i1, i2] = faces[fid];
+            let area = 0.5 * (verts[i1] - verts[i0]).cross(verts[i2] - verts[i0]).length();
+            let d = normals[fid].dot(axis).abs();
+            if d <= 0.12 {
+                side_faces.push(fid);
+                side_area += area;
+                let nu = normals[fid].dot(u);
+                let nv = normals[fid].dot(v);
+                if nu * nu + nv * nv > 1e-8 {
+                    let ang = nv.atan2(nu).rem_euclid(std::f64::consts::TAU);
+                    let bucket = ((ang / std::f64::consts::TAU) * 36.0).floor() as usize % 36;
+                    angle_buckets[bucket] = true;
+                }
+            } else if d < 0.92 {
+                other_area += area;
+            }
+        }
+
+        let side_ratio = side_area / total_area;
+        let other_ratio = other_area / total_area;
+        let distinct_dirs = angle_buckets.iter().filter(|&&b| b).count();
+        if side_faces.len() < 16 || side_ratio < 0.40 || other_ratio > 0.10 || distinct_dirs < 8 {
+            continue;
+        }
+
+        let mut u_min = f64::INFINITY;
+        let mut u_max = f64::NEG_INFINITY;
+        let mut v_min = f64::INFINITY;
+        let mut v_max = f64::NEG_INFINITY;
+        let mut t_min = f64::INFINITY;
+        let mut t_max = f64::NEG_INFINITY;
+
+        for &fid in &side_faces {
+            for &vi in &faces[fid] {
+                let p = verts[vi];
+                let pu = p.dot(u);
+                let pv = p.dot(v);
+                let pt = p.dot(axis);
+                u_min = u_min.min(pu);
+                u_max = u_max.max(pu);
+                v_min = v_min.min(pv);
+                v_max = v_max.max(pv);
+                t_min = t_min.min(pt);
+                t_max = t_max.max(pt);
+            }
+        }
+
+        let center_u = f64::midpoint(u_min, u_max);
+        let center_v = f64::midpoint(v_min, v_max);
+        let mut r_min = f64::INFINITY;
+        let mut r_max = 0.0_f64;
+        let mut r_sum = 0.0;
+        let mut r_cnt = 0usize;
+        for &fid in &side_faces {
+            for &vi in &faces[fid] {
+                let p = verts[vi];
+                let du = p.dot(u) - center_u;
+                let dv = p.dot(v) - center_v;
+                let r = du.hypot(dv);
+                r_min = r_min.min(r);
+                r_max = r_max.max(r);
+                r_sum += r;
+                r_cnt += 1;
+            }
+        }
+        if r_cnt == 0 {
+            continue;
+        }
+        let radius = r_sum / (r_cnt as f64);
+        let radius_mm = radius * scale;
+        let length_mm = (t_max - t_min) * scale;
+        if radius_mm < 1.5 || length_mm < radius_mm * 1.2 {
+            continue;
+        }
+        let circularity_err = (r_max - r_min) / radius.max(1e-9);
+        if circularity_err > 0.08 {
+            continue;
+        }
+
+        let score = side_ratio - circularity_err * 2.0;
+        if best.as_ref().is_none_or(|prev| score > prev.score) {
+            best = Some(TubeShellAnalysis {
+                axis,
+                u,
+                v,
+                center_u,
+                center_v,
+                radius,
+                t_min,
+                side_faces,
+                score,
+            });
+        }
+    }
+
+    best
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_rolled_tube_island(
+    mesh: &Mesh,
+    shell_faces: &[usize],
+    scale: f64,
+) -> Option<UnfoldedIsland> {
+    let tube = analyze_tube_shell(mesh, shell_faces, scale)?;
+    let verts = mesh.vertices();
+    let faces = mesh.faces();
+    let side_set: BTreeSet<usize> = tube.side_faces.iter().copied().collect();
+    let r_mm = tube.radius * scale;
+    let circumference = std::f64::consts::TAU * r_mm;
+
+    let mut unfolded_faces = Vec::with_capacity(tube.side_faces.len());
+    let mut face_raw_pts: Vec<[Vec2; 3]> = Vec::with_capacity(tube.side_faces.len());
+    let mut face_flipped: Vec<bool> = Vec::with_capacity(tube.side_faces.len());
+
+    for &fid in &tube.side_faces {
+        let [i0, i1, i2] = faces[fid];
+        let mut thetas = [0.0; 3];
+        let mut xs = [0.0; 3];
+        for (k, vi) in [i0, i1, i2].into_iter().enumerate() {
+            let p = verts[vi];
+            let du = p.dot(tube.u) - tube.center_u;
+            let dv = p.dot(tube.v) - tube.center_v;
+            thetas[k] = dv.atan2(du).rem_euclid(std::f64::consts::TAU);
+            xs[k] = (p.dot(tube.axis) - tube.t_min) * scale;
+        }
+        let th_min = thetas[0].min(thetas[1]).min(thetas[2]);
+        let th_max = thetas[0].max(thetas[1]).max(thetas[2]);
+        if th_max - th_min > std::f64::consts::PI {
+            for th in &mut thetas {
+                if *th < std::f64::consts::PI {
+                    *th += std::f64::consts::TAU;
+                }
+            }
+        }
+        let q0 = Vec2::new(xs[0], thetas[0] * r_mm);
+        let q1 = Vec2::new(xs[1], thetas[1] * r_mm);
+        let q2 = Vec2::new(xs[2], thetas[2] * r_mm);
+        face_raw_pts.push([q0, q1, q2]);
+
+        let flipped = (q1 - q0).perp_dot(q2 - q0) < 0.0;
+        face_flipped.push(flipped);
+        let mut uvs = mesh.face_uvs(fid);
+        let vertices_2d = if flipped {
+            if let Some(ref mut uv) = uvs {
+                uv.swap(1, 2);
+            }
+            [q0, q2, q1]
+        } else {
+            [q0, q1, q2]
+        };
+        unfolded_faces.push(UnfoldedFace {
+            face_id: fid,
+            vertices_2d,
+            material_id: mesh.face_material_index(fid),
+            uvs,
+        });
+    }
+
+    let mut emitted_interior: BTreeSet<usize> = BTreeSet::new();
+    let mut edges: Vec<IslandEdge> = Vec::new();
+    let seam_tol = 0.05;
+
+    for (local_idx, &fid) in tube.side_faces.iter().enumerate() {
+        let Some(fedges) = mesh.face_edges(fid) else {
+            continue;
+        };
+        let pts = face_raw_pts[local_idx];
+        let flipped = face_flipped[local_idx];
+        for (slot, eid) in fedges.into_iter().enumerate() {
+            let a = pts[slot];
+            let b = pts[(slot + 1) % 3];
+            let (p0, p1) = if flipped { (b, a) } else { (a, b) };
+            let on_seam = (p0.y <= seam_tol && p1.y <= seam_tol)
+                || ((p0.y - circumference).abs() <= seam_tol
+                    && (p1.y - circumference).abs() <= seam_tol);
+            let other_in_side = mesh.edges()[eid]
+                .other_face(fid)
+                .is_some_and(|nb| side_set.contains(&nb));
+            if other_in_side && !on_seam {
+                if emitted_interior.insert(eid) {
+                    edges.push(IslandEdge {
+                        mesh_edge_id: eid,
+                        p0,
+                        p1,
+                        kind: PatternEdgeKind::Flat,
+                        dihedral_angle_rad: 0.0,
+                        pair_id: None,
+                        has_flap: false,
+                        is_cutout: false,
+                    });
+                }
+            } else {
+                edges.push(IslandEdge {
+                    mesh_edge_id: eid,
+                    p0,
+                    p1,
+                    kind: PatternEdgeKind::Cut,
+                    dihedral_angle_rad: 0.0,
+                    pair_id: None,
+                    has_flap: false,
+                    is_cutout: false,
+                });
+            }
+        }
+    }
+
+    let mut island = UnfoldedIsland {
+        id: 0,
+        faces: unfolded_faces,
+        edges,
+        flaps: Vec::new(),
+        local_bbox: BBox2::empty(),
+        transform: Transform2D::IDENTITY,
+        component_name: None,
+        is_rolled_tube: true,
+    };
+    island.normalize_local_origin();
     Some(island)
 }
 
@@ -824,6 +1336,106 @@ mod tests {
         assert_eq!(
             cutout_count, segs,
             "all inner circular bore segments must be marked is_cutout even with inverted cap winding"
+        );
+    }
+
+    #[test]
+    fn detects_and_unrolls_cylindrical_shaft_as_crease_free_rolled_tube_with_overlap_flap() {
+        let segs = 20usize;
+        let r = 4.0;
+        let len = 80.0;
+        let mut verts = Vec::new();
+        let mut faces = Vec::new();
+        for k in 0..segs {
+            let ang = std::f64::consts::TAU * (k as f64) / (segs as f64);
+            verts.push(Vec3::new(0.0, r * ang.cos(), r * ang.sin()));
+        }
+        for k in 0..segs {
+            let ang = std::f64::consts::TAU * (k as f64) / (segs as f64);
+            verts.push(Vec3::new(len, r * ang.cos(), r * ang.sin()));
+        }
+        let c0 = verts.len();
+        verts.push(Vec3::new(0.0, 0.0, 0.0));
+        let c1 = verts.len();
+        verts.push(Vec3::new(len, 0.0, 0.0));
+        for i in 0..segs {
+            let j = (i + 1) % segs;
+            faces.push([i, segs + i, segs + j]);
+            faces.push([i, segs + j, j]);
+            faces.push([c0, j, i]);
+            faces.push([c1, segs + i, segs + j]);
+        }
+        let comps = vec!["02_Kurbelwelle".to_string()];
+        let fcomps = vec![Some(0); faces.len()];
+        let mesh = Mesh::from_indexed_full(verts, faces, Vec::new(), &[], &[], &[], comps, &fcomps)
+            .expect("shaft mesh");
+
+        let detected = detect_thin_plate_components(&mesh, 1.0, 2.5);
+        assert_eq!(detected.get(&0), Some(&ComponentUnfoldMode::RolledTube));
+
+        let mut islands =
+            unfold_thin_plate_component(&mesh, 0, ComponentUnfoldMode::RolledTube, 1.0);
+        assert_eq!(islands.len(), 1);
+        let tube = &mut islands[0];
+        assert!(tube.is_rolled_tube);
+        assert_eq!(tube.component_name.as_deref(), Some("02_Kurbelwelle"));
+        // Zero longitudinal Mountain/Valley crease lines on smooth rolled barrel!
+        assert!(
+            tube.edges
+                .iter()
+                .all(|e| matches!(e.kind, PatternEdgeKind::Flat | PatternEdgeKind::Cut)),
+            "rolled tube barrel must be free of internal crease folds"
+        );
+        let expected_circ = std::f64::consts::TAU * r;
+        assert!((tube.local_bbox.width() - len).abs() < 1e-3);
+        assert!((tube.local_bbox.height() - expected_circ).abs() < 1e-2);
+
+        attach_rolled_tube_overlap_flap(tube, &FlapConfig::default());
+        assert_eq!(tube.flaps.len(), 1, "rolled tube should get one wide roll-overlap flap");
+        tube.recompute_local_bbox();
+        assert!(
+            tube.local_bbox.height() > expected_circ + 7.5,
+            "roll-overlap flap should extend beyond circumference"
+        );
+    }
+
+    #[test]
+    fn cutout_clearance_offset_widens_inner_hole_without_inverting_triangles() {
+        let plate_hole = make_thin_plate_mesh(1.2, true);
+        let mut islands =
+            unfold_thin_plate_component(&plate_hole, 0, ComponentUnfoldMode::FlatPlate, 1.0);
+        let island = &mut islands[0];
+
+        let hole_bbox = |isl: &UnfoldedIsland| -> BBox2 {
+            let mut bb = BBox2::empty();
+            for e in &isl.edges {
+                if e.is_cutout {
+                    bb.expand_point(e.p0);
+                    bb.expand_point(e.p1);
+                }
+            }
+            bb
+        };
+
+        let before = hole_bbox(island);
+        assert!((before.width() - 10.0).abs() < 1e-4);
+        assert!((before.height() - 10.0).abs() < 1e-4);
+
+        apply_cutout_clearance_offset(island, 0.35);
+
+        let after = hole_bbox(island);
+        assert!(
+            (after.width() - 10.70).abs() < 1e-3 && (after.height() - 10.70).abs() < 1e-3,
+            "rectangular hole should widen by +2*0.35mm, got {}x{}",
+            after.width(),
+            after.height()
+        );
+        assert!(
+            island
+                .faces
+                .iter()
+                .all(|f| (f.vertices_2d[1] - f.vertices_2d[0]).perp_dot(f.vertices_2d[2] - f.vertices_2d[0]) > 0.0),
+            "all plate triangles must stay positively oriented (CCW)"
         );
     }
 }

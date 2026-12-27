@@ -20,8 +20,8 @@ mod unfolder;
 
 pub use assembly::{AssemblyPlan, AssemblyStep, build_assembly_plan};
 pub use cad::{
-    ComponentUnfoldMode, detect_inner_hole_cut_edges, detect_thin_plate_components,
-    unfold_thin_plate_component,
+    ComponentUnfoldMode, apply_cutout_clearance_offset, attach_rolled_tube_overlap_flap,
+    detect_inner_hole_cut_edges, detect_thin_plate_components, unfold_thin_plate_component,
 };
 pub use command::{COMMAND_REGISTRY, Command, CommandEngine, CommandRecord, CommandSpec};
 pub use document::{Document, ScaleAxis};

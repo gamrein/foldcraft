@@ -130,6 +130,9 @@ pub struct UnfoldConfig {
     pub auto_align_islands: bool,
     /// Glue flap (Klebelaschen) settings.
     pub flaps: FlapConfig,
+    /// Optional radial/per-side clearance expansion (mm) applied to interior cutout/hole loops
+    /// (`is_cutout`) to prevent tight paper axles/slots from binding (default `0.0`).
+    pub cutout_clearance_mm: f64,
 }
 
 impl Default for UnfoldConfig {
@@ -150,6 +153,7 @@ impl Default for UnfoldConfig {
             small_island_max_cells: 12,
             auto_align_islands: true,
             flaps: FlapConfig::default(),
+            cutout_clearance_mm: 0.0,
         }
     }
 }
@@ -191,9 +195,28 @@ pub struct UnfoldedIsland {
     pub flaps: Vec<GlueFlap>,
     pub local_bbox: BBox2,
     pub transform: Transform2D,
+    /// Optional CAD / Blender component name associated with this island's faces.
+    pub component_name: Option<String>,
+    /// True when this island was unrolled via `ComponentUnfoldMode::RolledTube` (uses a single wide roll-overlap tab).
+    pub is_rolled_tube: bool,
 }
 
 impl UnfoldedIsland {
+    /// Formats the optional island label from its 1-based `#id` and/or CAD `component_name`.
+    #[must_use]
+    pub fn display_label(&self, show_id: bool, show_component_name: bool) -> Option<String> {
+        let cname = show_component_name
+            .then_some(self.component_name.as_deref())
+            .flatten()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (show_id, cname) {
+            (true, Some(name)) => Some(format!("#{} {name}", self.id + 1)),
+            (true, None) => Some(format!("#{}", self.id + 1)),
+            (false, Some(name)) => Some(name.to_string()),
+            (false, None) => None,
+        }
+    }
     /// Transforms an island-local 2D point into 2D sheet coordinates (mm).
     pub fn to_sheet(&self, local_pt: Vec2) -> Vec2 {
         self.transform.apply(local_pt)
@@ -1111,16 +1134,26 @@ pub fn unfold_mesh_with_components(
         .map_or_else(Vec::new, |axis| build_ring_bands(mesh, cell_of, axis));
 
     let mut visited = vec![false; face_count];
+    let mut cad_islands: Vec<UnfoldedIsland> = Vec::new();
     if !component_modes.is_empty() {
-        for (fid, v) in visited.iter_mut().enumerate() {
-            if let Some(cid) = mesh.face_component_index(fid)
-                && component_modes
-                    .get(&cid)
-                    .copied()
-                    .unwrap_or(crate::ComponentUnfoldMode::Solid3D)
-                    != crate::ComponentUnfoldMode::Solid3D
-            {
-                *v = true;
+        let mut handled_components = BTreeSet::new();
+        for (&comp_id, &mode) in component_modes {
+            if mode == crate::ComponentUnfoldMode::Solid3D {
+                continue;
+            }
+            let built = crate::unfold_thin_plate_component(mesh, comp_id, mode, config.scale);
+            if !built.is_empty() {
+                handled_components.insert(comp_id);
+                cad_islands.extend(built);
+            }
+        }
+        if !handled_components.is_empty() {
+            for (fid, v) in visited.iter_mut().enumerate() {
+                if let Some(cid) = mesh.face_component_index(fid)
+                    && handled_components.contains(&cid)
+                {
+                    *v = true;
+                }
             }
         }
     }
@@ -1343,21 +1376,13 @@ pub fn unfold_mesh_with_components(
         })
         .collect();
 
-    // Append clean 2D plate islands for thin CAD components (FlatPlate / DoubleFoldPlate).
-    if !component_modes.is_empty() {
-        for (&comp_id, &mode) in component_modes {
-            if mode == crate::ComponentUnfoldMode::Solid3D {
-                continue;
-            }
-            let plate_islands = crate::unfold_thin_plate_component(mesh, comp_id, mode, config.scale);
-            for mut plate in plate_islands {
-                plate.id = islands.len();
-                if config.auto_align_islands {
-                    plate.align_to_longest_axis();
-                }
-                islands.push(plate);
-            }
+    // Append clean 2D plate and rolled-tube islands for specialized CAD components.
+    for mut cad_isl in cad_islands {
+        cad_isl.id = islands.len();
+        if config.auto_align_islands && !cad_isl.is_rolled_tube {
+            cad_isl.align_to_longest_axis();
         }
+        islands.push(cad_isl);
     }
 
     // Order islands by 3D gluing adjacency so Island #1, #2, #3... and sequential pair numbers
@@ -1377,7 +1402,8 @@ pub fn unfold_mesh_with_components(
             .collect();
     }
 
-    // Generate collision-checked glue flaps and sequential contour pair numbers, then normalize bboxes.
+    // Generate collision-checked glue flaps and sequential contour pair numbers, apply optional
+    // cutout clearance expansion, then normalize bboxes.
     generate_flaps_and_pair_ids(
         mesh,
         &mut islands,
@@ -1386,6 +1412,11 @@ pub fn unfold_mesh_with_components(
         flat_threshold_rad,
         config.overlap_epsilon_mm,
     );
+    if config.cutout_clearance_mm > 1e-4 {
+        for island in &mut islands {
+            crate::apply_cutout_clearance_offset(island, config.cutout_clearance_mm);
+        }
+    }
     for island in &mut islands {
         island.normalize_local_origin();
     }
@@ -4606,6 +4637,11 @@ fn build_island(
         }
     }
 
+    let component_name = faces
+        .first()
+        .and_then(|f| mesh.face_component_name(f.face_id))
+        .map(str::to_string);
+
     UnfoldedIsland {
         id: island_id,
         faces,
@@ -4613,6 +4649,8 @@ fn build_island(
         flaps: Vec::new(),
         local_bbox,
         transform: Transform2D::IDENTITY,
+        component_name,
+        is_rolled_tube: false,
     }
 }
 
@@ -4708,6 +4746,11 @@ pub fn rebuild_pattern_from_saved_islands(
             }
         }
 
+        let component_name = faces
+            .first()
+            .and_then(|f| mesh.face_component_name(f.face_id))
+            .map(str::to_string);
+
         let mut island = UnfoldedIsland {
             id: island_id,
             faces,
@@ -4715,6 +4758,8 @@ pub fn rebuild_pattern_from_saved_islands(
             flaps: Vec::new(),
             local_bbox: BBox2::empty(),
             transform,
+            component_name,
+            is_rolled_tube: false,
         };
         island.recompute_local_bbox();
         islands.push(island);

@@ -429,7 +429,7 @@ impl AppController {
             });
             let detected = self.engine.document().component_modes.len();
             if detected > 0 {
-                format!(" · {detected} Flach-/Klappplatte(n) erkannt")
+                format!(" · {detected} CAD-Teil(e) erkannt (Platten/Röhren)")
             } else {
                 String::new()
             }
@@ -544,6 +544,7 @@ impl AppController {
             show_flaps: self.view_2d.show_flaps && doc.config.flaps.enabled,
             color_flaps: doc.config.flaps.color_flaps,
             show_island_labels: self.pdf_options.show_island_labels,
+            show_component_names: self.pdf_options.show_component_names,
             show_edge_ids: self.pdf_options.show_edge_ids,
             plotter_mode: self.svg_plotter_mode,
             ..SvgExportOptions::default()
@@ -2773,7 +2774,7 @@ impl AppController {
                 self.needs_fit_2d = true;
                 let n = self.engine.document().component_modes.len();
                 self.status_message = format!(
-                    "CAD-Platten erkannt (≤ {max_thickness_mm:.1} mm): {n} Komponente(n)"
+                    "CAD-Teile erkannt (Platten ≤ {max_thickness_mm:.1} mm + Röhren): {n} Komponente(n)"
                 );
             }
             Err(err) => {

@@ -34,6 +34,7 @@ const GUIDE_TEX_DPI: f64 = 72.0;
 const GUIDE_TEX_OPACITY: f64 = 0.40;
 
 /// Options controlling the generated PDF assembly guide.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuidePdfOptions {
     /// Number of assembly steps rendered per A4 page (`1`, `2`, `4`, `6`, or `8`). Default: `4`.
@@ -44,6 +45,8 @@ pub struct GuidePdfOptions {
     pub colored: bool,
     /// Print a subtle, lightened 2D texture onto island previews (default: `false`).
     pub show_textures: bool,
+    /// Print CAD / Blender component names alongside `T1..TN` when available (default: `true`).
+    pub show_component_names: bool,
 }
 
 impl Default for GuidePdfOptions {
@@ -53,6 +56,7 @@ impl Default for GuidePdfOptions {
             include_parts_index: true,
             colored: true,
             show_textures: false,
+            show_component_names: true,
         }
     }
 }
@@ -166,6 +170,7 @@ pub fn export_guide_pdf_bytes(
             &plan,
             title,
             options.colored,
+            options.show_component_names,
             &baked_images,
             &island_tex_map,
             pw,
@@ -223,6 +228,7 @@ pub fn export_guide_pdf_bytes(
                 step,
                 &mat_colors,
                 options.colored,
+                options.show_component_names,
                 &baked_images,
                 &island_tex_map,
                 rect,
@@ -618,6 +624,7 @@ fn render_parts_index_pages(
     plan: &AssemblyPlan,
     title: &str,
     colored: bool,
+    show_component_names: bool,
     baked_images: &[(usize, BakedIslandImage)],
     island_tex_map: &HashMap<usize, usize>,
     pw: f64,
@@ -680,6 +687,12 @@ fn render_parts_index_pages(
             let tex_ref = island_tex_map
                 .get(&step.island_idx)
                 .map(|&k| (k, &baked_images[k].1));
+            let comp_name = show_component_names
+                .then_some(island.component_name.as_deref())
+                .flatten()
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
+            let mini_bottom = if comp_name.is_some() { 26.0 } else { 18.0 };
             draw_2d_island_mini(
                 &mut s,
                 island,
@@ -688,16 +701,27 @@ fn render_parts_index_pages(
                 colored,
                 RectPt {
                     x: rect.x + 8.0,
-                    y: rect.y + 18.0,
+                    y: rect.y + mini_bottom,
                     w: rect.w - 16.0,
-                    h: rect.h - 42.0,
+                    h: (rect.h - 24.0 - mini_bottom).max(16.0),
                 },
             );
+            if let Some(cname) = comp_name {
+                let clipped = clip_ascii_label(cname, 22);
+                draw_text(
+                    &mut s,
+                    rect.x + 8.0,
+                    rect.y + 15.0,
+                    6.8,
+                    Rgb::new(0.16, 0.24, 0.34),
+                    &clipped,
+                );
+            }
             draw_text(
                 &mut s,
                 rect.x + 8.0,
                 rect.y + 6.0,
-                7.2,
+                7.0,
                 Rgb::new(0.40, 0.45, 0.50),
                 &format!("Schritt {}  |  {} Laschen", step.step_number, step.flap_count),
             );
@@ -707,6 +731,15 @@ fn render_parts_index_pages(
         pages.push(s);
     }
     pages
+}
+
+fn clip_ascii_label(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        input.to_string()
+    } else {
+        let keep = max_chars.saturating_sub(2);
+        format!("{}..", input.chars().take(keep).collect::<String>())
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -719,6 +752,7 @@ fn draw_step_card(
     step: &AssemblyStep,
     mat_colors: &[Rgb],
     colored: bool,
+    show_component_names: bool,
     baked_images: &[(usize, BakedIslandImage)],
     island_tex_map: &HashMap<usize, usize>,
     rect: RectPt,
@@ -739,13 +773,26 @@ fn draw_step_card(
         Rgb::new(1.0, 1.0, 1.0),
         &num_str,
     );
+    let header_title = if show_component_names
+        && let Some(cname) = pattern
+            .islands
+            .get(step.island_idx)
+            .and_then(|isl| isl.component_name.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+    {
+        let max_chars = ((rect.w - 110.0) / 5.0).clamp(10.0, 32.0) as usize;
+        format!("{} - {}", step.part_label, clip_ascii_label(cname, max_chars))
+    } else {
+        format!("Teil {}", step.part_label)
+    };
     draw_text(
         s,
         rect.x + 34.0,
         rect.y + rect.h - hdr_h + 7.5,
-        9.5,
+        9.0,
         Rgb::new(0.10, 0.14, 0.20),
-        &format!("Teil {}", step.part_label),
+        &header_title,
     );
     let page_lbl = format!("Bogen S. {}", step.sheet_page);
     let est_w = (page_lbl.len() as f64) * 4.4;
@@ -1381,6 +1428,7 @@ mod tests {
                 include_parts_index: false,
                 colored: true,
                 show_textures: false,
+                ..GuidePdfOptions::default()
             },
         );
         let (_, sum6) = export_guide_pdf_bytes(
@@ -1393,6 +1441,7 @@ mod tests {
                 include_parts_index: false,
                 colored: false,
                 show_textures: false,
+                ..GuidePdfOptions::default()
             },
         );
         assert_eq!(sum2.steps_per_page, 2);

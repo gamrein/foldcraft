@@ -256,6 +256,9 @@ pub(crate) fn collect_cut_occurrences(
 ) -> BTreeMap<usize, Vec<(usize, usize)>> {
     let mut cut_occurrences: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
     for (island_idx, island) in islands.iter().enumerate() {
+        if island.is_rolled_tube {
+            continue;
+        }
         for (edge_idx, edge) in island.edges.iter().enumerate() {
             if edge.kind == PatternEdgeKind::Cut {
                 cut_occurrences
@@ -439,6 +442,12 @@ pub fn generate_flaps_and_pair_ids(
             islands[island_idx].edges[edge_idx].has_flap = true;
             caches[island_idx].flap_aabbs.push(poly_aabb(&flap.polygon));
             islands[island_idx].flaps.push(flap);
+        }
+    }
+
+    for island in islands.iter_mut() {
+        if island.is_rolled_tube {
+            crate::attach_rolled_tube_overlap_flap(island, config);
         }
     }
 }

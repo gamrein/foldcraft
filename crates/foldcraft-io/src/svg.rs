@@ -44,6 +44,8 @@ pub struct SvgExportOptions {
     pub color_flaps: bool,
     /// Whether to render island index labels (`#1`, `#2`, ...).
     pub show_island_labels: bool,
+    /// Whether to render CAD / Blender component names on islands when available (default: `false`).
+    pub show_component_names: bool,
     /// Whether to render matching cut-edge pair IDs (`1`, `2`, ...).
     pub show_edge_ids: bool,
     /// Plotter/cutting-machine mode (Inkscape/Cricut/Silhouette): omits background, fills,
@@ -68,6 +70,7 @@ impl Default for SvgExportOptions {
             show_flaps: true,
             color_flaps: false,
             show_island_labels: false,
+            show_component_names: false,
             show_edge_ids: false,
             plotter_mode: false,
         }
@@ -414,19 +417,31 @@ fn emit_label_layers(
         let _ = writeln!(out, "  </g>");
     }
 
-    if options.show_island_labels {
+    if options.show_island_labels || options.show_component_names {
         let _ = writeln!(
             out,
-            r##"  <g id="labels" fill="#64748b" font-family="sans-serif" font-size="3.8" font-weight="600" text-anchor="middle" dominant-baseline="central">"##
+            r##"  <g id="labels" fill="#64748b" font-family="sans-serif" font-weight="600" text-anchor="middle" dominant-baseline="central">"##
         );
         for island in &pattern.islands {
-            let center = island.faces_sheet_bbox().center();
+            let Some(mut label) =
+                island.display_label(options.show_island_labels, options.show_component_names)
+            else {
+                continue;
+            };
+            if label.chars().count() > 26 {
+                label = format!("{}..", label.chars().take(24).collect::<String>());
+            }
+            let bb = island.faces_sheet_bbox();
+            let center = bb.center();
+            let avail_w = (bb.width() * 0.88).max(10.0);
+            let char_count = label.chars().count().max(1) as f64;
+            let font_mm = (avail_w / (char_count * 0.56)).clamp(1.9, 3.8);
             let _ = writeln!(
                 out,
-                r#"    <text x="{:.3}" y="{:.3}">#{}</text>"#,
+                r#"    <text x="{:.3}" y="{:.3}" font-size="{font_mm:.2}">{}</text>"#,
                 center.x,
                 mirror_y - center.y,
-                island.id + 1
+                escape_xml(&label)
             );
         }
         let _ = writeln!(out, "  </g>");

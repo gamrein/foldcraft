@@ -83,6 +83,7 @@ pub struct FoldCraftApp {
     small_island_mm_draft: f64,
     small_island_cells_draft: usize,
     flat_angle_draft: f64,
+    cutout_clearance_draft: f64,
     auto_align_draft: bool,
     preset_name_input: String,
     selected_preset_name: Option<String>,
@@ -129,6 +130,7 @@ impl FoldCraftApp {
             small_island_mm_draft: cfg.small_island_max_mm,
             small_island_cells_draft: cfg.small_island_max_cells,
             flat_angle_draft: cfg.flat_angle_threshold_deg,
+            cutout_clearance_draft: cfg.cutout_clearance_mm,
             auto_align_draft: cfg.auto_align_islands,
             preset_name_input: String::new(),
             selected_preset_name: None,
@@ -197,6 +199,7 @@ impl FoldCraftApp {
         self.small_island_mm_draft = cfg.small_island_max_mm;
         self.small_island_cells_draft = cfg.small_island_max_cells;
         self.flat_angle_draft = cfg.flat_angle_threshold_deg;
+        self.cutout_clearance_draft = cfg.cutout_clearance_mm;
         self.auto_align_draft = cfg.auto_align_islands;
     }
 
@@ -209,6 +212,7 @@ impl FoldCraftApp {
             || (self.small_island_mm_draft - doc_cfg.small_island_max_mm).abs() > 1e-3
             || self.small_island_cells_draft != doc_cfg.small_island_max_cells
             || (self.flat_angle_draft - doc_cfg.flat_angle_threshold_deg).abs() > 1e-3
+            || (self.cutout_clearance_draft - doc_cfg.cutout_clearance_mm).abs() > 1e-3
             || self.auto_align_draft != doc_cfg.auto_align_islands
     }
 
@@ -234,7 +238,17 @@ impl FoldCraftApp {
         let label = task.label().to_string();
         let (tx, rx) = mpsc::channel();
 
-        let (strategy, side_rule, max_bend, min_w, small_mm, small_cells, flat_deg, auto_align) = (
+        let (
+            strategy,
+            side_rule,
+            max_bend,
+            min_w,
+            small_mm,
+            small_cells,
+            flat_deg,
+            clearance_mm,
+            auto_align,
+        ) = (
             self.strategy_draft,
             self.side_rule_draft,
             self.max_bend_draft,
@@ -242,6 +256,7 @@ impl FoldCraftApp {
             self.small_island_mm_draft,
             self.small_island_cells_draft,
             self.flat_angle_draft,
+            self.cutout_clearance_draft,
             self.auto_align_draft,
         );
 
@@ -256,6 +271,7 @@ impl FoldCraftApp {
                     cfg.small_island_max_mm = small_mm.clamp(0.0, 200.0);
                     cfg.small_island_max_cells = small_cells.min(128);
                     cfg.flat_angle_threshold_deg = flat_deg.clamp(0.1, 45.0);
+                    cfg.cutout_clearance_mm = clearance_mm.clamp(0.0, 5.0);
                     cfg.auto_align_islands = auto_align;
                     match bg_engine.execute(Command::UpdateConfig(cfg)) {
                         Ok(()) => {
@@ -1746,6 +1762,23 @@ impl FoldCraftApp {
                         trigger_auto = true;
                     }
                     ui.end_row();
+
+                    ui.label("Lochspiel");
+                    let resp = ui
+                        .add(
+                            egui::DragValue::new(&mut self.cutout_clearance_draft)
+                                .range(0.0..=2.0)
+                                .speed(0.05)
+                                .suffix(" mm")
+                                .max_decimals(2),
+                        )
+                        .on_hover_text(
+                            "Weitet erkannte Achslöcher & Schlitze pro Seite auf (z. B. +0.30 mm Spiel gegen Klemmen durch Kartonstärke)",
+                        );
+                    if resp.drag_stopped() || resp.lost_focus() {
+                        trigger_auto = true;
+                    }
+                    ui.end_row();
                 });
 
             ui.add_space(4.0);
@@ -1966,9 +1999,9 @@ impl FoldCraftApp {
             section_card(ui, &title, |ui| {
                 ui.horizontal(|ui| {
                     if ui
-                        .small_button("CAD-Platten erkennen")
+                        .small_button("CAD-Teile erkennen")
                         .on_hover_text(
-                            "Erkennt dünne flache CAD-Bauteile (≤ 2.5 mm) automatisch als Flache Platte (1×) oder Klapp-Platte (2×)",
+                            "Erkennt dünne CAD-Platten (≤ 2.5 mm) als 1×/2×-Platte und runde Wellen/Griffe automatisch als Wickelröhre",
                         )
                         .clicked()
                     {
@@ -2002,7 +2035,7 @@ impl FoldCraftApp {
                                 if ui
                                     .selectable_label(is_plate, mode.short_label())
                                     .on_hover_text(format!(
-                                        "Modus: {} (Klick wechselt: 3D → Platte 1× → Klapp 2×)",
+                                        "Modus: {} (Klick wechselt: 3D → Platte 1× → Klapp 2× → Röhre)",
                                         mode.label()
                                     ))
                                     .clicked()
@@ -2032,6 +2065,11 @@ impl FoldCraftApp {
             ui.checkbox(&mut self.ctrl.view_2d.fill_islands, "Bauteile füllen");
             ui.checkbox(&mut self.ctrl.view_2d.show_textures, "2D Texturen");
             ui.checkbox(&mut self.ctrl.view_2d.show_island_labels, "Insel-Nummern");
+            ui.checkbox(
+                &mut self.ctrl.view_2d.show_component_names,
+                "Teilenamen (CAD)",
+            )
+            .on_hover_text("Zeigt CAD-/Blender-Komponentennamen direkt auf den 2D-Inseln");
             ui.checkbox(&mut self.ctrl.view_2d.show_flat_edges, "Flache Nähte");
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -2288,6 +2326,13 @@ impl FoldCraftApp {
                 );
             });
             ui.checkbox(
+                &mut self.ctrl.pdf_options.show_component_names,
+                "Teilenamen drucken (CAD)",
+            )
+            .on_hover_text(
+                "Druckt CAD-/Blender-Komponentennamen direkt auf die Inseln im PDF/SVG",
+            );
+            ui.checkbox(
                 &mut self.ctrl.pdf_options.show_registration_marks,
                 "Passmarken (Ecken)",
             );
@@ -2346,7 +2391,7 @@ impl FoldCraftApp {
                     Icon::Export,
                     Some("DXF…"),
                     true,
-                    "DXF R12 mit Ebenen CUT / MOUNTAIN_FOLD / VALLEY_FOLD exportieren",
+                    "DXF R12 mit Ebenen CUT / CUTOUT / MOUNTAIN_FOLD / VALLEY_FOLD exportieren",
                 )
                 .clicked()
                 {
@@ -2367,7 +2412,7 @@ impl FoldCraftApp {
                     }
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.checkbox(
                     &mut self.ctrl.guide_options.include_parts_index,
                     "Teile-Übersicht",
@@ -2377,6 +2422,11 @@ impl FoldCraftApp {
                     .on_hover_text(
                         "Druckt die 2D-Textur aufgehellt unter die Falz- und Klebelinien (Standard: aus)",
                     );
+                ui.checkbox(
+                    &mut self.ctrl.guide_options.show_component_names,
+                    "Teilenamen",
+                )
+                .on_hover_text("Zeigt CAD-/Blender-Komponentennamen in Übersicht & Schritten");
             });
             if icon_button(
                 ui,
