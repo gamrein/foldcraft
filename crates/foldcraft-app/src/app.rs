@@ -446,13 +446,15 @@ impl FoldCraftApp {
             .new_file_dialog()
             .set_title("3D-Modell oder Projekt öffnen")
             .add_filter(
-                "3D-Modelle & Projekte (OBJ, STL, glTF/GLB, FoldCraft)",
+                "3D-Modelle, CAD & Projekte (3MF, OBJ, STL, glTF/GLB, FoldCraft)",
                 &[
+                    "3mf",
                     "obj",
                     "stl",
                     "gltf",
                     "glb",
                     "foldcraft",
+                    "3MF",
                     "OBJ",
                     "STL",
                     "GLTF",
@@ -1871,6 +1873,23 @@ impl FoldCraftApp {
                         changed = true;
                     }
                     ui.end_row();
+
+                    ui.label("Min. Kante");
+                    let m_resp = ui
+                        .add(
+                            egui::DragValue::new(&mut self.flap_draft.min_edge_length_mm)
+                                .range(0.5..=15.0)
+                                .speed(0.2)
+                                .suffix(" mm")
+                                .max_decimals(1),
+                        )
+                        .on_hover_text(
+                            "Minimale Kantenlänge für automatische Klebelaschen (verhindert unklebbare Mikro-Laschen, Standard 1.8 mm)",
+                        );
+                    if m_resp.drag_stopped() || m_resp.lost_focus() {
+                        changed = true;
+                    }
+                    ui.end_row();
                 });
 
             ui.add_space(4.0);
@@ -1911,49 +1930,61 @@ impl FoldCraftApp {
             ui.checkbox(&mut self.ctrl.view_3d.backface_culling, "Backface Culling");
         });
 
-        let comp_rows: Vec<(usize, String, usize, bool)> = self
-            .ctrl
-            .document()
-            .mesh
-            .as_ref()
-            .map(|m| {
-                let mut counts = vec![0usize; m.components().len()];
-                for fid in 0..m.faces().len() {
-                    if let Some(cid) = m.face_component_index(fid)
-                        && let Some(c) = counts.get_mut(cid)
-                    {
-                        *c += 1;
+        let comp_rows: Vec<(usize, String, usize, bool, foldcraft_core::ComponentUnfoldMode)> = {
+            let doc = self.ctrl.document();
+            doc.mesh
+                .as_ref()
+                .map(|m| {
+                    let mut counts = vec![0usize; m.components().len()];
+                    for fid in 0..m.faces().len() {
+                        if let Some(cid) = m.face_component_index(fid)
+                            && let Some(c) = counts.get_mut(cid)
+                        {
+                            *c += 1;
+                        }
                     }
-                }
-                m.components()
-                    .iter()
-                    .enumerate()
-                    .map(|(cid, name)| {
-                        (
-                            cid,
-                            name.clone(),
-                            counts[cid],
-                            !self.ctrl.hidden_components.contains(&cid),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+                    m.components()
+                        .iter()
+                        .enumerate()
+                        .map(|(cid, name)| {
+                            (
+                                cid,
+                                name.clone(),
+                                counts[cid],
+                                !self.ctrl.hidden_components.contains(&cid),
+                                doc.component_mode(cid),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
 
         if !comp_rows.is_empty() {
             ui.add_space(6.0);
             let title = format!("Komponenten ({})", comp_rows.len());
             section_card(ui, &title, |ui| {
-                if !self.ctrl.hidden_components.is_empty()
-                    && ui.small_button("Alle einblenden").clicked()
-                {
-                    self.ctrl.show_all_components();
-                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button("CAD-Platten erkennen")
+                        .on_hover_text(
+                            "Erkennt dünne flache CAD-Bauteile (≤ 2.5 mm) automatisch als Flache Platte (1×) oder Klapp-Platte (2×)",
+                        )
+                        .clicked()
+                    {
+                        self.ctrl.auto_detect_cad_plates(2.5);
+                    }
+                    if !self.ctrl.hidden_components.is_empty()
+                        && ui.small_button("Alle einblenden").clicked()
+                    {
+                        self.ctrl.show_all_components();
+                    }
+                });
                 egui::ScrollArea::vertical()
                     .id_salt("components_list_scroll")
-                    .max_height(180.0)
+                    .max_height(200.0)
                     .show(ui, |ui| {
-                        for (cid, name, face_count, visible) in comp_rows {
+                        for (cid, name, face_count, visible, mode) in comp_rows {
                             ui.horizontal(|ui| {
                                 let eye_lbl = if visible { "●" } else { "○" };
                                 if ui
@@ -1966,6 +1997,17 @@ impl FoldCraftApp {
                                     .clicked()
                                 {
                                     self.ctrl.toggle_component_visibility(cid);
+                                }
+                                let is_plate = mode != foldcraft_core::ComponentUnfoldMode::Solid3D;
+                                if ui
+                                    .selectable_label(is_plate, mode.short_label())
+                                    .on_hover_text(format!(
+                                        "Modus: {} (Klick wechselt: 3D → Platte 1× → Klapp 2×)",
+                                        mode.label()
+                                    ))
+                                    .clicked()
+                                {
+                                    self.ctrl.cycle_component_mode(cid);
                                 }
                                 let btn_lbl = format!("{name} ({face_count})");
                                 if ui

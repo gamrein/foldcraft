@@ -7,6 +7,7 @@
 //! glue flap generator, multi-page 2D packer, document state, and undo/redo command engine.
 
 mod assembly;
+mod cad;
 mod command;
 mod document;
 mod error;
@@ -18,6 +19,10 @@ pub mod primitives;
 mod unfolder;
 
 pub use assembly::{AssemblyPlan, AssemblyStep, build_assembly_plan};
+pub use cad::{
+    ComponentUnfoldMode, detect_inner_hole_cut_edges, detect_thin_plate_components,
+    unfold_thin_plate_component,
+};
 pub use command::{COMMAND_REGISTRY, Command, CommandEngine, CommandRecord, CommandSpec};
 pub use document::{Document, ScaleAxis};
 pub use error::CoreError;
@@ -32,5 +37,5 @@ pub use unfolder::{
     IslandEdge, PatternEdgeKind, SavedIslandData, UnfoldConfig, UnfoldStrategy, UnfoldedFace,
     UnfoldedIsland, UnfoldedPattern, apply_local_cut_edge, apply_local_join_edge, find_edge_loop,
     pack_islands_shelf, quad_diagonal_edge_mask, rebuild_pattern_from_saved_islands, unfold_mesh,
-    unfold_mesh_full, unfold_mesh_with_preferences,
+    unfold_mesh_full, unfold_mesh_with_components, unfold_mesh_with_preferences,
 };

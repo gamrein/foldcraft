@@ -211,6 +211,13 @@ pub enum Command {
     },
     /// Automatically bisect oversized island(s) until each piece fits on one printable page.
     AutoSplitForPage(Option<usize>),
+    /// Set the CAD unfolding mode (`Solid3D`, `FlatPlate`, `DoubleFoldPlate`) for one named component.
+    SetComponentMode {
+        component_id: usize,
+        mode: crate::ComponentUnfoldMode,
+    },
+    /// Automatically classify thin planar CAD components (`thickness <= max_thickness_mm`) as flat / double-fold plates.
+    AutoDetectCadComponents { max_thickness_mm: f64 },
 }
 
 impl Command {
@@ -243,6 +250,8 @@ impl Command {
             Self::SetIslandSpacing(_) => "island.spacing",
             Self::KnifeCut2D { .. } => "island.knife_cut",
             Self::AutoSplitForPage(_) => "island.auto_split",
+            Self::SetComponentMode { .. } => "cad.component_mode",
+            Self::AutoDetectCadComponents { .. } => "cad.auto_detect_plates",
         }
     }
 
@@ -272,6 +281,8 @@ impl Command {
             Self::SetIslandSpacing(_) => "Insel-Abstand",
             Self::KnifeCut2D { .. } => "Fläche schneiden",
             Self::AutoSplitForPage(_) => "Auto-Split für Seite",
+            Self::SetComponentMode { .. } => "Komponenten-Modus",
+            Self::AutoDetectCadComponents { .. } => "CAD-Platten erkennen",
         }
     }
 }
@@ -311,6 +322,13 @@ impl CommandEngine {
 
     pub fn document(&self) -> &Document {
         &self.document
+    }
+
+    /// Sets `config.scale` directly without triggering an automatic unfold (used on 1:1 mm CAD import).
+    pub fn set_scale_without_unfold(&mut self, scale: f64) {
+        if scale.is_finite() && scale > 0.0 {
+            self.document.config.scale = scale;
+        }
     }
 
     /// Current monotonically incremented document revision counter.
@@ -422,6 +440,7 @@ fn apply_command(doc: &mut Document, cmd: Command) -> Result<(), CoreError> {
             doc.forced_cuts.clear();
             doc.preferred_joins.clear();
             doc.flap_overrides.clear();
+            doc.component_modes.clear();
             doc.pattern = None;
             Ok(())
         }
@@ -612,6 +631,26 @@ fn apply_command(doc: &mut Document, cmd: Command) -> Result<(), CoreError> {
             doc.forced_cuts = res.forced_cuts;
             doc.preferred_joins = res.preferred_joins;
             doc.flap_overrides = res.flap_overrides;
+            Ok(())
+        }
+        Command::SetComponentMode { component_id, mode } => {
+            if mode == crate::ComponentUnfoldMode::Solid3D {
+                doc.component_modes.remove(&component_id);
+            } else {
+                doc.component_modes.insert(component_id, mode);
+            }
+            if doc.pattern.is_some() {
+                doc.recompute_unfold()?;
+            }
+            Ok(())
+        }
+        Command::AutoDetectCadComponents { max_thickness_mm } => {
+            let mesh = doc.mesh.as_ref().ok_or(CoreError::NoMeshLoaded)?;
+            doc.component_modes =
+                crate::detect_thin_plate_components(mesh, doc.config.scale, max_thickness_mm);
+            if doc.pattern.is_some() {
+                doc.recompute_unfold()?;
+            }
             Ok(())
         }
     }

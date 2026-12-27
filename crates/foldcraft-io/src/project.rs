@@ -83,6 +83,11 @@ pub fn serialize_project(doc: &Document) -> String {
         };
         let _ = writeln!(out, "FLAP_OVERRIDE {eid} {p_str}");
     }
+    for (&cid, &mode) in &doc.component_modes {
+        if mode != foldcraft_core::ComponentUnfoldMode::Solid3D {
+            let _ = writeln!(out, "COMP_MODE {cid} {}", mode.as_str());
+        }
+    }
 
     if let Some(pat) = doc.pattern.as_ref() {
         for &eid in &pat.joined_edges {
@@ -221,6 +226,7 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
     let mut forced_cuts = BTreeSet::new();
     let mut preferred_joins = BTreeSet::new();
     let mut flap_overrides = BTreeMap::new();
+    let mut component_modes = BTreeMap::new();
     let mut island_transforms: BTreeMap<usize, Transform2D> = BTreeMap::new();
     let mut saved_joined_edges: BTreeSet<usize> = BTreeSet::new();
     let mut saved_islands: Vec<SavedIslandData> = Vec::new();
@@ -451,6 +457,15 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
                 }
                 face_components[fid] = Some(cid);
             }
+            "COMP_MODE" => {
+                let cid = next_usize(&mut parts, line_num)?;
+                if let Some(tok) = parts.next()
+                    && let Some(mode) = foldcraft_core::ComponentUnfoldMode::from_str_opt(tok)
+                    && mode != foldcraft_core::ComponentUnfoldMode::Solid3D
+                {
+                    component_modes.insert(cid, mode);
+                }
+            }
             _ => {}
         }
     }
@@ -460,6 +475,7 @@ pub fn parse_project(content: &str) -> Result<Document, IoError> {
     doc.forced_cuts = forced_cuts;
     doc.preferred_joins = preferred_joins;
     doc.flap_overrides = flap_overrides;
+    doc.component_modes = component_modes;
 
     if !vertices.is_empty() && !faces.is_empty() {
         let raw_vertex_count = vertices.len();

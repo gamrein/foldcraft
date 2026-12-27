@@ -59,6 +59,8 @@ struct ExportCliParams {
     scale: Option<f64>,
     height_mm: Option<f64>,
     flap_width_mm: Option<f64>,
+    min_flap_edge_mm: Option<f64>,
+    cad_thin_mm: Option<f64>,
     page_dims_mm: Option<(f64, f64)>,
     margin_mm: Option<f64>,
     fold_threshold_deg: Option<f64>,
@@ -81,6 +83,8 @@ impl Default for ExportCliParams {
             scale: None,
             height_mm: None,
             flap_width_mm: None,
+            min_flap_edge_mm: None,
+            cad_thin_mm: None,
             page_dims_mm: None,
             margin_mm: None,
             fold_threshold_deg: None,
@@ -307,6 +311,23 @@ fn parse_common_export_flag(
             params.flap_width_mm = Some(parse_f64_arg(args, idx + 1, "--flap-width")?);
             Ok(Some(2))
         }
+        "--min-flap-mm" => {
+            params.min_flap_edge_mm = Some(parse_f64_arg(args, idx + 1, "--min-flap-mm")?);
+            Ok(Some(2))
+        }
+        "--cad-auto" => {
+            params.cad_thin_mm = Some(2.5);
+            Ok(Some(1))
+        }
+        "--cad-thin-mm" => {
+            params.cad_thin_mm = Some(parse_f64_arg(args, idx + 1, "--cad-thin-mm")?);
+            Ok(Some(2))
+        }
+        "--show-cuts" => {
+            params.svg_opts.show_cut_lines = true;
+            params.pdf_opts.show_cut_lines = true;
+            Ok(Some(1))
+        }
         "--margin-mm" => {
             params.margin_mm = Some(parse_f64_arg(args, idx + 1, "--margin-mm")?);
             Ok(Some(2))
@@ -507,6 +528,19 @@ fn unfold_and_export(
     if let Some(w) = params.flap_width_mm {
         cfg.flaps.width_mm = w.max(0.0);
     }
+    if let Some(min_e) = params.min_flap_edge_mm {
+        cfg.flaps.min_edge_length_mm = min_e.max(0.0);
+    }
+    if let Some(max_t) = params.cad_thin_mm {
+        if let Some(s) = params.scale {
+            engine.set_scale_without_unfold(s);
+        }
+        engine
+            .execute(Command::AutoDetectCadComponents {
+                max_thickness_mm: max_t,
+            })
+            .map_err(|e| e.to_string())?;
+    }
     engine
         .execute(Command::UpdateConfig(cfg))
         .map_err(|e| e.to_string())?;
@@ -632,7 +666,14 @@ fn cmd_preview(args: &[String]) -> Result<(), String> {
         "pyramid" => ctrl.load_sample(SampleModel::Pyramid),
         "icosahedron" => ctrl.load_sample(SampleModel::Icosahedron),
         "l-prism" => ctrl.load_sample(SampleModel::LPrism),
-        file_path => ctrl.open_mesh_file(Path::new(file_path))?,
+        file_path => {
+            ctrl.open_mesh_file(Path::new(file_path))?;
+            if ctrl.document().pattern.is_none() {
+                ctrl.engine
+                    .execute(Command::UnfoldAll)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
     }
 
     let svg = render_split_preview_svg(&mut ctrl, width.max(320.0), height.max(240.0));
@@ -658,10 +699,10 @@ fn print_usage() {
 FoldCraft CLI v{} — 3D-to-2D Papercraft Unfolding Engine
 
 USAGE:
-    foldcraft inspect <model.obj|stl|foldcraft>
-    foldcraft unfold <model.obj|stl|foldcraft> -o <pattern.svg|pdf|foldcraft> [OPTIONS]
+    foldcraft inspect <model.3mf|obj|stl|gltf|glb|foldcraft>
+    foldcraft unfold <model.3mf|obj|stl|gltf|glb|foldcraft> -o <pattern.svg|pdf|foldcraft> [OPTIONS]
     foldcraft sample <cube|textured-cube|tetrahedron|pyramid|icosahedron|l-prism> -o <out.svg|pdf|obj|stl|foldcraft> [OPTIONS]
-    foldcraft preview <model.obj|stl|foldcraft|sample> -o <split_preview.svg> [--width <px>] [--height <px>]
+    foldcraft preview <model.3mf|obj|stl|gltf|glb|foldcraft|sample> -o <split_preview.svg> [--width <px>] [--height <px>]
 
 OPTIONS:
     -o, --output <PATH>          Output file path (.svg, multi-page .pdf, or .foldcraft)
@@ -675,15 +716,19 @@ OPTIONS:
     --min-strip-width <MM>       Auto-merge parallel strips narrower than MM (0 = off, default: 8)
     --small-island-mm <MM>       Auto-attach small islands up to span MM (0 = off, default: 25)
     --small-island-cells <N>     Max cells (quads/tris) for small-island attach (0 = off, default: 12)
+    --cad-auto                   Auto-classify thin CAD plates (<= 2.5 mm) as flat/double plates
+    --cad-thin-mm <MM>           Auto-classify thin CAD plates up to thickness MM
     --flap-side <RULE>           Glue flap side rule: auto, top, bottom, per-seam
     --no-align                   Disable automatic horizontal alignment of unfolded strips
     --flap-width <MM>            Glue flap height in mm (default: 6)
+    --min-flap-mm <MM>           Minimum edge length (mm) for automatic glue flaps (default: 1.8)
     --fold-threshold-deg <DEG>   Hide folds flatter than angle threshold in PDF (default: 5)
     --bleed-mm <MM>              Cut-edge texture bleed margin in mm (default: 0.0)
     --color-flaps                Tint glue flaps using neighboring face material color
     --no-textures                Disable baked UV textures in SVG/PDF output
     --no-flaps                   Disable glue flaps
     --no-edge-ids                Hide cut-edge pair IDs
+    --show-cuts                  Draw outer non-flap cut lines in SVG/PDF
     --show-flat                  Render coplanar flat interior seams in SVG
     --no-fill                    Omit face polygon fill
     --no-labels                  Omit island ID labels

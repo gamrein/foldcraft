@@ -258,7 +258,61 @@ pub fn unzip_first_file(bytes: &[u8]) -> Result<Vec<u8>, IoError> {
     Ok(out)
 }
 
-fn read_first_cd_entry(bytes: &[u8]) -> Option<(u16, u32, usize, u32, usize)> {
+/// Extracts all file entries `(path, bytes)` from a ZIP archive (supports Stored and DEFLATE,
+/// including archives written with data descriptors such as `.3mf` CAD exports).
+pub fn unzip_all_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, IoError> {
+    if !is_zip(bytes) || bytes.len() < 22 {
+        return Err(zip_err("invalid ZIP header"));
+    }
+    let entries = read_all_cd_entries(bytes)
+        .ok_or_else(|| zip_err("missing or invalid ZIP central directory"))?;
+    let mut result = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.name.ends_with('/') {
+            continue;
+        }
+        let lh = bytes
+            .get(entry.local_off..entry.local_off + 30)
+            .ok_or_else(|| zip_err("truncated ZIP local header"))?;
+        if &lh[..4] != b"PK\x03\x04" {
+            return Err(zip_err("invalid ZIP local header signature"));
+        }
+        let name_len = usize::from(read_u16(lh, 26));
+        let extra_len = usize::from(read_u16(lh, 28));
+        let data_start = entry.local_off + 30 + name_len + extra_len;
+        let data_end = data_start
+            .checked_add(entry.comp_len)
+            .ok_or_else(|| zip_err("ZIP entry length overflow"))?;
+        let payload = bytes
+            .get(data_start..data_end)
+            .ok_or_else(|| zip_err("truncated ZIP entry payload"))?;
+        let out = match entry.method {
+            0 => payload.to_vec(),
+            8 => inflate_raw(payload)?,
+            other => {
+                return Err(zip_err(&format!(
+                    "unsupported ZIP compression method {other}"
+                )));
+            }
+        };
+        if crc32(&out) != entry.expected_crc || (out.len() as u32) != entry.expected_len {
+            return Err(zip_err("ZIP checksum mismatch (file corrupted)"));
+        }
+        result.push((entry.name, out));
+    }
+    Ok(result)
+}
+
+struct ZipCdEntry {
+    name: String,
+    method: u16,
+    expected_crc: u32,
+    comp_len: usize,
+    expected_len: u32,
+    local_off: usize,
+}
+
+fn read_all_cd_entries(bytes: &[u8]) -> Option<Vec<ZipCdEntry>> {
     if bytes.len() < 22 {
         return None;
     }
@@ -271,17 +325,46 @@ fn read_first_cd_entry(bytes: &[u8]) -> Option<(u16, u32, usize, u32, usize)> {
         }
     }
     let eocd = eocd_pos?;
-    let cd_offset = read_u32(bytes, eocd + 16) as usize;
-    let cd = bytes.get(cd_offset..cd_offset + 46)?;
-    if &cd[..4] != b"PK\x01\x02" {
-        return None;
+    let total_entries = usize::from(read_u16(bytes, eocd + 10));
+    let mut pos = read_u32(bytes, eocd + 16) as usize;
+    let mut out = Vec::with_capacity(total_entries);
+    for _ in 0..total_entries {
+        let cd = bytes.get(pos..pos + 46)?;
+        if &cd[..4] != b"PK\x01\x02" {
+            return None;
+        }
+        let method = read_u16(cd, 10);
+        let expected_crc = read_u32(cd, 16);
+        let comp_len = read_u32(cd, 20) as usize;
+        let expected_len = read_u32(cd, 24);
+        let name_len = usize::from(read_u16(cd, 28));
+        let extra_len = usize::from(read_u16(cd, 30));
+        let comment_len = usize::from(read_u16(cd, 32));
+        let local_off = read_u32(cd, 42) as usize;
+        let name_bytes = bytes.get(pos + 46..pos + 46 + name_len)?;
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        out.push(ZipCdEntry {
+            name,
+            method,
+            expected_crc,
+            comp_len,
+            expected_len,
+            local_off,
+        });
+        pos = pos
+            .checked_add(46 + name_len + extra_len + comment_len)?;
     }
+    Some(out)
+}
+
+fn read_first_cd_entry(bytes: &[u8]) -> Option<(u16, u32, usize, u32, usize)> {
+    let first = read_all_cd_entries(bytes)?.into_iter().next()?;
     Some((
-        read_u16(cd, 10),
-        read_u32(cd, 16),
-        read_u32(cd, 20) as usize,
-        read_u32(cd, 24),
-        read_u32(cd, 42) as usize,
+        first.method,
+        first.expected_crc,
+        first.comp_len,
+        first.expected_len,
+        first.local_off,
     ))
 }
 

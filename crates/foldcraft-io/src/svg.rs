@@ -313,17 +313,18 @@ fn emit_line_layers(out: &mut String, pattern: &UnfoldedPattern, options: &SvgEx
         options.cut_stroke_mm
     );
     for island in &pattern.islands {
-        if options.show_cut_lines {
-            for edge in &island.edges {
-                if edge.kind == PatternEdgeKind::Cut && (!options.show_flaps || !edge.has_flap) {
-                    let p0 = island.to_sheet(edge.p0);
-                    let p1 = island.to_sheet(edge.p1);
-                    let _ = writeln!(
-                        out,
-                        r#"    <line x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}"/>"#,
-                        p0.x, p0.y, p1.x, p1.y
-                    );
-                }
+        for edge in &island.edges {
+            if edge.kind == PatternEdgeKind::Cut
+                && (options.show_cut_lines || edge.is_cutout)
+                && (!options.show_flaps || !edge.has_flap)
+            {
+                let p0 = island.to_sheet(edge.p0);
+                let p1 = island.to_sheet(edge.p1);
+                let _ = writeln!(
+                    out,
+                    r#"    <line x1="{:.3}" y1="{:.3}" x2="{:.3}" y2="{:.3}"/>"#,
+                    p0.x, p0.y, p1.x, p1.y
+                );
             }
         }
         if options.show_flaps {

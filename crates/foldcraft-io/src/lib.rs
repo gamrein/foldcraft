@@ -20,12 +20,16 @@ pub mod project;
 pub mod stl;
 mod svg;
 pub mod texture_bake;
+pub mod threemf;
 
 use std::path::Path;
 
 use foldcraft_core::Mesh;
 
-pub use deflate::{gzip_compress, gzip_decompress, is_gzip, is_zip, unzip_first_file, zip_single_file, zlib_compress};
+pub use deflate::{
+    gzip_compress, gzip_decompress, is_gzip, is_zip, unzip_all_entries, unzip_first_file,
+    zip_single_file, zlib_compress,
+};
 pub use dxf::{DxfExportOptions, export_dxf, write_dxf_file};
 pub use error::IoError;
 pub use gltf::{load_gltf, parse_gltf_bytes};
@@ -49,8 +53,9 @@ pub use svg::{
     write_svg_file_with_materials,
 };
 pub use texture_bake::{BakedIslandImage, bake_island_texture};
+pub use threemf::{load_3mf, parse_3mf_bytes};
 
-/// Loads a 3D mesh from disk, detecting `.obj`, `.stl`, `.gltf`, or `.glb` by file extension.
+/// Loads a 3D mesh from disk, detecting `.obj`, `.stl`, `.gltf`, `.glb`, or `.3mf` by file extension.
 pub fn load_mesh_file(path: &Path) -> Result<Mesh, IoError> {
     let ext = path
         .extension()
@@ -61,6 +66,7 @@ pub fn load_mesh_file(path: &Path) -> Result<Mesh, IoError> {
         "obj" => load_obj(path),
         "stl" => load_stl(path),
         "glb" | "gltf" => load_gltf(path),
+        "3mf" => load_3mf(path),
         other => Err(IoError::UnsupportedFormat(other.to_string())),
     }
 }

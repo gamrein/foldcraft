@@ -422,6 +422,20 @@ impl AppController {
                 mesh,
             })
             .map_err(|e| e.to_string())?;
+        let cad_plate_info = if ext == "3mf" {
+            self.engine.set_scale_without_unfold(1.0);
+            let _ = self.engine.execute(Command::AutoDetectCadComponents {
+                max_thickness_mm: 2.5,
+            });
+            let detected = self.engine.document().component_modes.len();
+            if detected > 0 {
+                format!(" · {detected} Flach-/Klappplatte(n) erkannt")
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
         self.engine.mark_saved();
         self.hidden_components.clear();
 
@@ -433,7 +447,7 @@ impl AppController {
         self.fit_3d_camera();
         self.needs_fit_2d = true;
         self.status_message = format!(
-            "Geladen: {name}{comp_info}{mat_info} – bereit zum Abwickeln ({})",
+            "Geladen: {name}{comp_info}{cad_plate_info}{mat_info} – bereit zum Abwickeln ({})",
             normalized.display()
         );
         Ok(())
@@ -2710,6 +2724,62 @@ impl AppController {
             .get(comp_id)
             .map_or("Komponente", String::as_str);
         self.status_message = format!("Komponente „{name}“ ausgewählt ({} Insel(n))", matched.len());
+    }
+
+    /// Sets the CAD unfolding mode (`Solid3D`, `FlatPlate`, `DoubleFoldPlate`) for one component.
+    pub fn set_component_mode(
+        &mut self,
+        comp_id: usize,
+        mode: foldcraft_core::ComponentUnfoldMode,
+    ) {
+        self.cancel_island_drag();
+        match self.engine.execute(Command::SetComponentMode {
+            component_id: comp_id,
+            mode,
+        }) {
+            Ok(()) => {
+                self.clamp_selected_island();
+                self.needs_fit_2d = true;
+                let name = self
+                    .engine
+                    .document()
+                    .mesh
+                    .as_ref()
+                    .and_then(|m| m.components().get(comp_id))
+                    .map_or("Komponente", String::as_str);
+                self.status_message = format!("„{name}“ → {}", mode.label());
+            }
+            Err(err) => {
+                self.status_message = format!("Komponenten-Modus fehlgeschlagen: {err}");
+            }
+        }
+    }
+
+    /// Cycles a component's CAD unfolding mode (`3D -> Platte (1×) -> Klapp (2×) -> 3D`).
+    pub fn cycle_component_mode(&mut self, comp_id: usize) {
+        let next = self.engine.document().component_mode(comp_id).next();
+        self.set_component_mode(comp_id, next);
+    }
+
+    /// Automatically classifies thin planar CAD components (`<= max_thickness_mm`) as flat/double plates.
+    pub fn auto_detect_cad_plates(&mut self, max_thickness_mm: f64) {
+        self.cancel_island_drag();
+        match self
+            .engine
+            .execute(Command::AutoDetectCadComponents { max_thickness_mm })
+        {
+            Ok(()) => {
+                self.clamp_selected_island();
+                self.needs_fit_2d = true;
+                let n = self.engine.document().component_modes.len();
+                self.status_message = format!(
+                    "CAD-Platten erkannt (≤ {max_thickness_mm:.1} mm): {n} Komponente(n)"
+                );
+            }
+            Err(err) => {
+                self.status_message = format!("CAD-Erkennung fehlgeschlagen: {err}");
+            }
+        }
     }
 
     fn ensure_quad_diag_cache(&mut self) {

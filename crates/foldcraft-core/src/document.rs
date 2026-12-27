@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::{
-    CoreError, FlapPlacement, Mesh, UnfoldConfig, UnfoldedPattern, generate_flaps_and_pair_ids,
-    unfold_mesh_full,
+    ComponentUnfoldMode, CoreError, FlapPlacement, Mesh, UnfoldConfig, UnfoldedPattern,
+    generate_flaps_and_pair_ids, unfold_mesh_with_components,
 };
 
 /// Principal 3D bounding-box axis used for physical millimeter sizing.
@@ -31,7 +31,7 @@ impl ScaleAxis {
 }
 
 /// Pure-data FoldCraft document holding the 3D source mesh (shared via `Arc` for O(1) Undo/Redo snapshots),
-/// unfolding parameters, manual seam cuts & preferred joins, glue-flap overrides, and the 2D pattern.
+/// unfolding parameters, manual seam cuts & preferred joins, glue-flap overrides, CAD component modes, and the 2D pattern.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Document {
     pub name: String,
@@ -43,6 +43,8 @@ pub struct Document {
     pub preferred_joins: BTreeSet<usize>,
     /// Manual per-edge glue flap placement overrides.
     pub flap_overrides: BTreeMap<usize, FlapPlacement>,
+    /// Optional per-component CAD unfolding mode (`Solid3D`, `FlatPlate`, `DoubleFoldPlate`).
+    pub component_modes: BTreeMap<usize, ComponentUnfoldMode>,
     pub pattern: Option<UnfoldedPattern>,
 }
 
@@ -61,19 +63,29 @@ impl Document {
             forced_cuts: BTreeSet::new(),
             preferred_joins: BTreeSet::new(),
             flap_overrides: BTreeMap::new(),
+            component_modes: BTreeMap::new(),
             pattern: None,
         }
+    }
+
+    /// Returns the active CAD unfolding mode for `component_id` (defaults to `Solid3D`).
+    pub fn component_mode(&self, component_id: usize) -> ComponentUnfoldMode {
+        self.component_modes
+            .get(&component_id)
+            .copied()
+            .unwrap_or(ComponentUnfoldMode::Solid3D)
     }
 
     /// Recomputes the full 2D pattern (unfold + glue flaps + multi-page packing).
     pub fn recompute_unfold(&mut self) -> Result<&UnfoldedPattern, CoreError> {
         let mesh = self.mesh.as_ref().ok_or(CoreError::NoMeshLoaded)?;
-        let pattern = unfold_mesh_full(
+        let pattern = unfold_mesh_with_components(
             mesh,
             &self.config,
             &self.forced_cuts,
             &self.preferred_joins,
             &self.flap_overrides,
+            &self.component_modes,
         );
         self.pattern = Some(pattern);
         self.pattern.as_ref().ok_or(CoreError::NoMeshLoaded)

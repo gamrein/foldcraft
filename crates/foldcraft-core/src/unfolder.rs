@@ -178,6 +178,8 @@ pub struct IslandEdge {
     pub pair_id: Option<usize>,
     /// True when a glue flap is attached to this cut edge (making the base segment a fold hinge).
     pub has_flap: bool,
+    /// True when this cut edge belongs to an interior hole / cutout (e.g. axle bore or guide slot).
+    pub is_cutout: bool,
 }
 
 /// A connected, non-overlapping 2D papercraft island (part/shell) with optional glue flaps.
@@ -1078,6 +1080,27 @@ pub fn unfold_mesh_full(
     preferred_joins: &BTreeSet<usize>,
     flap_overrides: &BTreeMap<usize, FlapPlacement>,
 ) -> UnfoldedPattern {
+    unfold_mesh_with_components(
+        mesh,
+        config,
+        forced_cuts,
+        preferred_joins,
+        flap_overrides,
+        &BTreeMap::new(),
+    )
+}
+
+/// Unfolds `mesh` into 2D islands, honoring per-component CAD plate modes (`FlatPlate` /
+/// `DoubleFoldPlate`) for thin solid components while unfolding `Solid3D` components normally.
+#[allow(clippy::too_many_lines)]
+pub fn unfold_mesh_with_components(
+    mesh: &Mesh,
+    config: &UnfoldConfig,
+    forced_cuts: &BTreeSet<usize>,
+    preferred_joins: &BTreeSet<usize>,
+    flap_overrides: &BTreeMap<usize, FlapPlacement>,
+    component_modes: &BTreeMap<usize, crate::ComponentUnfoldMode>,
+) -> UnfoldedPattern {
     let face_count = mesh.faces().len();
     let flat_threshold_rad = config.flat_angle_threshold_deg.to_radians();
     let topo = build_quad_topology(mesh, forced_cuts, flat_threshold_rad);
@@ -1088,6 +1111,19 @@ pub fn unfold_mesh_full(
         .map_or_else(Vec::new, |axis| build_ring_bands(mesh, cell_of, axis));
 
     let mut visited = vec![false; face_count];
+    if !component_modes.is_empty() {
+        for (fid, v) in visited.iter_mut().enumerate() {
+            if let Some(cid) = mesh.face_component_index(fid)
+                && component_modes
+                    .get(&cid)
+                    .copied()
+                    .unwrap_or(crate::ComponentUnfoldMode::Solid3D)
+                    != crate::ComponentUnfoldMode::Solid3D
+            {
+                *v = true;
+            }
+        }
+    }
     let mut joined_edges = BTreeSet::new();
     let mut raw_islands: Vec<RawIsland> = Vec::new();
 
@@ -1306,6 +1342,23 @@ pub fn unfold_mesh_full(
             island
         })
         .collect();
+
+    // Append clean 2D plate islands for thin CAD components (FlatPlate / DoubleFoldPlate).
+    if !component_modes.is_empty() {
+        for (&comp_id, &mode) in component_modes {
+            if mode == crate::ComponentUnfoldMode::Solid3D {
+                continue;
+            }
+            let plate_islands = crate::unfold_thin_plate_component(mesh, comp_id, mode, config.scale);
+            for mut plate in plate_islands {
+                plate.id = islands.len();
+                if config.auto_align_islands {
+                    plate.align_to_longest_axis();
+                }
+                islands.push(plate);
+            }
+        }
+    }
 
     // Order islands by 3D gluing adjacency so Island #1, #2, #3... and sequential pair numbers
     // naturally follow assembly order before flap generation and 2D packing.
@@ -4535,6 +4588,7 @@ fn build_island(
                         dihedral_angle_rad: mesh_edge.dihedral_angle_rad,
                         pair_id: None,
                         has_flap: false,
+                        is_cutout: false,
                     });
                 }
             } else {
@@ -4546,6 +4600,7 @@ fn build_island(
                     dihedral_angle_rad: mesh_edge.dihedral_angle_rad,
                     pair_id: None,
                     has_flap: false,
+                    is_cutout: false,
                 });
             }
         }
@@ -4635,6 +4690,7 @@ pub fn rebuild_pattern_from_saved_islands(
                             dihedral_angle_rad: mesh_edge.dihedral_angle_rad,
                             pair_id: None,
                             has_flap: false,
+                            is_cutout: false,
                         });
                     }
                 } else {
@@ -4646,6 +4702,7 @@ pub fn rebuild_pattern_from_saved_islands(
                         dihedral_angle_rad: mesh_edge.dihedral_angle_rad,
                         pair_id: None,
                         has_flap: false,
+                        is_cutout: false,
                     });
                 }
             }

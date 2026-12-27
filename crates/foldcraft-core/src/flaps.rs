@@ -171,7 +171,7 @@ impl Default for FlapConfig {
             style: FlapStyle::Trapezoid,
             width_mm: 6.0,
             angle_deg: 45.0,
-            min_edge_length_mm: 1.0,
+            min_edge_length_mm: 1.8,
             color_flaps: false,
             side_rule: FlapSideRule::Auto,
             dynamic_height: true,
@@ -361,6 +361,12 @@ pub fn generate_flaps_and_pair_ids(
             edge.pair_id = None;
             edge.has_flap = false;
         }
+        let hole_edges = crate::detect_inner_hole_cut_edges(island);
+        for edge_idx in hole_edges {
+            if let Some(edge) = island.edges.get_mut(edge_idx) {
+                edge.is_cutout = true;
+            }
+        }
     }
 
     let cut_occurrences = collect_cut_occurrences(islands);
@@ -397,6 +403,11 @@ pub fn generate_flaps_and_pair_ids(
             .get(&mesh_edge_id)
             .copied()
             .unwrap_or(FlapPlacement::Auto);
+        let has_cutout_side = islands[occs[0].0].edges[occs[0].1].is_cutout
+            || islands[occs[1].0].edges[occs[1].1].is_cutout;
+        if placement == FlapPlacement::Auto && has_cutout_side {
+            continue;
+        }
         let mesh_edge = &mesh.edges()[mesh_edge_id];
         let hinge_kind = match crate::mesh::classify_fold(
             mesh_edge.dihedral_angle_rad,
@@ -443,10 +454,19 @@ fn assign_sequential_pair_ids(
     let mut assigned: BTreeSet<usize> = BTreeSet::new();
     let mut next_pair_id = 1usize;
 
+    let present_faces: BTreeSet<usize> = islands
+        .iter()
+        .flat_map(|isl| isl.faces.iter().map(|f| f.face_id))
+        .collect();
+
     let is_paired = |eid: usize| -> bool {
-        cut_occurrences
-            .get(&eid)
-            .is_some_and(|occs| occs.len() == 2 && !mesh.edges()[eid].is_boundary())
+        let me = &mesh.edges()[eid];
+        let Some(fb) = me.face_b else {
+            return false;
+        };
+        cut_occurrences.get(&eid).is_some_and(|occs| {
+            occs.len() == 2 && present_faces.contains(&me.face_a) && present_faces.contains(&fb)
+        })
     };
 
     for island_idx in 0..islands.len() {

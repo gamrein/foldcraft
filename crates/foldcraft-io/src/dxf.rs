@@ -61,6 +61,7 @@ pub fn export_dxf(pattern: &UnfoldedPattern, options: &DxfExportOptions) -> Stri
     for island in &pattern.islands {
         for edge in &island.edges {
             let layer = match edge.kind {
+                PatternEdgeKind::Cut if edge.is_cutout => "CUTOUT",
                 PatternEdgeKind::Cut if !options.show_flaps || !edge.has_flap => "CUT",
                 PatternEdgeKind::Mountain => "MOUNTAIN_FOLD",
                 PatternEdgeKind::Valley => "VALLEY_FOLD",

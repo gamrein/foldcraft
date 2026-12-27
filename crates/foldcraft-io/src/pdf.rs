@@ -627,13 +627,14 @@ fn emit_pdf_cuts(
         if !island_intersects_page(island, page) {
             continue;
         }
-        if options.show_cut_lines {
-            for edge in &island.edges {
-                if edge.kind == PatternEdgeKind::Cut && (!options.show_flaps || !edge.has_flap) {
-                    let a = page.to_pdf_pt(island.to_sheet(edge.p0));
-                    let b = page.to_pdf_pt(island.to_sheet(edge.p1));
-                    let _ = writeln!(s, "{:.3} {:.3} m {:.3} {:.3} l S", a.0, a.1, b.0, b.1);
-                }
+        for edge in &island.edges {
+            if edge.kind == PatternEdgeKind::Cut
+                && (options.show_cut_lines || edge.is_cutout)
+                && (!options.show_flaps || !edge.has_flap)
+            {
+                let a = page.to_pdf_pt(island.to_sheet(edge.p0));
+                let b = page.to_pdf_pt(island.to_sheet(edge.p1));
+                let _ = writeln!(s, "{:.3} {:.3} m {:.3} {:.3} l S", a.0, a.1, b.0, b.1);
             }
         }
         if options.show_flaps {
