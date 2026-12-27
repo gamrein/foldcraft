@@ -347,6 +347,9 @@ impl FoldCraftApp {
     fn run_pending_task(&mut self, task: PendingTask) {
         match task {
             PendingTask::OpenFile(path) => {
+                if !self.ensure_freecad_for_step(&path) {
+                    return;
+                }
                 if let Err(err) = self.ctrl.open_mesh_file(&path) {
                     self.ctrl.status_message = err;
                 } else {
@@ -463,7 +466,40 @@ impl FoldCraftApp {
         }
     }
 
+    fn ensure_freecad_for_step(&mut self, path: &Path) -> bool {
+        if !foldcraft_io::is_step_extension(path) || foldcraft_io::detect_freecad_cmd().is_some() {
+            return true;
+        }
+        self.pick_freecad_cmd_dialog()
+    }
+
+    fn pick_freecad_cmd_dialog(&mut self) -> bool {
+        let mut dialog =
+            rfd::FileDialog::new().set_title("FreeCAD auswählen (freecadcmd.exe oder FreeCAD.exe)");
+        if cfg!(windows) {
+            dialog = dialog.add_filter("FreeCAD (freecadcmd.exe, FreeCAD.exe)", &["exe", "EXE"]);
+        }
+        let Some(picked) = dialog.pick_file() else {
+            self.ctrl.status_message =
+                "STEP-Import abgebrochen: freecadcmd.exe nicht ausgewählt.".to_string();
+            return false;
+        };
+        match foldcraft_io::save_freecad_cmd_path(&picked) {
+            Ok(resolved) => {
+                self.ctrl.status_message = format!("FreeCAD gespeichert: {}", resolved.display());
+                true
+            }
+            Err(err) => {
+                self.ctrl.status_message = err.to_string();
+                false
+            }
+        }
+    }
+
     fn open_recent_file(&mut self, path: &Path) {
+        if !self.ensure_freecad_for_step(path) {
+            return;
+        }
         if let Err(err) = self.ctrl.open_recent_file(path) {
             self.ctrl.status_message = err;
         } else {

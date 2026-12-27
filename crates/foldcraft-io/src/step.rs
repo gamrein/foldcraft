@@ -204,19 +204,139 @@ pub fn is_step_extension(path: &Path) -> bool {
         .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "step" | "stp"))
 }
 
+/// Returns the default cross-platform file path storing a user-selected `freecadcmd` path
+/// (stored beside FoldCraft's `recent_files.txt`).
+#[must_use]
+pub fn default_freecad_cmd_store_path() -> Option<PathBuf> {
+    if cfg!(target_os = "windows") {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return Some(PathBuf::from(appdata).join("FoldCraft").join("freecad_cmd.txt"));
+        }
+        return std::env::var_os("USERPROFILE")
+            .map(|home| PathBuf::from(home).join(".foldcraft_freecad_cmd.txt"));
+    }
+    if cfg!(target_os = "macos") {
+        return std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("FoldCraft")
+                .join("freecad_cmd.txt")
+        });
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(PathBuf::from(xdg).join("foldcraft").join("freecad_cmd.txt"));
+    }
+    std::env::var_os("HOME").map(|home| {
+        PathBuf::from(home)
+            .join(".config")
+            .join("foldcraft")
+            .join("freecad_cmd.txt")
+    })
+}
+
+fn load_saved_freecad_cmd() -> Option<PathBuf> {
+    let store = default_freecad_cmd_store_path()?;
+    let raw = std::fs::read_to_string(store).ok()?;
+    let first = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    resolve_freecad_cmd_path(Path::new(first))
+}
+
+/// Validates and persists a user-chosen FreeCAD path (`freecadcmd.exe`, `FreeCAD.exe`,
+/// or a FreeCAD installation folder) so future GUI and CLI imports find it automatically.
+pub fn save_freecad_cmd_path(candidate: &Path) -> Result<PathBuf, IoError> {
+    let resolved = resolve_freecad_cmd_path(candidate).ok_or_else(|| IoError::Parse {
+        format: "STEP",
+        line: None,
+        message: format!(
+            "Unter '{}' wurde kein freecadcmd gefunden. Bitte 'freecadcmd.exe' (oder den FreeCAD-Ordner) auswählen.",
+            candidate.display()
+        ),
+    })?;
+    if let Some(store) = default_freecad_cmd_store_path() {
+        if let Some(parent) = store.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(store, format!("{}\n", resolved.display()))?;
+    }
+    Ok(resolved)
+}
+
+/// Resolves a candidate path pointing to `freecadcmd`, `FreeCAD.exe`, or a FreeCAD install
+/// folder to the actual `freecadcmd` executable when present.
+#[must_use]
+pub fn resolve_freecad_cmd_path(candidate: &Path) -> Option<PathBuf> {
+    let exe_names: &[&str] = if cfg!(windows) {
+        &["freecadcmd.exe", "FreeCADCmd.exe", "freecadcmd"]
+    } else {
+        &["freecadcmd", "FreeCADCmd"]
+    };
+
+    if candidate.is_file() {
+        let lower_name = candidate
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map_or_default(str::to_ascii_lowercase);
+        if lower_name.contains("freecadcmd") || lower_name == "freecad.cmd" {
+            return Some(candidate.to_path_buf());
+        }
+        // If the user selected `FreeCAD.exe` (GUI binary), resolve the CLI binary right next to it.
+        if let Some(parent) = candidate.parent() {
+            for name in exe_names {
+                let sibling = parent.join(name);
+                if sibling.is_file() {
+                    return Some(sibling);
+                }
+            }
+            let in_bin = parent.join("bin");
+            for name in exe_names {
+                let nested = in_bin.join(name);
+                if nested.is_file() {
+                    return Some(nested);
+                }
+            }
+        }
+        return None;
+    }
+
+    if candidate.is_dir() {
+        for sub in ["", "bin", "Contents/Resources/bin", "Contents/MacOS"] {
+            let base = if sub.is_empty() {
+                candidate.to_path_buf()
+            } else {
+                candidate.join(sub)
+            };
+            for name in exe_names {
+                let p = base.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    None
+}
+
 /// Attempts to locate a local `freecadcmd` executable without spawning any process.
 ///
 /// Search order:
 /// 1. `FOLDCRAFT_FREECAD_CMD` environment variable
-/// 2. `PATH` lookup (`freecadcmd`, `FreeCADCmd`, `freecadcmd.exe`, `FreeCADCmd.exe`)
-/// 3. Standard Windows, macOS, and Linux installation directories
+/// 2. Saved path in FoldCraft's config file (`freecad_cmd.txt`)
+/// 3. `PATH` lookup (`freecadcmd`, `FreeCADCmd`, `freecadcmd.exe`, `FreeCADCmd.exe`)
+/// 4. Dynamic scan of standard Windows, macOS, and Linux installation folders (`FreeCAD*`)
 #[must_use]
 pub fn detect_freecad_cmd() -> Option<PathBuf> {
-    if let Some(env_path) = std::env::var_os("FOLDCRAFT_FREECAD_CMD") {
-        let p = PathBuf::from(env_path);
-        if p.is_file() {
-            return Some(p);
-        }
+    if let Some(env_path) = std::env::var_os("FOLDCRAFT_FREECAD_CMD")
+        && let Some(resolved) = resolve_freecad_cmd_path(Path::new(&env_path))
+    {
+        return Some(resolved);
+    }
+
+    if let Some(saved) = load_saved_freecad_cmd() {
+        return Some(saved);
     }
 
     let names: &[&str] = if cfg!(windows) {
@@ -238,38 +358,58 @@ pub fn detect_freecad_cmd() -> Option<PathBuf> {
 
     standard_freecad_candidates()
         .into_iter()
-        .find(|candidate| candidate.is_file())
+        .find_map(|candidate| resolve_freecad_cmd_path(&candidate))
+}
+
+fn push_freecad_subdirs(out: &mut Vec<PathBuf>, parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().starts_with("freecad"))
+        })
+        .collect();
+    // Sort descending so newer versions (e.g. FreeCAD 1.1 before 1.0 before 0.21) win.
+    dirs.sort_by(|a, b| b.cmp(a));
+    out.extend(dirs);
 }
 
 fn standard_freecad_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let versions = ["1.2", "1.1", "1.0", "0.22", "0.21", "0.20"];
 
     if cfg!(windows) {
-        for env_key in ["ProgramFiles", "ProgramW6432"] {
+        for env_key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
             if let Some(base) = std::env::var_os(env_key) {
-                let base_dir = PathBuf::from(base);
-                for ver in versions {
-                    out.push(base_dir.join(format!("FreeCAD {ver}")).join("bin").join("freecadcmd.exe"));
-                }
-                out.push(base_dir.join("FreeCAD").join("bin").join("freecadcmd.exe"));
+                push_freecad_subdirs(&mut out, Path::new(&base));
             }
         }
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let programs = PathBuf::from(local).join("Programs");
-            for ver in versions {
-                out.push(programs.join(format!("FreeCAD {ver}")).join("bin").join("freecadcmd.exe"));
-            }
-            out.push(programs.join("FreeCAD").join("bin").join("freecadcmd.exe"));
+            let local_dir = PathBuf::from(local);
+            push_freecad_subdirs(&mut out, &local_dir.join("Programs"));
+            push_freecad_subdirs(&mut out, &local_dir.join("Microsoft").join("WinGet").join("Packages"));
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let home_dir = PathBuf::from(home);
+            out.push(home_dir.join("scoop").join("apps").join("freecad").join("current"));
+            push_freecad_subdirs(&mut out, &home_dir.join("scoop").join("apps"));
+        }
+        for root in ["C:\\", "D:\\", "C:\\Tools", "D:\\Tools", "C:\\Programme", "D:\\Programme"] {
+            push_freecad_subdirs(&mut out, Path::new(root));
         }
     } else if cfg!(target_os = "macos") {
-        out.push(PathBuf::from("/Applications/FreeCAD.app/Contents/Resources/bin/freecadcmd"));
-        out.push(PathBuf::from("/Applications/FreeCAD.app/Contents/MacOS/FreeCADCmd"));
+        push_freecad_subdirs(&mut out, Path::new("/Applications"));
+        out.push(PathBuf::from("/opt/homebrew/bin/freecadcmd"));
     } else {
         out.push(PathBuf::from("/usr/bin/freecadcmd"));
         out.push(PathBuf::from("/usr/local/bin/freecadcmd"));
         out.push(PathBuf::from("/snap/bin/freecad.cmd"));
-        out.push(PathBuf::from("/opt/freecad/bin/freecadcmd"));
+        push_freecad_subdirs(&mut out, Path::new("/opt"));
     }
 
     out
@@ -300,8 +440,8 @@ pub fn load_step_with_options(path: &Path, options: &StepImportOptions) -> Resul
 
     let freecad_bin = options
         .freecad_cmd
-        .clone()
-        .filter(|p| p.is_file())
+        .as_deref()
+        .and_then(resolve_freecad_cmd_path)
         .or_else(detect_freecad_cmd)
         .ok_or_else(|| IoError::Parse {
             format: "STEP",
@@ -458,6 +598,40 @@ PY
         .expect("mock step import");
         assert_eq!(mesh.faces().len(), 4);
         assert_eq!(mesh.components(), &["TestPlate".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_freecad_cmd_from_exe_sibling_and_directory() {
+        let dir = std::env::temp_dir().join(format!("foldcraft_resolve_fc_{}", std::process::id()));
+        let bin_dir = dir.join("FreeCAD 1.0.2").join("bin");
+        let _ = std::fs::create_dir_all(&bin_dir);
+        let cmd_name = if cfg!(windows) {
+            "freecadcmd.exe"
+        } else {
+            "freecadcmd"
+        };
+        let gui_name = if cfg!(windows) {
+            "FreeCAD.exe"
+        } else {
+            "freecad"
+        };
+        let cmd_path = bin_dir.join(cmd_name);
+        let gui_path = bin_dir.join(gui_name);
+        std::fs::write(&cmd_path, "").expect("write cmd");
+        std::fs::write(&gui_path, "").expect("write gui");
+
+        assert_eq!(resolve_freecad_cmd_path(&cmd_path), Some(cmd_path.clone()));
+        assert_eq!(
+            resolve_freecad_cmd_path(&gui_path),
+            Some(cmd_path.clone()),
+            "selecting GUI binary must resolve sibling freecadcmd"
+        );
+        assert_eq!(
+            resolve_freecad_cmd_path(&dir.join("FreeCAD 1.0.2")),
+            Some(cmd_path),
+            "selecting install root must resolve bin/freecadcmd"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
